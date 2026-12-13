@@ -1982,10 +1982,15 @@ and code fragments showing it will not compile today.
 - **Error values**: `!T` meaning "T or an error code", with `x := f()?`
   propagating failure. Traps are for bugs; error values will be for
   expected failure, replacing the empty-slice/false conventions.
-- **`extern fn` C interop.** Tok already uses the platform C calling
-  convention on both targets, so an `extern fn` declaration will be a
-  direct call, and Tok functions will be callable from C. Slices will
-  cross the boundary as (pointer, length) pairs.
+- **`extern fn` C interop — now implemented** (this chapter
+  originally listed it as future work; it landed with the native
+  Tok IDE, [tok-native-ide](https://github.com/Erinsahootie/tok-native-ide)). `extern fn puts(s:[]u8) -> i32 !io`
+  declares a C function with no body; slices cross as (pointer,
+  length) pairs, pointers are `i64` via `addr(xs)`, extra
+  arguments spill to the stack per the C ABI, and x86-64
+  programs using it link through libc (`--link X11` and
+  friends). See SPEC §9 for the exact rules. Tok functions
+  being callable from C (callbacks) is still future work.
 - **Shifts and bitwise operators** (`<<`, `>>`, `&`, `|`, `^`). Write
   the multiplication or division; the optimiser strength-reduces
   powers of two into shifts for you.
@@ -2001,7 +2006,8 @@ and code fragments showing it will not compile today.
   same signature syntax.
 
 The stated next steps, in order, are structs with `match`, then error
-values, then `extern fn` C interop. And some things are absent
+values. (`extern fn` C interop, originally third on this list,
+has since landed — see above and SPEC §9.) And some things are absent
 forever, not merely pending: garbage collection, a borrow checker,
 exceptions, classes and inheritance, macros, operator overloading,
 implicit conversions, `++`/`--`, the ternary operator, `goto`,
@@ -2064,8 +2070,8 @@ primary   := literal | name | name "(" args? ")" | "(" expr ")"
 literal   := integer | char | string | "true" | "false"
 ```
 
-Keywords: `fn ret if else for in break continue true false`, plus
-`extern` reserved for the specified-but-unimplemented C interop.
+Keywords: `fn ret if else for in break continue true false extern`
+(`extern` introduces a C function declaration, SPEC §9).
 Identifiers are `[A-Za-z_][A-Za-z0-9_]*`; names beginning `__` are
 reserved for the runtime.
 

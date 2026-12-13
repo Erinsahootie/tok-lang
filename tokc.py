@@ -8,6 +8,9 @@ with clang/ld.lld into a bare-metal ELF for the risky emulator.
     tokc.py prog.tok            -> prog.s   (assembly only)
     tokc.py prog.tok --elf      -> prog.s + prog.elf
     tokc.py prog.tok -o out.elf --elf
+    tokc.py prog.tok --target x86_64 --elf --link X11
+        (a program using `extern fn` links through clang/libc
+        instead of bare ld; --link NAME adds -lNAME, repeatable)
 
 Design notes live in SPEC.md. This file is deliberately one readable
 pass per stage: lex -> parse -> check -> emit. No dependencies.
@@ -117,6 +120,8 @@ class Parser:
             if t.kind=="id" and s.peek(1).val==":=":
                 s.next(); s.next()
                 fns.append(("global",t.line,t.val,s.parse_expr()))
+            elif t.kind=="kw" and t.val=="extern":
+                fns.append(s.parse_fn(extern=True))
             else:
                 fns.append(s.parse_fn())
         return fns
@@ -133,7 +138,8 @@ class Parser:
             raise Err(f"unknown type {t.val!r} (subset: i64 i32 u8 bool []T)",t.line)
         return t.val
 
-    def parse_fn(s):
+    def parse_fn(s,extern=False):
+        if extern: s.expect("extern")
         line=s.expect("fn").line
         name=s.expect_id().val
         s.expect("("); params=[]
@@ -150,6 +156,11 @@ class Parser:
             t=s.expect_id()
             if t.val!="io": raise Err(f"unknown effect !{t.val} (only !io)",t.line)
             io=True
+        if extern:
+            if s.peek_is("{"):
+                raise Err("extern fn has no body",line)
+            s.accept(";")
+            return ("fn",line,name,params,ret,io,None)
         body=s.parse_block()
         return ("fn",line,name,params,ret,io,body)
 
@@ -271,7 +282,7 @@ class Parser:
 INTS={"i64","i32","u8"}
 RANGES={"u8":(0,255),"i32":(-2**31,2**31-1),"i64":(-2**63,2**63-1)}
 BUILTINS={"print","eprint","len","alloc","sub","readfile","writefile",
-          "nargs","arg","exit"}
+          "nargs","arg","exit","addr"}
 
 def is_slice(t): return t.startswith("[]")
 def elem(t): return t[2:]
@@ -297,6 +308,14 @@ class Checker:
         if m[3]: raise Err("main takes no arguments",m[1])
         if m[4] not in ("void","i64","i32"):
             raise Err("main must return void, i64 or i32",m[1])
+        for f in s.fns.values():
+            if f[6] is None:  # extern fn
+                if f[2]=="main":
+                    raise Err("main cannot be extern",f[1])
+                if is_slice(f[4]):
+                    raise Err("extern fn cannot return a slice "
+                              "(C struct-return ABI differs); "
+                              "return i64 and use addr/a buffer",f[1])
 
     def run(s):
         # global initialisers run in order, before main; each may use
@@ -309,6 +328,7 @@ class Checker:
             if ty=="void": raise Err("cannot store void",g[1])
             s.global_types[g[2]]=ty
         for f in s.fns.values():
+            if f[6] is None: continue  # extern fn: no body to check
             s.fn=f; s.scopes=[dict(s.global_types),{}]
             for name,ty in f[3]:
                 if name in s.scopes[0]: raise Err(f"duplicate parameter {name}",f[1])
@@ -456,6 +476,10 @@ class Checker:
                 if t not in INTS and t!="int":
                     raise Err(f"cannot convert {t} to {name}",line)
                 return name
+            if name=="addr":
+                if len(args)!=1 or not is_slice(s.expr(args[0])):
+                    raise Err("addr(xs) takes one slice",line)
+                return "i64"
             if name=="len":
                 if len(args)!=1 or not is_slice(s.expr(args[0])):
                     raise Err("len(xs) takes one slice",line)
@@ -599,6 +623,7 @@ class Gen:
         s.globals=[f for f in fns if f[0]=="global"]
         s.global_types={}
         s.t=target; s.lines=src_lines
+        s.has_extern=any(f[6] is None for f in s.fns.values())
         s.strings=[]; s.label_n=0; s.loops=[]
     def new_label(s,p="L"):
         s.label_n+=1; return f".L{p}{s.label_n}"
@@ -669,7 +694,7 @@ class Gen:
             return rt if lt=="int" else lt
         if tag=="call":
             if e[2] in INTS: return e[2]
-            if e[2]=="len": return "i64"
+            if e[2] in ("len","addr"): return "i64"
             if e[2]=="alloc": return "[]"+e[3][0][2]
             if e[2] in ("print","eprint","exit"): return "void"
             if e[2] in ("readfile","arg"): return "[]u8"
@@ -684,7 +709,13 @@ class Gen:
         if t.name=="x86_64":
             t.e(".intel_syntax noprefix")
         t.e(".section .text")
-        t.e(".globl _start")
+        # With extern fn on x86-64 the C runtime owns _start and
+        # calls our main; bare-metal RISC-V keeps its own _start
+        # and extern symbols are the linker's problem (honestly).
+        if t.name=="x86_64" and s.has_extern:
+            t.e(".globl main")
+        else:
+            t.e(".globl _start")
         s.env={}
         for g in s.globals:
             ty=s.type_of(g[3],s.env)
@@ -693,7 +724,8 @@ class Gen:
         init_body=[("assign",g[1],("var",g[1],g[2]),"=",g[3])
                    for g in s.globals]
         s.gen_fn(("fn",1,"__init_globals",[],"void",True,init_body))
-        for f in s.fns.values(): s.gen_fn(f)
+        for f in s.fns.values():
+            if f[6] is not None: s.gen_fn(f)
         s.runtime()
         # data
         t.e(".section .rodata")
@@ -719,6 +751,10 @@ class Gen:
         t.e("__out_fd: .quad 1")
         t.e("__argc: .quad 0")
         t.e("__argv: .quad 0")
+        if t.name=="x86_64" and s.has_extern:
+            t.e("__ext_saved_rsp: .quad 0")
+        if t.name=="x86_64" and s.has_extern:
+            t.e('.section .note.GNU-stack,"",@progbits')
         lines=peephole(t.out,t.name) if s.opt else t.out
         return "\n".join(lines)+"\n"
 
@@ -842,7 +878,8 @@ class Gen:
             return
         if tag=="ret":
             e=st[2]
-            if s.opt and e is not None and e[0]=="call" and e[2] in s.fns:
+            if s.opt and e is not None and e[0]=="call" and e[2] in s.fns \
+               and s.fns[e[2]][6] is not None:
                 # tail call: args to registers, tear frame down, jump.
                 # Stack depth stays constant however deep the recursion.
                 f=s.fns[e[2]]
@@ -1201,6 +1238,9 @@ class Gen:
                 if t.name=="riscv64": t.e("  mv a0, a1")
                 else: t.e("  mov rax, rdx")
                 return
+            if name=="addr":
+                s.expr(args[0])  # primary is already the address
+                return
             if name=="sub":
                 et=elem(s.type_of(args[0],s.env))
                 s.expr(args[0]); t.push(); t.push2()
@@ -1262,6 +1302,71 @@ class Gen:
                     t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
                 t.call("__writefile"); return
             f=s.fns[name]
+            if f[6] is None:
+                # extern fn: same register convention as a Tok fn
+                # (slice = ptr,len in two registers), which is the
+                # platform C ABI. x86-64 additionally needs rsp
+                # 16-byte aligned at the call and al=0 (no vector
+                # args, for variadic callees); Tok's push/pop
+                # expression stack does not guarantee alignment,
+                # so align around the call, saving rsp via rbp
+                # (callee-saved in C, restored after).
+                for a,(pn,pt) in zip(args,f[3]):
+                    s.expr(a,pt); t.push()
+                    if is_slice(pt): t.push2()
+                regs=[pt for pn,pt in f[3]
+                      for _ in ([1,2] if is_slice(pt) else [1])]
+                nreg=len(t.argregs)
+                if len(regs)<=nreg:
+                    for i in range(len(regs)-1,-1,-1):
+                        if t.name=="riscv64": t.pop(f"a{i}")
+                        else: t.pop(t.argregs[i])
+                    if t.name=="x86_64":
+                        t.e("  push rbp"); t.e("  mov rbp, rsp")
+                        t.e("  and rsp, -16"); t.e("  xor eax, eax")
+                        t.call(name)
+                        t.e("  mov rsp, rbp"); t.e("  pop rbp")
+                    else:
+                        t.call(name)
+                elif t.name=="x86_64":
+                    # More args than registers (XCreateSimpleWindow
+                    # takes nine): SysV passes the rest on the
+                    # stack, first stack arg at [rsp], rsp
+                    # 16-aligned at the call. The pushed arg values
+                    # are addressed via rbp while the stack-arg
+                    # area is built below them.
+                    R=len(regs); K=((R-nreg)*8+15)//16*16
+                    t.e("  push rbp"); t.e("  mov rbp, rsp")
+                    t.e("  and rsp, -16"); t.e(f"  sub rsp, {K}")
+                    for i in range(nreg,R):
+                        t.e(f"  mov rax, [rbp+{8+(R-1-i)*8}]")
+                        t.e(f"  mov [rsp+{(i-nreg)*8}], rax")
+                    for i in range(nreg):
+                        t.e(f"  mov {t.argregs[i]}, [rbp+{8+(R-1-i)*8}]")
+                    t.e("  xor eax, eax"); t.call(name)
+                    t.e("  mov rsp, rbp"); t.e("  pop rbp")
+                    t.e(f"  add rsp, {R*8}")
+                else:
+                    # RISC-V: a0-a7, rest on the stack at [sp],
+                    # sp 16-aligned; pushed slots are 16 bytes.
+                    R=len(regs); K=((R-nreg)*8+15)//16*16
+                    t.e("  addi sp, sp, -16"); t.e("  sd s0, 0(sp)")
+                    t.e("  mv s0, sp"); t.e(f"  addi sp, sp, -{K}")
+                    for i in range(nreg,R):
+                        t.e(f"  ld t0, {16+(R-1-i)*16}(s0)")
+                        t.e(f"  sd t0, {(i-nreg)*8}(sp)")
+                    for i in range(nreg):
+                        t.e(f"  ld a{i}, {16+(R-1-i)*16}(s0)")
+                    t.call(name)
+                    t.e("  mv sp, s0"); t.e("  ld s0, 0(sp)")
+                    t.e(f"  addi sp, sp, {16+R*16}")
+                # C leaves narrow returns in the low bits only;
+                # restore Tok's sign/zero-extended invariant.
+                if f[4] in ("i32","u8"): s.wrap(f[4])
+                elif f[4]=="bool":
+                    t.e("  andi a0, a0, 1" if t.name=="riscv64"
+                        else "  and rax, 1")
+                return
             # evaluate args left-to-right, push each, pop into arg regs
             for a,(pn,pt) in zip(args,f[3]):
                 s.expr(a,pt); t.push()
@@ -1349,14 +1454,27 @@ class Gen:
 
     def runtime_x86(s):
         t=s.t
-        t.comment("runtime: _start, write(2) print, arena, traps")
-        t.label("_start")
-        t.e("  mov rax, [rsp]"); t.e("  mov [rip+__argc], rax")
-        t.e("  lea rax, [rsp+8]"); t.e("  mov [rip+__argv], rax")
-        t.e("  lea rsp, [rip+__stack_top]")
-        t.e("  call __init_globals")
-        t.e("  call tok_main")
-        t.e("  mov rdi, rax"); t.e("  mov rax, 60"); t.e("  syscall")
+        if s.has_extern:
+            t.comment("runtime: C entry main (extern fn present; "
+                      "link with libc, e.g. clang prog.o -lX11)")
+            t.label("main")
+            t.e("  movsxd rax, edi"); t.e("  mov [rip+__argc], rax")
+            t.e("  mov [rip+__argv], rsi")
+            t.e("  mov [rip+__ext_saved_rsp], rsp")
+            t.e("  lea rsp, [rip+__stack_top]")
+            t.e("  call __init_globals")
+            t.e("  call tok_main")
+            t.e("  mov rsp, [rip+__ext_saved_rsp]")
+            t.e("  ret")
+        else:
+            t.comment("runtime: _start, write(2) print, arena, traps")
+            t.label("_start")
+            t.e("  mov rax, [rsp]"); t.e("  mov [rip+__argc], rax")
+            t.e("  lea rax, [rsp+8]"); t.e("  mov [rip+__argv], rax")
+            t.e("  lea rsp, [rip+__stack_top]")
+            t.e("  call __init_globals")
+            t.e("  call tok_main")
+            t.e("  mov rdi, rax"); t.e("  mov rax, 60"); t.e("  syscall")
         # __print_str(rax=ptr, rdx=len)
         t.label("__print_str")
         t.e("  mov rsi, rax"); t.e("  mov rdi, [rip+__out_fd]")
@@ -1503,12 +1621,15 @@ def compile_source(src,target_name,opt=True):
     for f in fns:
         if f[0]!="fn": continue
         n=sum(2 if is_slice(ty) else 1 for _,ty in f[3])
-        if n>len(tgt.argregs):
+        # Tok functions: registers only. extern fn: the C ABI
+        # spills extra arguments to the stack (up to 16 slots).
+        limit=16 if f[6] is None else len(tgt.argregs)
+        if n>limit:
             raise Err(f"{f[2]} needs {n} argument registers; "
-                      f"{target_name} subset allows {len(tgt.argregs)}",f[1])
+                      f"{target_name} subset allows {limit}",f[1])
     return Gen(fns,tgt,lines,opt=opt).generate()
 
-def build_elf(asm_path,elf_path,target_name):
+def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
     obj=asm_path+".o"
     if target_name=="riscv64":
         subprocess.run(["clang","--target=riscv64","-march=rv64im",
@@ -1518,10 +1639,17 @@ def build_elf(asm_path,elf_path,target_name):
         subprocess.run(["ld.lld","-T",ld,obj,"-o",elf_path],check=True)
     else:
         subprocess.run(["clang","-c",asm_path,"-o",obj],check=True)
-        subprocess.run(["ld","-o",elf_path,obj],check=True)
+        if extern or libs:
+            # C runtime + libc (and any --link libraries): the
+            # generated main is called by crt, which initialises
+            # libc before any extern fn runs.
+            subprocess.run(["clang",obj,"-o",elf_path]+
+                           [f"-l{lib}" for lib in libs],check=True)
+        else:
+            subprocess.run(["ld","-o",elf_path,obj],check=True)
 
 def main(argv):
-    args=[]; target="riscv64"; elf=False; out=None; opt=True
+    args=[]; target="riscv64"; elf=False; out=None; opt=True; libs=[]
     i=1
     while i<len(argv):
         a=argv[i]
@@ -1529,6 +1657,7 @@ def main(argv):
         if a=="--elf": elf=True
         elif a=="--no-opt": opt=False
         elif a=="-o": out=argv[i+1]; i+=1
+        elif a=="--link": libs.append(argv[i+1]); i+=1
         elif a.startswith("-"):
             print(f"tokc: unknown option {a}",file=sys.stderr); return 2
         else: args.append(a)
@@ -1548,7 +1677,8 @@ def main(argv):
     print(f"wrote {asm_path} ({len(asm)} bytes, {target})")
     if elf:
         elf_path=base+".elf"
-        build_elf(asm_path,elf_path,target)
+        build_elf(asm_path,elf_path,target,libs=libs,
+                  extern="\n.globl main\n" in asm)
         print(f"wrote {elf_path} ({os.path.getsize(elf_path)} bytes)")
     return 0
 
@@ -1584,7 +1714,8 @@ def optimise(fns):
     # inline candidates: pure, one ret expression, small, no calls
     inline={}
     for f in fns:
-        if f[0]!="fn" or f[2]=="main" or f[5] or len(f[6])!=1 or f[6][0][0]!="ret":
+        if f[0]!="fn" or f[2]=="main" or f[5] or f[6] is None or \
+           len(f[6])!=1 or f[6][0][0]!="ret":
             continue
         body=f[6][0][2]
         if body is None or _count_nodes(body)>14: continue
@@ -1688,6 +1819,7 @@ def optimise(fns):
         return out
 
     fns=[(f[0],f[1],f[2],expr(f[3])) if f[0]=="global" else
+         f if f[6] is None else
          (f[0],f[1],f[2],f[3],f[4],f[5],stmts(f[6])) for f in fns]
     # dead-function elimination: keep only what main reaches
     reach={"main"}; work=["main"]

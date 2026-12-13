@@ -125,6 +125,15 @@ ERR_CASES = [
                    "fn main() !io { print(1) }", "nested slices"),
  ("reserved", "fn __x() -> i64 { ret 1 } fn main() !io { print(__x()) }",
   "reserved"),
+ ("extern-slice-ret", "extern fn f() -> []u8\n"
+  "fn main() !io { print(len(f())) }", "cannot return a slice"),
+ ("extern-main", "extern fn main() !io", "main cannot be extern"),
+ ("extern-body", "extern fn f() -> i64 { ret 1 }"
+  "fn main() !io { print(f()) }", "extern fn has no body"),
+ ("extern-io", "extern fn puts(s:[]u8) -> i32 !io\n"
+  'fn g() { puts("x\\0") } fn main() !io { g() }', "must declare !io"),
+ ("addr-non-slice", "fn main() !io { x := 3; print(addr(x)) }",
+  "addr(xs) takes one slice"),
 ]
 
 for name, src, want_out, want_code in RUN_CASES:
@@ -143,6 +152,81 @@ for name, src, want_out, want_code in RUN_CASES:
             except Exception as ex:
                 check(f"{name}/{target}/{'opt' if opt else 'noopt'}",
                       False, str(ex)[:200])
+
+# extern fn: x86-64 only here (links libc through clang); the
+# RISC-V assembly is generated and checked in run_selfhost.py,
+# but bare metal has no libc to link against in risky.
+EXTERN_CASES = [
+ ("extern-abs", "extern fn abs(x:i32) -> i32\n"
+  'fn main() !io { print(abs(-42)); print("\\n") }', "42\n", 0),
+ ("extern-puts-addr", "extern fn puts(s:[]u8) -> i32 !io\n"
+  "extern fn printf(fmt:i64, x:i64) -> i32 !io\n"
+  'fn main() !io { fmt := "n=%ld\\n\\0"; printf(addr(fmt), 7) }',
+  "n=7\n", 0),
+ ("extern-nested-align", "extern fn labs(x:i64) -> i64\n"
+  "fn add(a:i64, b:i64) -> i64 { ret a + b }"
+  'fn main() !io { print(add(100, labs(0-5) + labs(0-7)));'
+  ' print("\\n") }', "112\n", 0),
+ ("extern-void-bool", "extern fn srand(seed:u8) !io\n"
+  "fn main() !io { srand(1); xs := [1,2];"
+  ' print(addr(xs) != 0); print("\\n") }', "true\n", 0),
+]
+for name, src, want_out, want_code in EXTERN_CASES:
+    for opt in (True, False):
+        try:
+            asm = tokc.compile_source(src, "x86_64", opt=opt)
+            base = os.path.join(TMP, f"ext-{name}-{opt}")
+            open(base + ".s", "w").write(asm)
+            tokc.build_elf(base + ".s", base + ".elf", "x86_64",
+                           extern="\n.globl main\n" in asm)
+            r = subprocess.run([base + ".elf"], capture_output=True,
+                               text=True, timeout=30)
+            check(f"{name}/x86_64/{'opt' if opt else 'noopt'}",
+                  r.stdout == want_out and r.returncode == want_code,
+                  f"got out={r.stdout!r} code={r.returncode}")
+        except Exception as ex:
+            check(f"{name}/x86_64/{'opt' if opt else 'noopt'}",
+                  False, str(ex)[:200])
+
+# extern stack arguments: more args than registers (the Xlib
+# shape: XCreateSimpleWindow takes nine). A C helper proves the
+# SysV stack layout, including a slice straddling the boundary.
+try:
+    helper_c = os.path.join(TMP, "helper.c")
+    open(helper_c, "w").write(
+        "long add9(long a,long b,long c,long d,long e,long f,"
+        "long g,long h,long i)"
+        "{return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i;}\n"
+        "long slice6(long a,long b,long c,long d,long e,"
+        "const char*s,long n){long t=a+b+c+d+e+n;"
+        "for(long i=0;i<n;i++)t+=s[i];return t;}\n")
+    subprocess.run(["clang", "-c", helper_c, "-o", helper_c + ".o"],
+                   check=True, capture_output=True)
+    stack_src = (
+        "extern fn add9(a:i64, b:i64, c:i64, d:i64, e:i64, f:i64,"
+        " g:i64, h:i64, i:i64) -> i64\n"
+        "extern fn slice6(a:i64, b:i64, c:i64, d:i64, e:i64,"
+        " s:[]u8) -> i64\n"
+        "fn main() !io { print(add9(1,2,3,4,5,6,7,8,9));"
+        ' print(" "); print(slice6(1,2,3,4,5,"abc"));'
+        ' print(" "); print(100 + add9(9,8,7,6,5,4,3,2,1));'
+        ' print("\\n") }')
+    for opt in (True, False):
+        asm = tokc.compile_source(stack_src, "x86_64", opt=opt)
+        base = os.path.join(TMP, f"ext-stack-{opt}")
+        open(base + ".s", "w").write(asm)
+        subprocess.run(["clang", "-c", base + ".s", "-o", base + ".o"],
+                       check=True, capture_output=True)
+        subprocess.run(["clang", base + ".o", helper_c + ".o",
+                        "-o", base + ".elf"],
+                       check=True, capture_output=True)
+        r = subprocess.run([base + ".elf"], capture_output=True,
+                           text=True, timeout=30)
+        check(f"extern-stack-args/x86_64/{'opt' if opt else 'noopt'}",
+              r.stdout == "285 312 265\n" and r.returncode == 0,
+              f"got out={r.stdout!r} code={r.returncode}")
+except Exception as ex:
+    check("extern-stack-args", False, str(ex)[:200])
 
 for name, src, needle in ERR_CASES:
     try:

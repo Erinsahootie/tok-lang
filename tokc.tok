@@ -38,6 +38,7 @@ TK_BREAK := 16
 TK_CONT := 17
 TK_TRUE := 18
 TK_FALSE := 19
+TK_EXTERN := 20
 TK_ARROW := 30
 TK_DOTDOT := 31
 TK_DECL := 32
@@ -120,6 +121,8 @@ fbody := alloc(i64, 1024)
 fnode0 := alloc(i64, 1024)
 fnode1 := alloc(i64, 1024)
 freach := alloc(i64, 1024)
+fextern := alloc(i64, 1024)
+any_extern := false
 nfns := 0
 pname_off := alloc(i64, 8192)
 pname_len := alloc(i64, 8192)
@@ -268,7 +271,8 @@ fn is_builtin(off:i64, n:i64) -> bool {
       src_eq(off, n, "len") || src_eq(off, n, "alloc") ||
       src_eq(off, n, "sub") || src_eq(off, n, "readfile") ||
       src_eq(off, n, "writefile") || src_eq(off, n, "nargs") ||
-      src_eq(off, n, "arg") || src_eq(off, n, "exit")
+      src_eq(off, n, "arg") || src_eq(off, n, "exit") ||
+      src_eq(off, n, "addr")
 }
 fn find_fn(off:i64, n:i64) -> i64 {
   for i in 0..nfns {
@@ -325,6 +329,7 @@ fn keyword_kind(off:i64, n:i64) -> i64 {
   if src_eq(off, n, "continue") { ret TK_CONT }
   if src_eq(off, n, "true") { ret TK_TRUE }
   if src_eq(off, n, "false") { ret TK_FALSE }
+  if src_eq(off, n, "extern") { ret TK_EXTERN }
   ret TK_ID
 }
 fn lex() !io {
@@ -531,6 +536,7 @@ fn parse_program() !io {
   }
 }
 fn parse_fn() !io {
+  is_ext := accept(TK_EXTERN)
   line := tline[pos]
   expect(TK_FN, "expected fn or a global declaration")
   if pk() != TK_ID { die(tline[pos], "expected function name") }
@@ -547,6 +553,8 @@ fn parse_fn() !io {
   fret[f] = TY_VOID
   fio[f] = 0
   freach[f] = 0
+  fextern[f] = 0
+  if is_ext { fextern[f] = 1 }
   expect(sym('('), "expected ( after function name")
   if !accept(sym(')')) {
     for true {
@@ -578,7 +586,13 @@ fn parse_fn() !io {
     fio[f] = 1
   }
   fnode0[f] = nnodes
-  fbody[f] = parse_block()
+  if is_ext {
+    if pk() == sym('{') { die(line, "extern fn has no body") }
+    accept(sym(';'))
+    fbody[f] = 0 - 1
+  } else {
+    fbody[f] = parse_block()
+  }
   fnode1[f] = nnodes
 }
 fn parse_block() -> i64 !io {
@@ -883,6 +897,16 @@ fn check_program() !io {
      fret[main_i] != TY_I32 {
     die(fline[main_i], "main must return void, i64 or i32")
   }
+  for f in 0..nfns {
+    if fextern[f] != 0 {
+      if src_eq(fname_off[f], fname_len[f], "main") {
+        die(fline[f], "main cannot be extern")
+      }
+      if is_slice_ty(fret[f]) {
+        die(fline[f], "extern fn cannot return a slice")
+      }
+    }
+  }
   checking_global = true
   cur_io = true
   cur_ret = TY_VOID
@@ -897,6 +921,7 @@ fn check_program() !io {
   }
   checking_global = false
   for f in 0..nfns {
+    if fextern[f] != 0 { continue }
     cur_fn = f
     cur_ret = fret[f]
     cur_io = fio[f] != 0
@@ -1157,6 +1182,12 @@ fn check_call(e:i64) -> i64 !io {
     if src_eq(off, n, "i64") { ret TY_I64 }
     if src_eq(off, n, "i32") { ret TY_I32 }
     ret TY_U8
+  }
+  if src_eq(off, n, "addr") {
+    if argc != 1 || !is_slice_ty(check_expr(arg_at(e, 0))) {
+      die(line, "addr(xs) takes one slice")
+    }
+    ret TY_I64
   }
   if src_eq(off, n, "len") {
     if argc != 1 || !is_slice_ty(check_expr(arg_at(e, 0))) {
@@ -1440,7 +1471,9 @@ fn scan_calls(e:i64) -> bool {
 fn optimise() {
   if !opt { ret }
   for g in 0..nglobals { fold_expr(ginit[g]) }
-  for f in 0..nfns { fold_block(fbody[f]) }
+  for f in 0..nfns {
+    if fextern[f] == 0 { fold_block(fbody[f]) }
+  }
   mark_reachable()
 }
 
@@ -1758,7 +1791,7 @@ fn gen_stmt(st:i64) !io {
   if tag == ND_RET {
     e := nchild[st]
     if opt && e >= 0 && ntag[e] == ND_CALL && na[e] >= 0 &&
-       !is_builtin(noff[e], nnlen[e]) {
+       !is_builtin(noff[e], nnlen[e]) && fextern[na[e]] == 0 {
       // tail call: args to registers, tear frame down, jump
       gen_call_args(e)
       gen_epilogue()
@@ -2334,6 +2367,10 @@ fn gen_call(e:i64) !io {
     mov_p(sreg())
     ret
   }
+  if src_eq(off, n, "addr") {
+    gen_expr(arg_at(e, 0))
+    ret
+  }
   if src_eq(off, n, "sub") {
     et := nty[e] - 100
     gen_expr(arg_at(e, 0))
@@ -2427,7 +2464,106 @@ fn gen_call(e:i64) !io {
     ret
   }
   f := na[e]
+  if fextern[f] != 0 {
+    regs := 0
+    for i in 0..fnparams[f] {
+      if is_slice_ty(pty[fparam0[f] + i]) { regs += 2 }
+      else { regs += 1 }
+    }
+    if regs > max_argregs() {
+      // Stack arguments (C ABI): evaluate and push every arg,
+      // then build the stack-arg area below them, addressing
+      // the pushed values via the frame register.
+      a := nchild[e]
+      i := 0
+      for a >= 0 {
+        gen_expr(a)
+        push_p()
+        if is_slice_ty(pty[fparam0[f] + i]) { push_s() }
+        i += 1
+        a = nnext[a]
+      }
+      nreg := max_argregs()
+      k := ((regs - nreg) * 8 + 15) / 16 * 16
+      if is_x86() {
+        o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, ")
+        on(k)
+        o("\n")
+        for j in nreg..regs {
+          o("  mov rax, [rbp+")
+          on(8 + (regs - 1 - j) * 8)
+          o("]\n  mov [rsp+")
+          on((j - nreg) * 8)
+          o("], rax\n")
+        }
+        for j in 0..nreg {
+          o("  mov ")
+          o(argreg(j))
+          o(", [rbp+")
+          on(8 + (regs - 1 - j) * 8)
+          o("]\n")
+        }
+        o("  xor eax, eax\n  call ")
+        fn_label(f)
+        o("\n  mov rsp, rbp\n  pop rbp\n  add rsp, ")
+        on(regs * 8)
+        o("\n")
+      } else {
+        o("  addi sp, sp, -16\n  sd s0, 0(sp)\n  mv s0, sp\n")
+        o("  addi sp, sp, -")
+        on(k)
+        o("\n")
+        for j in nreg..regs {
+          o("  ld t0, ")
+          on(16 + (regs - 1 - j) * 16)
+          o("(s0)\n  sd t0, ")
+          on((j - nreg) * 8)
+          o("(sp)\n")
+        }
+        for j in 0..nreg {
+          o("  ld ")
+          o(argreg(j))
+          o(", ")
+          on(16 + (regs - 1 - j) * 16)
+          o("(s0)\n")
+        }
+        o("  call ")
+        fn_label(f)
+        o("\n  mv sp, s0\n  ld s0, 0(sp)\n  addi sp, sp, ")
+        on(16 + regs * 16)
+        o("\n")
+      }
+      if fret[f] == TY_I32 || fret[f] == TY_U8 { wrap_ty(fret[f]) }
+      if fret[f] == TY_BOOL {
+        if is_x86() { o("  and rax, 1\n") }
+        else { o("  andi a0, a0, 1\n") }
+      }
+      ret
+    }
+  }
   gen_call_args(e)
+  if fextern[f] != 0 {
+    // extern fn: Tok register convention is the C ABI (slice =
+    // ptr,len). x86-64 also needs rsp 16-aligned at the call
+    // and al=0 for variadic callees; align around the call,
+    // saving rsp via rbp (callee-saved in C).
+    if is_x86() {
+      o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n")
+      o("  xor eax, eax\n  call ")
+      fn_label(f)
+      o("\n  mov rsp, rbp\n  pop rbp\n")
+    } else {
+      o("  call ")
+      fn_label(f)
+      o("\n")
+    }
+    if fret[f] == TY_I32 || fret[f] == TY_U8 { wrap_ty(fret[f]) }
+    if fret[f] == TY_BOOL {
+      if is_x86() { o("  and rax, 1\n") }
+      else { o("  andi a0, a0, 1\n") }
+    }
+    ret
+  }
   o("  call ")
   fn_label(f)
   o("\n")
@@ -2545,11 +2681,28 @@ fn emit_bytes(label:[]u8, data:[]u8) {
   o("\n")
 }
 fn gen_program() !io {
+  any_extern = false
+  for f in 0..nfns {
+    if fextern[f] != 0 && (!opt || freach[f] != 0) {
+      any_extern = true
+      regs := 0
+      for i in 0..fnparams[f] {
+        if is_slice_ty(pty[fparam0[f] + i]) { regs += 2 }
+        else { regs += 1 }
+      }
+      if regs > 16 {
+        die(fline[f], "too many argument registers for this target")
+      }
+    }
+  }
   if is_x86() { o(".intel_syntax noprefix\n") }
-  o(".section .text\n.globl _start\n")
+  o(".section .text\n")
+  if is_x86() && any_extern { o(".globl main\n") }
+  else { o(".globl _start\n") }
   gen_init_globals()
   for f in 0..nfns {
     if opt && freach[f] == 0 { continue }
+    if fextern[f] != 0 { continue }
     gen_fn(f)
   }
   gen_runtime()
@@ -2582,6 +2735,10 @@ fn gen_program() !io {
   o(".section .data\n.align 8\n")
   o("__arena_ptr: .quad __arena\n")
   o("__out_fd: .quad 1\n__argc: .quad 0\n__argv: .quad 0\n")
+  if is_x86() && any_extern {
+    o("__ext_saved_rsp: .quad 0\n")
+    o(".section .note.GNU-stack,\"\",@progbits\n")
+  }
 }
 
 // ------------------------------------------------------------- runtime
@@ -2631,11 +2788,20 @@ fn gen_runtime_riscv() {
   o("__writefile:\n  li a0, 0\n  ret\n")
 }
 fn gen_runtime_x86() {
-  o("# runtime: _start, write print, arena, traps, host builtins\n")
-  o("_start:\n  mov rax, [rsp]\n  mov [rip+__argc], rax\n")
-  o("  lea rax, [rsp+8]\n  mov [rip+__argv], rax\n")
-  o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
-  o("  call tok_main\n  mov rdi, rax\n  mov rax, 60\n  syscall\n")
+  if any_extern {
+    o("# runtime: C entry main (extern fn present; link with libc, e.g. clang prog.o -lX11)\n")
+    o("main:\n  movsxd rax, edi\n  mov [rip+__argc], rax\n")
+    o("  mov [rip+__argv], rsi\n")
+    o("  mov [rip+__ext_saved_rsp], rsp\n")
+    o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+    o("  call tok_main\n  mov rsp, [rip+__ext_saved_rsp]\n  ret\n")
+  } else {
+    o("# runtime: _start, write print, arena, traps, host builtins\n")
+    o("_start:\n  mov rax, [rsp]\n  mov [rip+__argc], rax\n")
+    o("  lea rax, [rsp+8]\n  mov [rip+__argv], rax\n")
+    o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+    o("  call tok_main\n  mov rdi, rax\n  mov rax, 60\n  syscall\n")
+  }
   o("__print_str:\n  mov rsi, rax\n  mov rdi, [rip+__out_fd]\n")
   o("  mov rax, 1\n  syscall\n  ret\n")
   o("__eprint_str:\n  mov qword ptr [rip+__out_fd], 2\n")

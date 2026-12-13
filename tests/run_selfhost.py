@@ -164,6 +164,46 @@ check("tokc-riscv-runs-in-risky-usage-exit2",
       r.returncode == 2 and "usage: tokc" in r.stdout,
       f"code={r.returncode} out={r.stdout!r}")
 
+# ---- B compiles an extern fn program (x86-64, link libc) and
+# generates RISC-V assembly for it (bare metal: no libc to link,
+# so assembly shape is what is checked there)
+ext_src = os.path.join(TMP, "extern.tok")
+open(ext_src, "w").write(
+    "extern fn abs(x:i32) -> i32\n"
+    "extern fn printf(fmt:i64, x:i64) -> i32 !io\n"
+    "fn main() !io { fmt := \"abs=%ld\\n\\0\"\n"
+    "  printf(addr(fmt), i64(abs(-42))) }\n")
+for opt in (True, False):
+    asm = os.path.join(TMP, f"extern-{opt}.s")
+    elf = asm + ".elf"
+    cmd = [b_elf, ext_src, "--target", "x86_64", "-o", asm]
+    if not opt: cmd.append("--no-opt")
+    r = run(cmd)
+    ok = r.returncode == 0
+    out = ""
+    if ok:
+        run(["clang", "-c", asm, "-o", asm + ".o"])
+        rr = run(["clang", asm + ".o", "-o", elf])
+        ok = rr.returncode == 0
+        if ok:
+            rr = run([elf])
+            out, ok = rr.stdout, rr.returncode == 0
+    check(f"extern/x86_64/{'opt' if opt else 'noopt'}",
+          ok and out == "abs=42\n", f"got {out!r}")
+rv_ext = os.path.join(TMP, "extern-rv.s")
+r = run([b_elf, ext_src, "--target", "riscv64", "-o", rv_ext])
+check("extern/riscv64-asm",
+      r.returncode == 0 and "call abs" in open(rv_ext).read()
+      and ".globl _start" in open(rv_ext).read(),
+      r.stderr)
+bad_ext = os.path.join(TMP, "extern-bad.tok")
+open(bad_ext, "w").write(
+    "extern fn f() -> []u8 fn main() !io { print(len(f())) }")
+r = run([b_elf, bad_ext, "--target", "x86_64", "-o", bad_ext + ".s"])
+check("err/extern-slice-ret",
+      r.returncode != 0 and "cannot return a slice" in r.stderr,
+      f"code={r.returncode} stderr={r.stderr!r}")
+
 # ---- size comparison (the token-budget proof)
 def stats(path):
     text = open(path).read()

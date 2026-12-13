@@ -58,7 +58,7 @@ ABI (§9), not via growing the language.
 
 - Comments: `//` to end of line. No block comments (one way).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else
-  for in break continue true false extern` (`extern` is [spec]).
+  for in break continue true false extern`.
 - Integer literals: decimal or `0x` hex, `_` separators allowed.
   A literal is *untyped* until context gives it a type; it must fit
   that type or compilation fails.
@@ -114,7 +114,8 @@ calls. Parentheses group. `&&`/`||` short-circuit.
 - Builtins: `print(x)` / `eprint(x)` for `i64`/`i32`/`u8`/`bool`/
   `[]u8` (no newline added; requires `!io`; on bare metal both go
   to the UART), `len(xs)`, `alloc(T, n)` (§7), `sub(xs, lo, hi)`
-  (bounds-checked slice view, same type), the conversion forms
+  (bounds-checked slice view, same type), `addr(xs)` (the slice's
+  address as `i64`, for C interop §9), the conversion forms
   `i64(x)` etc., and the host builtins (§6.1).
 
 ## 5. Statements **[subset]**
@@ -191,9 +192,11 @@ fn name(a:i64, xs:[]u8) -> i64 !io {
 - Recursion is allowed. A call in `ret` position is a **tail call**
   in optimised builds: constant stack however deep the recursion.
 - Arguments are passed in registers (RISC-V `a0`–`a7`, x86-64
-  `rdi rsi rdx rcx r8 r9`; a slice takes two). The subset rejects
-  functions needing more argument registers than the target has —
-  honestly, at compile time, rather than spilling silently.
+  `rdi rsi rdx rcx r8 r9`; a slice takes two). Tok functions
+  needing more argument registers than the target has are
+  rejected honestly at compile time rather than spilling
+  silently; `extern fn` (§9) follows the C ABI and spills extra
+  arguments to the stack, up to 16 argument slots.
 - `main` takes no arguments, returns `void`/`i64`/`i32`; the value
   is the process exit code (low byte).
 
@@ -247,17 +250,69 @@ error code", `x := f()?` propagates. No exceptions, no unwinding —
 a trap is for bugs (bounds, div-zero, arena), an error value is for
 expected failure. The subset has traps only.
 
-## 9. C interop **[spec]**
+## 9. C interop **[subset]**
 
 ```
-extern fn write(fd:i32, buf:ptr u8, n:i64) -> i64 !io
+extern fn puts(s:[]u8) -> i32 !io
+extern fn printf(fmt:i64, x:i64) -> i32 !io
+extern fn abs(x:i32) -> i32
 ```
 
-Tok uses the platform C calling convention on both targets, so an
-`extern fn` is a direct call and a Tok function can be called from
-C. Slices cross the boundary as (ptr, len) pairs, which C sees as
-two arguments. This is how Tok gets C's fifty years of libraries
-without importing C's language.
+`extern fn` declares a C function with no Tok body (an optional
+`;` may follow). It is implemented in both compilers, with the
+bootstrap fixpoint intact. Tok already uses the platform C
+calling convention on both targets, so the call is direct:
+arguments in `a0`–`a7` / `rdi rsi rdx rcx r8 r9`, extra
+arguments on the stack per the C ABI (up to 16 slots — Xlib's
+nine-argument `XCreateSimpleWindow` is the motivating case), and
+on x86-64 the stack is 16-byte aligned around the call with
+`al = 0` for variadic callees. Narrow returns (`i32`/`u8`/`bool`)
+are re-extended to Tok's representation invariant.
+
+Rules of the subset:
+
+- Parameters are scalars or slices. A slice crosses as a
+  (pointer, length) pair, which C sees as two arguments — so
+  `[]u8` matches C's `(char*, int)` shape exactly, and a
+  trailing `[]u8` also works for a plain `char*` parameter
+  (the extra length register is ignored; NUL-terminate the
+  string yourself, e.g. `"hello\0"`). A slice in the middle
+  shifts later arguments, as C would see them.
+- The return type is scalar or `void`; returning a slice is a
+  compile error (C's struct-return ABI differs). Return `i64`
+  and use a buffer instead.
+- Pointers are `i64` values (`ptr T` remains [spec]).
+  `addr(xs)` gives a slice's address for out-parameters and
+  `char*` arguments; C structs are byte buffers (`alloc(u8, n)`)
+  read/written at their ABI offsets. This is visibly unsafe
+  territory: a wrong declaration is a wrong call, exactly as
+  in C. There is no callback support (C calling back into Tok)
+  in the subset.
+- `!io` is the declarer's choice: an `!io` extern propagates
+  the effect to callers like any `!io` function; a pure
+  declaration (e.g. `abs`) may be called from pure code. The
+  compiler trusts the declaration.
+- `main` cannot be `extern`.
+
+Linking: on x86-64, a program using `extern fn` gets a C
+`main` entry (the C runtime initialises libc, then Tok's stack,
+globals and `main` run; `nargs`/`arg` work as usual) and must
+be linked through the C compiler, e.g.
+`tokc.py prog.tok --target x86_64 --elf --link X11` (`--link
+NAME` adds `-lNAME`, repeatable; with the self-hosted compiler,
+assemble and link with `clang prog.o -lX11`). Programs without
+`extern fn` keep the bare `_start` + `ld` static link. On
+bare-metal RISC-V there is no libc: the call is emitted and
+resolving the symbol is the linker's job, honestly reported
+if it cannot.
+
+One mixing caveat: libc stdio is buffered, Tok's `print` is a
+direct `write` syscall, so interleaved `puts`/`print` output
+can reorder. Declare `fflush` and call it, or pick one side.
+
+This is how Tok gets C's fifty years of libraries without
+importing C's language — the native IDE ([tok-native-ide](https://github.com/Erinsahootie/tok-native-ide)) is
+written in Tok against Xlib this way.
 
 ## 10. Assembly mapping guarantees
 
@@ -291,7 +346,9 @@ Both targets, optimised or not:
   (`--system`): entry at `0x80000000`, UART at `0x10000000`, halt
   via `ebreak` with `a0=0xdead`, exit code in `a1`. x86-64 output
   is a static Linux ELF: `_start`, `write` syscall for print,
-  `exit` syscall. No libc on either target.
+  `exit` syscall, no libc — unless the program uses `extern fn`
+  (§9), in which case the entry is a C `main`, libc is linked,
+  and Tok still runs on its own stack/arena.
 
 Measured on `examples/bench.tok` (sum over a 1024-element slice,
 200 000 rounds; same source, same output):
@@ -309,11 +366,13 @@ classes, exceptions, GC, borrow checker, `goto`, fallthrough
 switch, format strings. Each omission removes a choice an author
 could make inconsistently and a class of bugs that comes with it.
 
-In the spec but **not yet in the subset**: floats, `ptr T`, structs,
-enums/`match`, error values, named arenas with free, `extern fn`,
+In the spec but **not yet in the subset**: floats, `ptr T`
+(pointers are `i64` + `addr()` today, §9), structs,
+enums/`match`, error values, named arenas with free,
 shifts `<<`/`>>`, bitwise `& | ^`, nested slices (`[][]u8`),
-more than 6 (x86-64) / 8 (RISC-V) argument registers, string
-interpolation, modules/imports. The subset is one file,
+more than 6 (x86-64) / 8 (RISC-V) argument registers for Tok
+functions (extern calls spill to the stack, §9), string
+interpolation, modules/imports, C callbacks into Tok. The subset is one file,
 integer/bool/slice only — enough to write real programs and a
 compiler for itself (see `examples/` and `tokc.tok`), not yet
 enough to write a kernel.

@@ -52,20 +52,20 @@ never beats defined: no UB tricks.
 ## What is not implemented yet?
 
 Floats, structs/enums, `match`, error values, raw pointers
-(`ptr T`), C interop (`extern fn`), shifts/bitwise operators,
+(`ptr T`), shifts/bitwise operators,
 nested slices, modules/imports, and named arenas with free.
 These are designed in `SPEC.md` and flagged **[spec]** there.
 The implemented subset is one file, integer/bool/slice — enough
 for real programs and a self-hosting compiler, not yet enough
-for a kernel. Next, in order: structs + `match`, error values,
-`extern fn` C interop.
+for a kernel. Next, in order: structs + `match`, error values.
 
 ## Can Tok call C?
 
-Not yet — `extern fn` is specified but not implemented. Tok
-already uses the platform C calling convention on both targets,
-so when it lands it will be a direct call, and Tok functions
-will be callable from C.
+Yes — `extern fn` is implemented in both compilers (SPEC §9):
+declare `extern fn puts(s:[]u8) -> i32 !io`, link x86-64
+programs through libc (`--elf --link X11` for Xlib), and call
+C directly. The native IDE (tok-native-ide) is written in Tok
+this way. C calling back into Tok is not supported yet.
 
 ## Where do I learn it?
 

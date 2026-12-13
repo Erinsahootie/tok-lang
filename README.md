@@ -135,8 +135,8 @@ so it prints usage and exits 2; self-hosting runs natively.
 ## Tests
 
 ```sh
-python3 tests/run_tests.py      # 120 passed, 0 failed
-python3 tests/run_selfhost.py   # 37 passed, 0 failed
+python3 tests/run_tests.py      # 135 passed, 0 failed
+python3 tests/run_selfhost.py   # 41 passed, 0 failed
 ```
 
 Every run-case executes on both targets, optimised and not;
@@ -149,9 +149,20 @@ check bounds/div-zero behaviour at runtime.
 The implemented subset is integer/bool/slice only, one file, one
 global arena that never frees, at most 8 (RISC-V) / 6 (x86-64)
 argument registers, no nested slices. Floats, structs/enums,
-`match`, error values, raw pointers, C interop, shifts/bitwise
-ops, and named arenas are specified in SPEC.md but not yet
-implemented. The self-hosted compiler is assembly-only (no
-`--elf`) and skips inlining/register-allocation/peephole. Next
-steps, in order: structs + `match`, error values, `extern fn`
-C interop.
+`match`, error values, raw pointers, shifts/bitwise ops, and
+named arenas are specified in SPEC.md but not yet implemented.
+`extern fn` C interop has landed (SPEC §9), in both compilers,
+with the bootstrap fixpoint intact. The self-hosted compiler is
+assembly-only (no `--elf`) and skips
+inlining/register-allocation/peephole. Next steps, in order:
+structs + `match`, error values.
+
+## IDEs
+
+- [tok-web-ide](https://github.com/Erinsahootie/tok-web-ide) —
+  browser IDE, one self-contained HTML file: editor, examples,
+  Run in the page, RISC-V/x86-64 assembly view, token counter.
+- [tok-native-ide](https://github.com/Erinsahootie/tok-native-ide)
+  — native IDE written in Tok itself, reaching Xlib through
+  `extern fn`; compiles with `tokc.py` and with the self-hosted
+  compiler.

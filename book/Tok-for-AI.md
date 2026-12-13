@@ -41,7 +41,7 @@ x86-64 argument-register budget (6) even when targeting RISC-V (8).
 ### DO NOT EMIT — specified, not implemented
 
 Floats (`f32`/`f64`), `ptr T`, structs, enums, `match`, error values
-(`!T`, `?`), `extern fn`/C interop, shifts `<<`/`>>`, bitwise `& | ^ ~`,
+(`!T`, `?`), shifts `<<`/`>>`, bitwise `& | ^ ~`,
 nested slices (`[][]u8`), modules/imports, named arenas/`defer`/free,
 string interpolation, user effects other than `!io`. Also absent by
 design, forever: `++`/`--`, ternary, comma operator, macros, headers,
@@ -53,11 +53,26 @@ parallel arrays (§13); nested data via flat slice + index arithmetic;
 optional/error via sentinel + separate `bool`; string building via arena
 buffer (§13).
 
+> **Update — `extern fn` is implemented** (both compilers,
+> fixpoint intact; SPEC §9). Emit it when C interop is wanted:
+> `extern fn puts(s:[]u8) -> i32 !io` — no body, scalar/`void`
+> return only (slice return is a compile error), slice params
+> cross as (ptr, len) two C arguments, pointers are `i64`
+> (`addr(xs)` for a slice address / out-params; C structs are
+> `alloc(u8, n)` byte buffers at ABI offsets), arguments past
+> the registers spill to the stack (max 16 slots), `!io` only
+> if declared. x86-64 extern programs get a C `main` and link
+> via clang/libc (`tokc.py --elf --link X11`); RISC-V emits the
+> call with no libc to resolve it. No C callbacks into Tok.
+> Also implemented: the `addr(xs) -> i64` builtin. Worked
+> example: `ide.tok` in tok-native-ide (a GUI IDE in Tok over Xlib).
+
 ## 1. Lexical rules
 
 - Comments `//` to end of line. No block comments.
 - Identifiers `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else for in
-  break continue true false extern` (`extern` reserved, unimplemented).
+  break continue true false extern` (`extern fn` C interop IS
+  implemented — see the note below this list).
   Type/builtin names (`i64 i32 u8 bool print len alloc sub readfile
   writefile nargs arg exit eprint`) are contextual identifiers; defining a
   function/global with a builtin name is an error (`print is a builtin
