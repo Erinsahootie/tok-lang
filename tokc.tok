@@ -1,0 +1,2806 @@
+// tokc.tok — the Tok compiler, written in Tok.
+// Bootstrapped by tokc.py (stage 0); after that it compiles itself.
+// Emits source-annotated assembly for RISC-V and x86-64, like the
+// Python compiler. Assembly only: assemble/link with clang+ld
+// (see README). No special-casing its own source: it compiles the
+// same subset it is written in, plus the examples.
+//
+// Data structures are parallel arrays in the arena (no structs in
+// Tok yet): tokens, AST nodes, functions, globals, locals each get
+// one array per field. Names are (offset,length) into the source;
+// string literal bytes live in a decoded pool.
+
+src := ""
+out := alloc(u8, 4194304)
+out_len := 0
+out_cap := 4194304
+target := 0          // 0 = riscv64, 1 = x86_64
+opt := true
+pool := alloc(u8, 1048576)
+pool_len := 0
+line_starts := alloc(i64, 16384)
+nlines := 0
+
+// token kinds: keywords 10.., two-char symbols 30..,
+// one-char symbols are 100 + byte value
+TK_EOF := 0
+TK_ID := 1
+TK_INT := 2
+TK_STR := 3
+TK_CHAR := 4
+TK_FN := 10
+TK_RET := 11
+TK_IF := 12
+TK_ELSE := 13
+TK_FOR := 14
+TK_IN := 15
+TK_BREAK := 16
+TK_CONT := 17
+TK_TRUE := 18
+TK_FALSE := 19
+TK_ARROW := 30
+TK_DOTDOT := 31
+TK_DECL := 32
+TK_EQ := 33
+TK_NE := 34
+TK_LE := 35
+TK_GE := 36
+TK_AND := 37
+TK_OR := 38
+TK_PLUSEQ := 39
+TK_MINUSEQ := 40
+TK_MULEQ := 41
+
+tkind := alloc(i64, 131072)
+tval := alloc(i64, 131072)
+toff := alloc(i64, 131072)
+tlen := alloc(i64, 131072)
+tline := alloc(i64, 131072)
+ntoks := 0
+pos := 0
+
+// AST node tags
+ND_BLOCK := 1
+ND_DECL := 2
+ND_ASSIGN := 3
+ND_RET := 4
+ND_IF := 5
+ND_FORRANGE := 6
+ND_FORSLICE := 7
+ND_FORCOND := 8
+ND_BREAK := 9
+ND_CONT := 10
+ND_EXPR := 11
+ND_INT := 20
+ND_CHAR := 21
+ND_BOOL := 22
+ND_STR := 23
+ND_VAR := 24
+ND_ARRAY := 25
+ND_INDEX := 26
+ND_UN := 27
+ND_BIN := 28
+ND_CALL := 29
+
+ntag := alloc(i64, 131072)
+nline := alloc(i64, 131072)
+na := alloc(i64, 131072)
+nb := alloc(i64, 131072)
+nc := alloc(i64, 131072)
+nd := alloc(i64, 131072)
+ne := alloc(i64, 131072)
+nchild := alloc(i64, 131072)
+nnext := alloc(i64, 131072)
+nlast := alloc(i64, 131072)
+nval := alloc(i64, 131072)
+noff := alloc(i64, 131072)
+nnlen := alloc(i64, 131072)
+nslot := alloc(i64, 131072)
+nty := alloc(i64, 131072)
+nnodes := 0
+
+// type codes: void 0, i64 1, i32 2, u8 3, bool 4, int-literal 5,
+// slice of T is 100 + code(T)
+TY_VOID := 0
+TY_I64 := 1
+TY_I32 := 2
+TY_U8 := 3
+TY_BOOL := 4
+TY_INT := 5
+
+// function table + parameter pool
+fname_off := alloc(i64, 1024)
+fname_len := alloc(i64, 1024)
+fline := alloc(i64, 1024)
+fparam0 := alloc(i64, 1024)
+fnparams := alloc(i64, 1024)
+fret := alloc(i64, 1024)
+fio := alloc(i64, 1024)
+fbody := alloc(i64, 1024)
+fnode0 := alloc(i64, 1024)
+fnode1 := alloc(i64, 1024)
+freach := alloc(i64, 1024)
+nfns := 0
+pname_off := alloc(i64, 8192)
+pname_len := alloc(i64, 8192)
+pty := alloc(i64, 8192)
+pslot := alloc(i64, 8192)
+nparams := 0
+
+// global table
+gname_off := alloc(i64, 1024)
+gname_len := alloc(i64, 1024)
+gty := alloc(i64, 1024)
+ginit := alloc(i64, 1024)
+gdone := alloc(i64, 1024)
+nglobals := 0
+
+// local scope stack (checker, layout and codegen share it in turn)
+lname_off := alloc(i64, 8192)
+lname_len := alloc(i64, 8192)
+lty := alloc(i64, 8192)
+lslot := alloc(i64, 8192)
+ltop := 0
+scope_starts := alloc(i64, 1024)
+scope_depth := 0
+
+cur_fn := 0 - 1
+cur_ret := 0
+cur_io := false
+checking_global := false
+loop_depth := 0
+
+// codegen state
+label_n := 0
+ret_label := 0
+frame_size := 0
+next_off := 0
+break_labels := alloc(i64, 1024)
+cont_labels := alloc(i64, 1024)
+loop_top := 0
+prov_soff := alloc(i64, 256)
+prov_slen := alloc(i64, 256)
+prov_ioff := alloc(i64, 256)
+prov_ilen := alloc(i64, 256)
+prov_top := 0
+strtab_off := alloc(i64, 8192)
+strtab_len := alloc(i64, 8192)
+nstrs := 0
+numbuf := alloc(u8, 40)
+
+// ------------------------------------------------------------- errors
+fn die(line:i64, msg:[]u8) !io {
+  eprint("tokc: line ")
+  eprint(line)
+  eprint(": ")
+  eprint(msg)
+  eprint("\n")
+  exit(1)
+}
+
+// ------------------------------------------------------------- output
+fn out_ensure(n:i64) {
+  if out_len + n <= out_cap { ret }
+  cap := out_cap
+  for cap < out_len + n { cap *= 2 }
+  buf := alloc(u8, cap)
+  for i in 0..out_len { buf[i] = out[i] }
+  out = buf
+  out_cap = cap
+}
+fn oc(c:u8) {
+  out_ensure(1)
+  out[out_len] = c
+  out_len += 1
+}
+fn o(s:[]u8) {
+  out_ensure(len(s))
+  for i in 0..len(s) { out[out_len] = s[i]; out_len += 1 }
+}
+fn o_src(off:i64, n:i64) {
+  out_ensure(n)
+  for i in 0..n { out[out_len] = src[off + i]; out_len += 1 }
+}
+fn o_pool(off:i64, n:i64) {
+  out_ensure(n)
+  for i in 0..n { out[out_len] = pool[off + i]; out_len += 1 }
+}
+fn on(v:i64) {
+  if v == 0 { oc('0'); ret }
+  neg := v < 0
+  n := v
+  k := 0
+  for n != 0 {
+    d := n % 10
+    if d < 0 { d = 0 - d }
+    numbuf[k] = u8(d) + '0'
+    k += 1
+    n = n / 10
+  }
+  if neg { oc('-') }
+  for k > 0 { k -= 1; oc(numbuf[k]) }
+}
+fn o_line_comment(line:i64) {
+  o("# tok line ")
+  on(line)
+  o(": ")
+  if line >= 1 && line <= nlines {
+    start := line_starts[line - 1]
+    end := len(src)
+    if line < nlines { end = line_starts[line] }
+    for start < end && (src[start] == ' ' || src[start] == 9) {
+      start += 1
+    }
+    shown := 0
+    for start < end && src[start] != 10 && shown < 90 {
+      oc(src[start])
+      start += 1
+      shown += 1
+    }
+  }
+  o("\n")
+}
+
+// ------------------------------------------------------------- names
+fn src_eq(off:i64, n:i64, lit:[]u8) -> bool {
+  if n != len(lit) { ret false }
+  for i in 0..n {
+    if src[off + i] != lit[i] { ret false }
+  }
+  ret true
+}
+fn name_eq(off1:i64, n1:i64, off2:i64, n2:i64) -> bool {
+  if n1 != n2 { ret false }
+  for i in 0..n1 {
+    if src[off1 + i] != src[off2 + i] { ret false }
+  }
+  ret true
+}
+fn lit_eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) {
+    if a[i] != b[i] { ret false }
+  }
+  ret true
+}
+fn is_builtin(off:i64, n:i64) -> bool {
+  ret src_eq(off, n, "print") || src_eq(off, n, "eprint") ||
+      src_eq(off, n, "len") || src_eq(off, n, "alloc") ||
+      src_eq(off, n, "sub") || src_eq(off, n, "readfile") ||
+      src_eq(off, n, "writefile") || src_eq(off, n, "nargs") ||
+      src_eq(off, n, "arg") || src_eq(off, n, "exit")
+}
+fn find_fn(off:i64, n:i64) -> i64 {
+  for i in 0..nfns {
+    if name_eq(off, n, fname_off[i], fname_len[i]) { ret i }
+  }
+  ret 0 - 1
+}
+fn find_global(off:i64, n:i64) -> i64 {
+  for i in 0..nglobals {
+    if name_eq(off, n, gname_off[i], gname_len[i]) { ret i }
+  }
+  ret 0 - 1
+}
+fn is_int_ty(ty:i64) -> bool { ret ty >= 1 && ty <= 3 }
+fn is_slice_ty(ty:i64) -> bool { ret ty >= 100 }
+fn esize(ty:i64) -> i64 {
+  if ty == TY_I64 { ret 8 }
+  if ty == TY_I32 { ret 4 }
+  ret 1
+}
+
+// ------------------------------------------------------------- lexer
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn esc_val(c:u8) -> i64 {
+  if c == 'n' { ret 10 }
+  if c == 't' { ret 9 }
+  if c == 'r' { ret 13 }
+  if c == '0' { ret 0 }
+  if c == 92 { ret 92 }
+  if c == '"' { ret 34 }
+  if c == 39 { ret 39 }
+  ret 0 - 1
+}
+fn add_tok(kind:i64, val:i64, off:i64, n:i64, line:i64) !io {
+  if ntoks >= 131072 { die(line, "too many tokens") }
+  tkind[ntoks] = kind
+  tval[ntoks] = val
+  toff[ntoks] = off
+  tlen[ntoks] = n
+  tline[ntoks] = line
+  ntoks += 1
+}
+fn keyword_kind(off:i64, n:i64) -> i64 {
+  if src_eq(off, n, "fn") { ret TK_FN }
+  if src_eq(off, n, "ret") { ret TK_RET }
+  if src_eq(off, n, "if") { ret TK_IF }
+  if src_eq(off, n, "else") { ret TK_ELSE }
+  if src_eq(off, n, "for") { ret TK_FOR }
+  if src_eq(off, n, "in") { ret TK_IN }
+  if src_eq(off, n, "break") { ret TK_BREAK }
+  if src_eq(off, n, "continue") { ret TK_CONT }
+  if src_eq(off, n, "true") { ret TK_TRUE }
+  if src_eq(off, n, "false") { ret TK_FALSE }
+  ret TK_ID
+}
+fn lex() !io {
+  i := 0
+  line := 1
+  n := len(src)
+  for i < n {
+    c := src[i]
+    if c == 10 { line += 1; i += 1; continue }
+    if c == ' ' || c == 9 || c == 13 { i += 1; continue }
+    if c == '/' && i + 1 < n && src[i + 1] == '/' {
+      for i < n && src[i] != 10 { i += 1 }
+      continue
+    }
+    if is_alpha(c) {
+      j := i
+      for j < n && (is_alpha(src[j]) || is_digit(src[j])) { j += 1 }
+      add_tok(keyword_kind(i, j - i), 0, i, j - i, line)
+      i = j
+      continue
+    }
+    if is_digit(c) {
+      j := i
+      v := 0
+      if c == '0' && i + 1 < n && src[i + 1] == 'x' {
+        j = i + 2
+        for j < n {
+          d := src[j]
+          if d == '_' { j += 1; continue }
+          if is_digit(d) { v = v * 16 + i64(d - '0') }
+          else if d >= 'a' && d <= 'f' { v = v * 16 + i64(d - 'a') + 10 }
+          else if d >= 'A' && d <= 'F' { v = v * 16 + i64(d - 'A') + 10 }
+          else { break }
+          j += 1
+        }
+      } else {
+        for j < n && (is_digit(src[j]) || src[j] == '_') {
+          if src[j] != '_' { v = v * 10 + i64(src[j] - '0') }
+          j += 1
+        }
+      }
+      add_tok(TK_INT, v, i, j - i, line)
+      i = j
+      continue
+    }
+    if c == '"' {
+      j := i + 1
+      start := pool_len
+      for j < n && src[j] != '"' {
+        if src[j] == 92 {
+          if j + 1 >= n { die(line, "bad escape") }
+          ev := esc_val(src[j + 1])
+          if ev < 0 { die(line, "bad escape") }
+          pool[pool_len] = u8(ev)
+          pool_len += 1
+          j += 2
+        } else {
+          if src[j] == 10 { die(line, "newline in string") }
+          pool[pool_len] = src[j]
+          pool_len += 1
+          j += 1
+        }
+        if pool_len >= 1048576 { die(line, "string pool full") }
+      }
+      if j >= n { die(line, "unterminated string") }
+      add_tok(TK_STR, start, i, pool_len - start, line)
+      i = j + 1
+      continue
+    }
+    if c == 39 {
+      if i + 2 >= n { die(line, "bad char literal") }
+      if src[i + 1] == 92 {
+        ev := esc_val(src[i + 2])
+        if ev < 0 || i + 3 >= n || src[i + 3] != 39 {
+          die(line, "bad char literal")
+        }
+        add_tok(TK_CHAR, ev, i, 4, line)
+        i += 4
+      } else {
+        if src[i + 2] != 39 { die(line, "char literal is one character") }
+        add_tok(TK_CHAR, i64(src[i + 1]), i, 3, line)
+        i += 3
+      }
+      continue
+    }
+    if i + 1 < n {
+      c2 := src[i + 1]
+      kind := 0 - 1
+      if c == '-' && c2 == '>' { kind = TK_ARROW }
+      if c == '.' && c2 == '.' { kind = TK_DOTDOT }
+      if c == ':' && c2 == '=' { kind = TK_DECL }
+      if c == '=' && c2 == '=' { kind = TK_EQ }
+      if c == '!' && c2 == '=' { kind = TK_NE }
+      if c == '<' && c2 == '=' { kind = TK_LE }
+      if c == '>' && c2 == '=' { kind = TK_GE }
+      if c == '&' && c2 == '&' { kind = TK_AND }
+      if c == '|' && c2 == '|' { kind = TK_OR }
+      if c == '+' && c2 == '=' { kind = TK_PLUSEQ }
+      if c == '-' && c2 == '=' { kind = TK_MINUSEQ }
+      if c == '*' && c2 == '=' { kind = TK_MULEQ }
+      if kind >= 0 {
+        add_tok(kind, 0, i, 2, line)
+        i += 2
+        continue
+      }
+    }
+    if c == '(' || c == ')' || c == '{' || c == '}' || c == '[' ||
+       c == ']' || c == ',' || c == ':' || c == ';' || c == '+' ||
+       c == '-' || c == '*' || c == '/' || c == '%' || c == '<' ||
+       c == '>' || c == '=' || c == '!' || c == '.' {
+      add_tok(100 + i64(c), 0, i, 1, line)
+      i += 1
+      continue
+    }
+    die(line, "unexpected character")
+  }
+  add_tok(TK_EOF, 0, n, 0, line)
+}
+
+// ------------------------------------------------------------- parser
+fn sym(c:u8) -> i64 { ret 100 + i64(c) }
+fn pk() -> i64 { ret tkind[pos] }
+fn pk1() -> i64 {
+  if pos + 1 < ntoks { ret tkind[pos + 1] }
+  ret TK_EOF
+}
+fn adv() -> i64 { pos += 1; ret pos - 1 }
+fn accept(kind:i64) -> bool {
+  if tkind[pos] == kind { pos += 1; ret true }
+  ret false
+}
+fn expect(kind:i64, what:[]u8) !io {
+  if tkind[pos] != kind { die(tline[pos], what) }
+  pos += 1
+}
+fn new_node(tag:i64, line:i64) -> i64 !io {
+  if nnodes >= 131072 { die(line, "too many AST nodes") }
+  ndx := nnodes
+  nnodes += 1
+  ntag[ndx] = tag
+  nline[ndx] = line
+  na[ndx] = 0 - 1
+  nb[ndx] = 0 - 1
+  nc[ndx] = 0 - 1
+  nd[ndx] = 0 - 1
+  ne[ndx] = 0 - 1
+  nchild[ndx] = 0 - 1
+  nnext[ndx] = 0 - 1
+  nlast[ndx] = 0 - 1
+  nval[ndx] = 0
+  noff[ndx] = 0
+  nnlen[ndx] = 0
+  nslot[ndx] = 0
+  nty[ndx] = 0
+  ret ndx
+}
+fn add_child(parent:i64, child:i64) {
+  if nchild[parent] < 0 { nchild[parent] = child }
+  else { nnext[nlast[parent]] = child }
+  nlast[parent] = child
+}
+fn parse_type() -> i64 !io {
+  if accept(sym('[')) {
+    expect(sym(']'), "expected ] in slice type")
+    et := parse_type()
+    if et >= 100 { die(tline[pos], "nested slices are not in the subset") }
+    ret 100 + et
+  }
+  if pk() != TK_ID { die(tline[pos], "expected a type") }
+  t := adv()
+  if src_eq(toff[t], tlen[t], "i64") { ret TY_I64 }
+  if src_eq(toff[t], tlen[t], "i32") { ret TY_I32 }
+  if src_eq(toff[t], tlen[t], "u8") { ret TY_U8 }
+  if src_eq(toff[t], tlen[t], "bool") { ret TY_BOOL }
+  die(tline[t], "unknown type (subset: i64 i32 u8 bool []T)")
+  ret TY_I64
+}
+fn check_new_name(off:i64, n:i64, line:i64) !io {
+  if is_builtin(off, n) { die(line, "name is a builtin name") }
+  if n >= 2 && src[off] == '_' && src[off + 1] == '_' {
+    die(line, "names starting __ are reserved")
+  }
+  if find_fn(off, n) >= 0 { die(line, "duplicate function or global") }
+  if find_global(off, n) >= 0 { die(line, "duplicate function or global") }
+}
+fn parse_program() !io {
+  for pk() != TK_EOF {
+    if accept(sym(';')) { continue }
+    if pk() == TK_ID && pk1() == TK_DECL {
+      t := adv()
+      adv()
+      check_new_name(toff[t], tlen[t], tline[t])
+      if nglobals >= 1024 { die(tline[t], "too many globals") }
+      g := nglobals
+      nglobals += 1
+      gname_off[g] = toff[t]
+      gname_len[g] = tlen[t]
+      gty[g] = 0
+      gdone[g] = 0
+      ginit[g] = parse_expr()
+      continue
+    }
+    parse_fn()
+  }
+}
+fn parse_fn() !io {
+  line := tline[pos]
+  expect(TK_FN, "expected fn or a global declaration")
+  if pk() != TK_ID { die(tline[pos], "expected function name") }
+  t := adv()
+  check_new_name(toff[t], tlen[t], tline[t])
+  if nfns >= 1024 { die(line, "too many functions") }
+  f := nfns
+  nfns += 1
+  fname_off[f] = toff[t]
+  fname_len[f] = tlen[t]
+  fline[f] = line
+  fparam0[f] = nparams
+  fnparams[f] = 0
+  fret[f] = TY_VOID
+  fio[f] = 0
+  freach[f] = 0
+  expect(sym('('), "expected ( after function name")
+  if !accept(sym(')')) {
+    for true {
+      if pk() != TK_ID { die(tline[pos], "expected parameter name") }
+      pt := adv()
+      expect(sym(':'), "expected : after parameter name")
+      ty := parse_type()
+      for i in fparam0[f]..nparams {
+        if name_eq(toff[pt], tlen[pt], pname_off[i], pname_len[i]) {
+          die(tline[pt], "duplicate parameter")
+        }
+      }
+      pname_off[nparams] = toff[pt]
+      pname_len[nparams] = tlen[pt]
+      pty[nparams] = ty
+      pslot[nparams] = 0
+      nparams += 1
+      fnparams[f] += 1
+      if accept(sym(')')) { break }
+      expect(sym(','), "expected , or ) in parameters")
+    }
+  }
+  if accept(TK_ARROW) { fret[f] = parse_type() }
+  if accept(sym('!')) {
+    if pk() != TK_ID || !src_eq(toff[pos], tlen[pos], "io") {
+      die(tline[pos], "unknown effect (only !io)")
+    }
+    adv()
+    fio[f] = 1
+  }
+  fnode0[f] = nnodes
+  fbody[f] = parse_block()
+  fnode1[f] = nnodes
+}
+fn parse_block() -> i64 !io {
+  line := tline[pos]
+  expect(sym('{'), "expected {")
+  blk := new_node(ND_BLOCK, line)
+  for !accept(sym('}')) {
+    if pk() == TK_EOF { die(tline[pos], "unterminated block") }
+    if accept(sym(';')) { continue }
+    add_child(blk, parse_stmt())
+    accept(sym(';'))
+  }
+  ret blk
+}
+fn parse_stmt() -> i64 !io {
+  line := tline[pos]
+  if accept(TK_RET) {
+    ndx := new_node(ND_RET, line)
+    if pk() == sym('}') || pk() == sym(';') { ret ndx }
+    add_child(ndx, parse_expr())
+    ret ndx
+  }
+  if accept(TK_IF) {
+    ndx := new_node(ND_IF, line)
+    add_child(ndx, parse_expr())
+    add_child(ndx, parse_block())
+    if accept(TK_ELSE) {
+      if pk() == TK_IF {
+        els := new_node(ND_BLOCK, line)
+        add_child(els, parse_stmt())
+        add_child(ndx, els)
+      } else {
+        add_child(ndx, parse_block())
+      }
+    } else {
+      add_child(ndx, new_node(ND_BLOCK, line))
+    }
+    ret ndx
+  }
+  if accept(TK_FOR) {
+    if pk() == TK_ID && pk1() == TK_IN {
+      vt := adv()
+      adv()
+      first := parse_expr()
+      if accept(TK_DOTDOT) {
+        ndx := new_node(ND_FORRANGE, line)
+        noff[ndx] = toff[vt]
+        nnlen[ndx] = tlen[vt]
+        add_child(ndx, first)
+        add_child(ndx, parse_expr())
+        add_child(ndx, parse_block())
+        ret ndx
+      }
+      ndx := new_node(ND_FORSLICE, line)
+      noff[ndx] = toff[vt]
+      nnlen[ndx] = tlen[vt]
+      add_child(ndx, first)
+      add_child(ndx, parse_block())
+      ret ndx
+    }
+    ndx := new_node(ND_FORCOND, line)
+    add_child(ndx, parse_expr())
+    add_child(ndx, parse_block())
+    ret ndx
+  }
+  if accept(TK_BREAK) { ret new_node(ND_BREAK, line) }
+  if accept(TK_CONT) { ret new_node(ND_CONT, line) }
+  if pk() == TK_ID && pk1() == TK_DECL {
+    vt := adv()
+    adv()
+    ndx := new_node(ND_DECL, line)
+    noff[ndx] = toff[vt]
+    nnlen[ndx] = tlen[vt]
+    add_child(ndx, parse_expr())
+    ret ndx
+  }
+  if pk() == TK_ID && (pk1() == sym('=') || pk1() == TK_PLUSEQ ||
+                       pk1() == TK_MINUSEQ || pk1() == TK_MULEQ) {
+    vt := adv()
+    op := adv()
+    ndx := new_node(ND_ASSIGN, line)
+    na[ndx] = tkind[op]
+    tgt := new_node(ND_VAR, line)
+    noff[tgt] = toff[vt]
+    nnlen[tgt] = tlen[vt]
+    add_child(ndx, tgt)
+    add_child(ndx, parse_expr())
+    ret ndx
+  }
+  e := parse_expr()
+  if pk() == sym('=') || pk() == TK_PLUSEQ ||
+     pk() == TK_MINUSEQ || pk() == TK_MULEQ {
+    op := adv()
+    if ntag[e] != ND_INDEX {
+      die(line, "can only assign to a variable or xs[i]")
+    }
+    ndx := new_node(ND_ASSIGN, line)
+    na[ndx] = tkind[op]
+    add_child(ndx, e)
+    add_child(ndx, parse_expr())
+    ret ndx
+  }
+  ndx := new_node(ND_EXPR, line)
+  add_child(ndx, e)
+  ret ndx
+}
+fn parse_expr() -> i64 !io { ret parse_or() }
+fn parse_or() -> i64 !io {
+  e := parse_and()
+  for pk() == TK_OR {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = TK_OR
+    add_child(ndx, e)
+    add_child(ndx, parse_and())
+    e = ndx
+  }
+  ret e
+}
+fn parse_and() -> i64 !io {
+  e := parse_cmp()
+  for pk() == TK_AND {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = TK_AND
+    add_child(ndx, e)
+    add_child(ndx, parse_cmp())
+    e = ndx
+  }
+  ret e
+}
+fn is_cmp(kind:i64) -> bool {
+  ret kind == TK_EQ || kind == TK_NE || kind == TK_LE ||
+      kind == TK_GE || kind == sym('<') || kind == sym('>')
+}
+fn parse_cmp() -> i64 !io {
+  e := parse_add()
+  for is_cmp(pk()) {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = tkind[op]
+    add_child(ndx, e)
+    add_child(ndx, parse_add())
+    e = ndx
+  }
+  ret e
+}
+fn parse_add() -> i64 !io {
+  e := parse_mul()
+  for pk() == sym('+') || pk() == sym('-') {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = tkind[op]
+    add_child(ndx, e)
+    add_child(ndx, parse_mul())
+    e = ndx
+  }
+  ret e
+}
+fn parse_mul() -> i64 !io {
+  e := parse_unary()
+  for pk() == sym('*') || pk() == sym('/') || pk() == sym('%') {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = tkind[op]
+    add_child(ndx, e)
+    add_child(ndx, parse_unary())
+    e = ndx
+  }
+  ret e
+}
+fn parse_unary() -> i64 !io {
+  if pk() == sym('-') || pk() == sym('!') {
+    op := adv()
+    ndx := new_node(ND_UN, tline[op])
+    na[ndx] = tkind[op]
+    add_child(ndx, parse_unary())
+    ret ndx
+  }
+  ret parse_postfix()
+}
+fn parse_postfix() -> i64 !io {
+  e := parse_atom()
+  for accept(sym('[')) {
+    ndx := new_node(ND_INDEX, nline[e])
+    add_child(ndx, e)
+    add_child(ndx, parse_expr())
+    expect(sym(']'), "expected ] after index")
+    e = ndx
+  }
+  ret e
+}
+fn parse_atom() -> i64 !io {
+  t := adv()
+  kind := tkind[t]
+  if kind == TK_INT {
+    ndx := new_node(ND_INT, tline[t])
+    nval[ndx] = tval[t]
+    ret ndx
+  }
+  if kind == TK_CHAR {
+    ndx := new_node(ND_CHAR, tline[t])
+    nval[ndx] = tval[t]
+    ret ndx
+  }
+  if kind == TK_STR {
+    ndx := new_node(ND_STR, tline[t])
+    noff[ndx] = tval[t]
+    nnlen[ndx] = tlen[t]
+    ret ndx
+  }
+  if kind == TK_TRUE || kind == TK_FALSE {
+    ndx := new_node(ND_BOOL, tline[t])
+    if kind == TK_TRUE { nval[ndx] = 1 }
+    ret ndx
+  }
+  if kind == sym('(') {
+    e := parse_expr()
+    expect(sym(')'), "expected )")
+    ret e
+  }
+  if kind == sym('[') {
+    ndx := new_node(ND_ARRAY, tline[t])
+    if !accept(sym(']')) {
+      for true {
+        add_child(ndx, parse_expr())
+        if accept(sym(']')) { break }
+        expect(sym(','), "expected , or ] in array literal")
+      }
+    }
+    ret ndx
+  }
+  if kind == TK_ID {
+    if accept(sym('(')) {
+      ndx := new_node(ND_CALL, tline[t])
+      noff[ndx] = toff[t]
+      nnlen[ndx] = tlen[t]
+      if !accept(sym(')')) {
+        for true {
+          add_child(ndx, parse_expr())
+          if accept(sym(')')) { break }
+          expect(sym(','), "expected , or ) in call")
+        }
+      }
+      ret ndx
+    }
+    ndx := new_node(ND_VAR, tline[t])
+    noff[ndx] = toff[t]
+    nnlen[ndx] = tlen[t]
+    ret ndx
+  }
+  die(tline[t], "unexpected token")
+  ret 0
+}
+
+// ------------------------------------------------------------- checker
+fn push_scope() {
+  scope_starts[scope_depth] = ltop
+  scope_depth += 1
+}
+fn pop_scope() {
+  scope_depth -= 1
+  ltop = scope_starts[scope_depth]
+}
+fn push_local(off:i64, n:i64, ty:i64, slot:i64) {
+  lname_off[ltop] = off
+  lname_len[ltop] = n
+  lty[ltop] = ty
+  lslot[ltop] = slot
+  ltop += 1
+}
+fn find_local(off:i64, n:i64) -> i64 {
+  i := ltop - 1
+  for i >= 0 {
+    if name_eq(off, n, lname_off[i], lname_len[i]) { ret i }
+    i -= 1
+  }
+  ret 0 - 1
+}
+fn always_returns(blk:i64) -> bool {
+  st := nchild[blk]
+  for st >= 0 {
+    if ntag[st] == ND_RET { ret true }
+    if ntag[st] == ND_IF {
+      then_blk := nnext[nchild[st]]
+      else_blk := nnext[then_blk]
+      if nchild[else_blk] >= 0 && always_returns(then_blk) &&
+         always_returns(else_blk) { ret true }
+    }
+    st = nnext[st]
+  }
+  ret false
+}
+fn check_program() !io {
+  main_i := 0 - 1
+  for i in 0..nfns {
+    if src_eq(fname_off[i], fname_len[i], "main") { main_i = i }
+  }
+  if main_i < 0 { die(1, "no main function") }
+  if fnparams[main_i] != 0 { die(fline[main_i], "main takes no arguments") }
+  if fret[main_i] != TY_VOID && fret[main_i] != TY_I64 &&
+     fret[main_i] != TY_I32 {
+    die(fline[main_i], "main must return void, i64 or i32")
+  }
+  checking_global = true
+  cur_io = true
+  cur_ret = TY_VOID
+  ltop = 0
+  scope_depth = 0
+  for g in 0..nglobals {
+    ty := check_expr(ginit[g])
+    if ty == TY_INT { ty = TY_I64 }
+    if ty == TY_VOID { die(nline[ginit[g]], "cannot store void") }
+    gty[g] = ty
+    gdone[g] = 1
+  }
+  checking_global = false
+  for f in 0..nfns {
+    cur_fn = f
+    cur_ret = fret[f]
+    cur_io = fio[f] != 0
+    ltop = 0
+    scope_depth = 0
+    push_scope()
+    for i in 0..fnparams[f] {
+      p := fparam0[f] + i
+      push_local(pname_off[p], pname_len[p], pty[p], 0)
+    }
+    check_block(fbody[f])
+    pop_scope()
+    if fret[f] != TY_VOID && !always_returns(fbody[f]) {
+      die(fline[f], "function may reach its end without ret")
+    }
+  }
+}
+fn check_block(blk:i64) !io {
+  push_scope()
+  st := nchild[blk]
+  for st >= 0 {
+    check_stmt(st)
+    st = nnext[st]
+  }
+  pop_scope()
+}
+fn fits(want:i64, e:i64, what:[]u8) !io {
+  ty := check_expr(e)
+  if ty == TY_INT {
+    if !is_int_ty(want) {
+      eprint("tokc: ")
+      eprint(what)
+      eprint(": integer literal has the wrong type\n")
+      exit(1)
+    }
+    if ntag[e] == ND_INT {
+      v := nval[e]
+      if want == TY_U8 && (v < 0 || v > 255) {
+        die(nline[e], "literal does not fit in u8")
+      }
+      if want == TY_I32 && (v < 0 - 2147483648 || v > 2147483647) {
+        die(nline[e], "literal does not fit in i32")
+      }
+    }
+    ret
+  }
+  if ty != want {
+    eprint("tokc: line ")
+    eprint(nline[e])
+    eprint(": ")
+    eprint(what)
+    eprint(": type mismatch (no implicit conversion; write the conversion)\n")
+    exit(1)
+  }
+}
+fn check_stmt(st:i64) !io {
+  tag := ntag[st]
+  line := nline[st]
+  if tag == ND_DECL {
+    ty := check_expr(nchild[st])
+    if ty == TY_INT { ty = TY_I64 }
+    if ty == TY_VOID { die(line, "cannot store void") }
+    start := scope_starts[scope_depth - 1]
+    for i in start..ltop {
+      if name_eq(noff[st], nnlen[st], lname_off[i], lname_len[i]) {
+        die(line, "already declared in this scope")
+      }
+    }
+    nty[st] = ty
+    push_local(noff[st], nnlen[st], ty, 0)
+    ret
+  }
+  if tag == ND_ASSIGN {
+    tgt := nchild[st]
+    val := nnext[tgt]
+    ty := check_expr(tgt)
+    if na[st] == sym('=') {
+      fits(ty, val, "assignment")
+    } else {
+      if !is_int_ty(ty) { die(line, "compound assignment needs an integer") }
+      fits(ty, val, "assignment")
+    }
+    ret
+  }
+  if tag == ND_RET {
+    if cur_ret == TY_VOID {
+      if nchild[st] >= 0 { die(line, "void function returns a value") }
+    } else {
+      if nchild[st] < 0 { die(line, "ret needs a value") }
+      fits(cur_ret, nchild[st], "ret")
+    }
+    ret
+  }
+  if tag == ND_IF {
+    cond := nchild[st]
+    if check_expr(cond) != TY_BOOL { die(line, "if condition must be bool") }
+    check_block(nnext[cond])
+    check_block(nnext[nnext[cond]])
+    ret
+  }
+  if tag == ND_FORRANGE {
+    lo := nchild[st]
+    hi := nnext[lo]
+    fits(TY_I64, lo, "range start")
+    fits(TY_I64, hi, "range end")
+    push_scope()
+    push_local(noff[st], nnlen[st], TY_I64, 0)
+    loop_depth += 1
+    s2 := nchild[nnext[hi]]
+    for s2 >= 0 { check_stmt(s2); s2 = nnext[s2] }
+    loop_depth -= 1
+    pop_scope()
+    ret
+  }
+  if tag == ND_FORSLICE {
+    xs := nchild[st]
+    ty := check_expr(xs)
+    if !is_slice_ty(ty) { die(line, "for-in needs a slice") }
+    push_scope()
+    push_local(noff[st], nnlen[st], ty - 100, 0)
+    loop_depth += 1
+    s2 := nchild[nnext[xs]]
+    for s2 >= 0 { check_stmt(s2); s2 = nnext[s2] }
+    loop_depth -= 1
+    pop_scope()
+    ret
+  }
+  if tag == ND_FORCOND {
+    cond := nchild[st]
+    if check_expr(cond) != TY_BOOL { die(line, "for condition must be bool") }
+    loop_depth += 1
+    check_block(nnext[cond])
+    loop_depth -= 1
+    ret
+  }
+  if tag == ND_BREAK || tag == ND_CONT {
+    if loop_depth == 0 { die(line, "break/continue outside a loop") }
+    ret
+  }
+  if tag == ND_EXPR {
+    check_expr(nchild[st])
+    ret
+  }
+  die(line, "internal: bad statement")
+}
+fn arg_count(e:i64) -> i64 {
+  n := 0
+  a := nchild[e]
+  for a >= 0 { n += 1; a = nnext[a] }
+  ret n
+}
+fn arg_at(e:i64, idx:i64) -> i64 {
+  a := nchild[e]
+  for idx > 0 { a = nnext[a]; idx -= 1 }
+  ret a
+}
+fn need_io(name:[]u8, line:i64) !io {
+  if !cur_io {
+    eprint("tokc: line ")
+    eprint(line)
+    eprint(": ")
+    eprint(name)
+    eprint(" needs !io on the function signature\n")
+    exit(1)
+  }
+}
+fn check_expr(e:i64) -> i64 !io {
+  tag := ntag[e]
+  line := nline[e]
+  ty := TY_I64
+  if tag == ND_INT { ty = TY_INT }
+  else if tag == ND_CHAR { ty = TY_U8 }
+  else if tag == ND_BOOL { ty = TY_BOOL }
+  else if tag == ND_STR { ty = 100 + TY_U8 }
+  else if tag == ND_VAR {
+    li := find_local(noff[e], nnlen[e])
+    if li >= 0 { ty = lty[li] }
+    else {
+      gi := find_global(noff[e], nnlen[e])
+      if gi < 0 || (checking_global && gdone[gi] == 0) {
+        die(line, "unknown variable")
+      }
+      ty = gty[gi]
+    }
+  }
+  else if tag == ND_ARRAY {
+    if nchild[e] < 0 {
+      die(line, "empty array literal has no element type")
+    }
+    et := check_expr(nchild[e])
+    if et == TY_INT { et = TY_I64 }
+    a := nnext[nchild[e]]
+    for a >= 0 { fits(et, a, "array element"); a = nnext[a] }
+    ty = 100 + et
+  }
+  else if tag == ND_INDEX {
+    bt := check_expr(nchild[e])
+    if !is_slice_ty(bt) { die(line, "indexing a non-slice, not a slice") }
+    fits(TY_I64, nnext[nchild[e]], "index")
+    ty = bt - 100
+  }
+  else if tag == ND_UN {
+    xt := check_expr(nchild[e])
+    if na[e] == sym('-') {
+      if xt == TY_INT { ty = TY_INT }
+      else if xt == TY_I64 || xt == TY_I32 { ty = xt }
+      else { die(line, "unary - needs i64/i32") }
+    } else {
+      if xt != TY_BOOL { die(line, "! needs bool") }
+      ty = TY_BOOL
+    }
+  }
+  else if tag == ND_BIN {
+    op := na[e]
+    lt := check_expr(nchild[e])
+    rt := check_expr(nnext[nchild[e]])
+    if op == TK_AND || op == TK_OR {
+      if lt != TY_BOOL || rt != TY_BOOL {
+        die(line, "&& and || need bool operands")
+      }
+      ty = TY_BOOL
+    } else {
+      if lt == TY_INT && is_int_ty(rt) { lt = rt }
+      if rt == TY_INT && is_int_ty(lt) { rt = lt }
+      if lt == TY_INT && rt == TY_INT { lt = TY_I64; rt = TY_I64 }
+      if lt != rt {
+        die(line, "operand types differ (no implicit conversion)")
+      }
+      if op == sym('+') || op == sym('-') || op == sym('*') ||
+         op == sym('/') || op == sym('%') {
+        if !is_int_ty(lt) { die(line, "arithmetic needs integers") }
+        ty = lt
+      } else {
+        if !is_int_ty(lt) && lt != TY_BOOL {
+          die(line, "cannot compare these values")
+        }
+        ty = TY_BOOL
+      }
+    }
+  }
+  else if tag == ND_CALL { ty = check_call(e) }
+  else { die(line, "internal: bad expression") }
+  nty[e] = ty
+  ret ty
+}
+fn check_call(e:i64) -> i64 !io {
+  line := nline[e]
+  off := noff[e]
+  n := nnlen[e]
+  argc := arg_count(e)
+  if src_eq(off, n, "i64") || src_eq(off, n, "i32") ||
+     src_eq(off, n, "u8") {
+    if argc != 1 { die(line, "conversion takes one argument") }
+    t := check_expr(arg_at(e, 0))
+    if !is_int_ty(t) && t != TY_INT {
+      die(line, "cannot convert this value to an integer")
+    }
+    if src_eq(off, n, "i64") { ret TY_I64 }
+    if src_eq(off, n, "i32") { ret TY_I32 }
+    ret TY_U8
+  }
+  if src_eq(off, n, "len") {
+    if argc != 1 || !is_slice_ty(check_expr(arg_at(e, 0))) {
+      die(line, "len(xs) takes one slice")
+    }
+    ret TY_I64
+  }
+  if src_eq(off, n, "sub") {
+    if argc != 3 { die(line, "sub(xs, lo, hi) takes three arguments") }
+    t := check_expr(arg_at(e, 0))
+    if !is_slice_ty(t) { die(line, "sub needs a slice") }
+    fits(TY_I64, arg_at(e, 1), "sub start")
+    fits(TY_I64, arg_at(e, 2), "sub end")
+    ret t
+  }
+  if src_eq(off, n, "alloc") {
+    if argc != 2 { die(line, "alloc is written alloc(T, n)") }
+    a0 := arg_at(e, 0)
+    if ntag[a0] != ND_VAR { die(line, "alloc is written alloc(T, n)") }
+    et := 0
+    if src_eq(noff[a0], nnlen[a0], "i64") { et = TY_I64 }
+    if src_eq(noff[a0], nnlen[a0], "i32") { et = TY_I32 }
+    if src_eq(noff[a0], nnlen[a0], "u8") { et = TY_U8 }
+    if src_eq(noff[a0], nnlen[a0], "bool") { et = TY_BOOL }
+    if et == 0 { die(line, "alloc element type must be i64/i32/u8/bool") }
+    na[e] = et
+    fits(TY_I64, arg_at(e, 1), "alloc count")
+    ret 100 + et
+  }
+  if src_eq(off, n, "print") || src_eq(off, n, "eprint") {
+    if src_eq(off, n, "print") { need_io("print", line) }
+    else { need_io("eprint", line) }
+    if argc != 1 { die(line, "print(x) takes one argument") }
+    t := check_expr(arg_at(e, 0))
+    if !is_int_ty(t) && t != TY_BOOL && t != 100 + TY_U8 && t != TY_INT {
+      die(line, "print cannot print this value")
+    }
+    ret TY_VOID
+  }
+  if src_eq(off, n, "readfile") {
+    need_io("readfile", line)
+    if argc != 1 { die(line, "readfile(path) takes one argument") }
+    fits(100 + TY_U8, arg_at(e, 0), "readfile path")
+    ret 100 + TY_U8
+  }
+  if src_eq(off, n, "writefile") {
+    need_io("writefile", line)
+    if argc != 2 { die(line, "writefile(path, data) takes two arguments") }
+    fits(100 + TY_U8, arg_at(e, 0), "writefile path")
+    fits(100 + TY_U8, arg_at(e, 1), "writefile data")
+    ret TY_BOOL
+  }
+  if src_eq(off, n, "nargs") {
+    need_io("nargs", line)
+    if argc != 0 { die(line, "nargs() takes no arguments") }
+    ret TY_I64
+  }
+  if src_eq(off, n, "arg") {
+    need_io("arg", line)
+    if argc != 1 { die(line, "arg(n) takes one argument") }
+    fits(TY_I64, arg_at(e, 0), "arg index")
+    ret 100 + TY_U8
+  }
+  if src_eq(off, n, "exit") {
+    need_io("exit", line)
+    if argc != 1 { die(line, "exit(code) takes one argument") }
+    fits(TY_I64, arg_at(e, 0), "exit code")
+    ret TY_VOID
+  }
+  f := find_fn(off, n)
+  if f < 0 { die(line, "unknown function") }
+  if fio[f] != 0 && !cur_io {
+    die(line, "callee has !io; caller must declare !io")
+  }
+  if argc != fnparams[f] { die(line, "wrong number of arguments") }
+  for i in 0..argc {
+    fits(pty[fparam0[f] + i], arg_at(e, i), "argument")
+  }
+  na[e] = f
+  ret fret[f]
+}
+
+// ------------------------------------------------------------- optimiser
+// Constant folding (never folding a trap away), dead-function
+// elimination; strength reduction, provable bounds-check removal,
+// dead branches and tail calls happen in codegen. Defined
+// behaviour is preserved exactly, as in the Python optimiser.
+fn copy_node(dst:i64, srcn:i64) {
+  keep_next := nnext[dst]
+  ntag[dst] = ntag[srcn]
+  na[dst] = na[srcn]
+  nb[dst] = nb[srcn]
+  nc[dst] = nc[srcn]
+  nd[dst] = nd[srcn]
+  ne[dst] = ne[srcn]
+  nchild[dst] = nchild[srcn]
+  nlast[dst] = nlast[srcn]
+  nval[dst] = nval[srcn]
+  noff[dst] = noff[srcn]
+  nnlen[dst] = nnlen[srcn]
+  nty[dst] = nty[srcn]
+  nnext[dst] = keep_next
+}
+fn make_int(e:i64, v:i64) {
+  ntag[e] = ND_INT
+  nval[e] = v
+  nchild[e] = 0 - 1
+  nty[e] = TY_INT
+}
+fn make_bool(e:i64, v:bool) {
+  ntag[e] = ND_BOOL
+  nval[e] = 0
+  if v { nval[e] = 1 }
+  nchild[e] = 0 - 1
+  nty[e] = TY_BOOL
+}
+fn fold_expr(e:i64) {
+  if e < 0 { ret }
+  tag := ntag[e]
+  if tag == ND_BIN {
+    l := nchild[e]
+    r := nnext[l]
+    fold_expr(l)
+    fold_expr(r)
+    op := na[e]
+    if op == TK_AND && ntag[l] == ND_BOOL {
+      if nval[l] != 0 { copy_node(e, r) } else { make_bool(e, false) }
+      ret
+    }
+    if op == TK_OR && ntag[l] == ND_BOOL {
+      if nval[l] != 0 { make_bool(e, true) } else { copy_node(e, r) }
+      ret
+    }
+    if op == sym('+') && ntag[r] == ND_INT && nval[r] == 0 {
+      copy_node(e, l); ret
+    }
+    if op == sym('+') && ntag[l] == ND_INT && nval[l] == 0 {
+      copy_node(e, r); ret
+    }
+    if op == sym('-') && ntag[r] == ND_INT && nval[r] == 0 {
+      copy_node(e, l); ret
+    }
+    if op == sym('*') && ntag[r] == ND_INT && nval[r] == 1 {
+      copy_node(e, l); ret
+    }
+    if op == sym('*') && ntag[l] == ND_INT && nval[l] == 1 {
+      copy_node(e, r); ret
+    }
+    if op == sym('*') && ntag[r] == ND_INT && nval[r] == 0 &&
+       (ntag[l] == ND_VAR || ntag[l] == ND_INT) {
+      make_int(e, 0); ret
+    }
+    if op == sym('/') && ntag[r] == ND_INT && nval[r] == 1 {
+      copy_node(e, l); ret
+    }
+    if ntag[l] == ND_INT && ntag[r] == ND_INT {
+      a := nval[l]
+      b := nval[r]
+      if op == sym('+') { make_int(e, a + b) }
+      else if op == sym('-') { make_int(e, a - b) }
+      else if op == sym('*') { make_int(e, a * b) }
+      else if op == sym('/') { if b != 0 { make_int(e, a / b) } }
+      else if op == sym('%') { if b != 0 { make_int(e, a % b) } }
+      else if op == TK_EQ { make_bool(e, a == b) }
+      else if op == TK_NE { make_bool(e, a != b) }
+      else if op == TK_LE { make_bool(e, a <= b) }
+      else if op == TK_GE { make_bool(e, a >= b) }
+      else if op == sym('<') { make_bool(e, a < b) }
+      else if op == sym('>') { make_bool(e, a > b) }
+    }
+    ret
+  }
+  if tag == ND_UN {
+    x := nchild[e]
+    fold_expr(x)
+    if na[e] == sym('-') && ntag[x] == ND_INT {
+      make_int(e, 0 - nval[x])
+    }
+    if na[e] == sym('!') && ntag[x] == ND_BOOL {
+      make_bool(e, nval[x] == 0)
+    }
+    ret
+  }
+  if tag == ND_CALL {
+    a := nchild[e]
+    for a >= 0 { fold_expr(a); a = nnext[a] }
+    if src_eq(noff[e], nnlen[e], "len") && arg_count(e) == 1 {
+      x := arg_at(e, 0)
+      if ntag[x] == ND_STR { make_int(e, nnlen[x]) }
+      if ntag[x] == ND_ARRAY { make_int(e, arg_count(x)) }
+    }
+    if (src_eq(noff[e], nnlen[e], "i64") ||
+        src_eq(noff[e], nnlen[e], "i32") ||
+        src_eq(noff[e], nnlen[e], "u8")) && arg_count(e) == 1 {
+      x := arg_at(e, 0)
+      if ntag[x] == ND_INT {
+        v := nval[x]
+        if src_eq(noff[e], nnlen[e], "u8") { v = i64(u8(v)) }
+        if src_eq(noff[e], nnlen[e], "i32") { v = i64(i32(v)) }
+        make_int(e, v)
+      }
+    }
+    ret
+  }
+  // array / index: fold children
+  a := nchild[e]
+  for a >= 0 { fold_expr(a); a = nnext[a] }
+}
+fn fold_stmt(st:i64) {
+  tag := ntag[st]
+  if tag == ND_IF {
+    fold_expr(nchild[st])
+    fold_block(nnext[nchild[st]])
+    fold_block(nnext[nnext[nchild[st]]])
+    ret
+  }
+  if tag == ND_FORRANGE {
+    fold_expr(nchild[st])
+    fold_expr(nnext[nchild[st]])
+    fold_block(nnext[nnext[nchild[st]]])
+    ret
+  }
+  if tag == ND_FORSLICE {
+    fold_expr(nchild[st])
+    fold_block(nnext[nchild[st]])
+    ret
+  }
+  if tag == ND_FORCOND {
+    fold_expr(nchild[st])
+    fold_block(nnext[nchild[st]])
+    ret
+  }
+  a := nchild[st]
+  for a >= 0 { fold_expr(a); a = nnext[a] }
+}
+fn fold_block(blk:i64) {
+  st := nchild[blk]
+  for st >= 0 { fold_stmt(st); st = nnext[st] }
+}
+fn mark_reachable() {
+  for f in 0..nfns { freach[f] = 0 }
+  for f in 0..nfns {
+    if src_eq(fname_off[f], fname_len[f], "main") { freach[f] = 1 }
+  }
+  // calls from global initialisers keep functions alive: scan all
+  // nodes outside function bodies conservatively via ginit ranges
+  changed := true
+  for changed {
+    changed = false
+    for f in 0..nfns {
+      if freach[f] != 0 {
+        for ndx in fnode0[f]..fnode1[f] {
+          if ntag[ndx] == ND_CALL && na[ndx] >= 0 &&
+             freach[na[ndx]] == 0 {
+            freach[na[ndx]] = 1
+            changed = true
+          }
+        }
+      }
+    }
+    for g in 0..nglobals {
+      // walk init expression tree for calls
+      if scan_calls(ginit[g]) { changed = true }
+    }
+  }
+}
+fn scan_calls(e:i64) -> bool {
+  found := false
+  if e < 0 { ret false }
+  if ntag[e] == ND_CALL && na[e] >= 0 && freach[na[e]] == 0 {
+    freach[na[e]] = 1
+    found = true
+  }
+  a := nchild[e]
+  for a >= 0 {
+    if scan_calls(a) { found = true }
+    a = nnext[a]
+  }
+  ret found
+}
+fn optimise() {
+  if !opt { ret }
+  for g in 0..nglobals { fold_expr(ginit[g]) }
+  for f in 0..nfns { fold_block(fbody[f]) }
+  mark_reachable()
+}
+
+// ------------------------------------------------------------- codegen
+// Value invariant, as in the Python compiler: scalar in the primary
+// register (a0 / rax), i32 sign-extended, u8 zero-extended, bool
+// 0/1; a slice is (ptr, len) in (primary, secondary) = (a0,a1) /
+// (rax,rdx). Locals have frame slots in source order; expressions
+// use an explicit push/pop stack. Optimisations on top: folding
+// (above), dead functions/branches, strength reduction, provable
+// bounds-check removal, tail calls.
+fn is_x86() -> bool { ret target == 1 }
+fn preg() -> []u8 { if is_x86() { ret "rax" } ret "a0" }
+fn sreg() -> []u8 { if is_x86() { ret "rdx" } ret "a1" }
+fn treg() -> []u8 { if is_x86() { ret "rcx" } ret "t1" }
+fn treg2() -> []u8 { if is_x86() { ret "r8" } ret "t2" }
+fn treg3() -> []u8 { if is_x86() { ret "r9" } ret "t0" }
+fn argreg(i:i64) -> []u8 {
+  if is_x86() {
+    if i == 0 { ret "rdi" }
+    if i == 1 { ret "rsi" }
+    if i == 2 { ret "rdx" }
+    if i == 3 { ret "rcx" }
+    if i == 4 { ret "r8" }
+    ret "r9"
+  }
+  if i == 0 { ret "a0" }
+  if i == 1 { ret "a1" }
+  if i == 2 { ret "a2" }
+  if i == 3 { ret "a3" }
+  if i == 4 { ret "a4" }
+  if i == 5 { ret "a5" }
+  if i == 6 { ret "a6" }
+  ret "a7"
+}
+fn max_argregs() -> i64 { if is_x86() { ret 6 } ret 8 }
+fn new_label() -> i64 { label_n += 1; ret label_n }
+fn emit_label(l:i64) { o(".L"); on(l); o(":\n") }
+fn emit_jmp(l:i64) {
+  if is_x86() { o("  jmp .L") } else { o("  j .L") }
+  on(l)
+  o("\n")
+}
+fn emit_jmp_false(l:i64) {
+  if is_x86() {
+    o("  test rax, rax\n  jz .L")
+  } else {
+    o("  beqz a0, .L")
+  }
+  on(l)
+  o("\n")
+}
+fn push_p() {
+  if is_x86() { o("  push rax\n") }
+  else { o("  addi sp, sp, -16\n  sd a0, 0(sp)\n") }
+}
+fn push_s() {
+  if is_x86() { o("  push rdx\n") }
+  else { o("  addi sp, sp, -16\n  sd a1, 0(sp)\n") }
+}
+fn pop_reg(r:[]u8) {
+  if is_x86() {
+    o("  pop "); o(r); o("\n")
+  } else {
+    o("  ld "); o(r); o(", 0(sp)\n  addi sp, sp, 16\n")
+  }
+}
+fn const_p(v:i64) {
+  if is_x86() { o("  mov rax, ") } else { o("  li a0, ") }
+  on(v)
+  o("\n")
+}
+fn mov_p(r:[]u8) {
+  // primary = r
+  if lit_eq(r, preg()) { ret }
+  if is_x86() { o("  mov rax, ") } else { o("  mv a0, ") }
+  o(r)
+  o("\n")
+}
+fn mov_to(r:[]u8) {
+  // r = primary
+  if lit_eq(r, preg()) { ret }
+  if is_x86() { o("  mov "); o(r); o(", rax\n") }
+  else { o("  mv "); o(r); o(", a0\n") }
+}
+fn load_slot(off:i64) {
+  if is_x86() {
+    o("  mov rax, [rbp")
+    if off >= 0 { oc('+') }
+    on(off)
+    o("]\n")
+  } else {
+    o("  ld a0, "); on(off); o("(s0)\n")
+  }
+}
+fn load_slot2(off:i64) {
+  if is_x86() {
+    o("  mov rdx, [rbp")
+    if off + 8 >= 0 { oc('+') }
+    on(off + 8)
+    o("]\n")
+  } else {
+    o("  ld a1, "); on(off + 8); o("(s0)\n")
+  }
+}
+fn store_slot(off:i64) {
+  if is_x86() {
+    o("  mov [rbp")
+    if off >= 0 { oc('+') }
+    on(off)
+    o("], rax\n")
+  } else {
+    o("  sd a0, "); on(off); o("(s0)\n")
+  }
+}
+fn store_slot2(off:i64) {
+  if is_x86() {
+    o("  mov [rbp")
+    if off + 8 >= 0 { oc('+') }
+    on(off + 8)
+    o("], rdx\n")
+  } else {
+    o("  sd a1, "); on(off + 8); o("(s0)\n")
+  }
+}
+fn store_secondary(off:i64) {
+  if is_x86() {
+    o("  mov [rbp")
+    if off >= 0 { oc('+') }
+    on(off)
+    o("], rdx\n")
+  } else {
+    o("  sd a1, "); on(off); o("(s0)\n")
+  }
+}
+fn load_global(g:i64) {
+  if is_x86() {
+    o("  mov rax, [rip+__g_")
+    o_src(gname_off[g], gname_len[g])
+    o("]\n")
+  } else {
+    o("  la t0, __g_")
+    o_src(gname_off[g], gname_len[g])
+    o("\n  ld a0, 0(t0)\n")
+  }
+}
+fn load_global2(g:i64) {
+  if is_x86() {
+    o("  mov rdx, [rip+__g_")
+    o_src(gname_off[g], gname_len[g])
+    o("+8]\n")
+  } else {
+    o("  la t0, __g_")
+    o_src(gname_off[g], gname_len[g])
+    o("\n  ld a1, 8(t0)\n")
+  }
+}
+fn store_global(g:i64) {
+  if is_x86() {
+    o("  mov [rip+__g_")
+    o_src(gname_off[g], gname_len[g])
+    o("], rax\n")
+  } else {
+    o("  la t0, __g_")
+    o_src(gname_off[g], gname_len[g])
+    o("\n  sd a0, 0(t0)\n")
+  }
+}
+fn store_global2(g:i64) {
+  if is_x86() {
+    o("  mov [rip+__g_")
+    o_src(gname_off[g], gname_len[g])
+    o("+8], rdx\n")
+  } else {
+    o("  la t0, __g_")
+    o_src(gname_off[g], gname_len[g])
+    o("\n  sd a1, 8(t0)\n")
+  }
+}
+fn call_lit(name:[]u8) {
+  o("  call ")
+  o(name)
+  o("\n")
+}
+fn fn_label(f:i64) {
+  if src_eq(fname_off[f], fname_len[f], "main") {
+    o("tok_main")
+  } else {
+    o_src(fname_off[f], fname_len[f])
+  }
+}
+fn wrap_ty(ty:i64) {
+  if ty == TY_U8 {
+    if is_x86() { o("  and rax, 255\n") }
+    else { o("  andi a0, a0, 255\n") }
+  }
+  if ty == TY_I32 {
+    if is_x86() { o("  movsxd rax, eax\n") }
+    else { o("  sext.w a0, a0\n") }
+  }
+}
+
+// frame layout: one slot per declaration, source order, no reuse
+fn alloc_slot(nbytes:i64) -> i64 {
+  next_off += nbytes
+  ret 0 - next_off
+}
+fn layout_block(blk:i64) {
+  st := nchild[blk]
+  for st >= 0 { layout_stmt(st); st = nnext[st] }
+}
+fn layout_stmt(st:i64) {
+  tag := ntag[st]
+  if tag == ND_DECL {
+    if is_slice_ty(nty[st]) { nslot[st] = alloc_slot(16) }
+    else { nslot[st] = alloc_slot(8) }
+    ret
+  }
+  if tag == ND_IF {
+    layout_block(nnext[nchild[st]])
+    layout_block(nnext[nnext[nchild[st]]])
+    ret
+  }
+  if tag == ND_FORRANGE {
+    nslot[st] = alloc_slot(8)
+    na[st] = alloc_slot(8)
+    layout_block(nnext[nnext[nchild[st]]])
+    ret
+  }
+  if tag == ND_FORSLICE {
+    nslot[st] = alloc_slot(8)
+    na[st] = alloc_slot(8)
+    nb[st] = alloc_slot(8)
+    nc[st] = alloc_slot(8)
+    layout_block(nnext[nchild[st]])
+    ret
+  }
+  if tag == ND_FORCOND {
+    layout_block(nnext[nchild[st]])
+    ret
+  }
+}
+
+fn gen_block(blk:i64) !io {
+  push_scope()
+  st := nchild[blk]
+  for st >= 0 { gen_stmt(st); st = nnext[st] }
+  pop_scope()
+}
+fn gen_stmts(blk:i64) !io {
+  st := nchild[blk]
+  for st >= 0 { gen_stmt(st); st = nnext[st] }
+}
+fn load_elem_slots(ptr_off:i64, idx_off:i64, et:i64) {
+  if is_x86() {
+    o("  mov rcx, [rbp")
+    if ptr_off >= 0 { oc('+') }
+    on(ptr_off)
+    o("]\n  mov rax, [rbp")
+    if idx_off >= 0 { oc('+') }
+    on(idx_off)
+    o("]\n")
+    if esize(et) == 8 { o("  mov rax, [rcx+rax*8]\n") }
+    else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx+rax*4]\n") }
+    else { o("  movzx rax, byte ptr [rcx+rax]\n") }
+  } else {
+    o("  ld t0, "); on(ptr_off); o("(s0)\n")
+    o("  ld t1, "); on(idx_off); o("(s0)\n")
+    if esize(et) == 8 { o("  slli t1, t1, 3\n") }
+    if esize(et) == 4 { o("  slli t1, t1, 2\n") }
+    o("  add t0, t0, t1\n")
+    if esize(et) == 8 { o("  ld a0, 0(t0)\n") }
+    else if esize(et) == 4 { o("  lw a0, 0(t0)\n") }
+    else { o("  lbu a0, 0(t0)\n") }
+  }
+}
+fn gen_stmt(st:i64) !io {
+  o_line_comment(nline[st])
+  tag := ntag[st]
+  if tag == ND_DECL {
+    gen_expr(nchild[st])
+    store_slot(nslot[st])
+    if is_slice_ty(nty[st]) { store_slot2(nslot[st]) }
+    push_local(noff[st], nnlen[st], nty[st], nslot[st])
+    ret
+  }
+  if tag == ND_ASSIGN {
+    tgt := nchild[st]
+    val := nnext[tgt]
+    if ntag[tgt] == ND_VAR {
+      li := find_local(noff[tgt], nnlen[tgt])
+      if na[st] == sym('=') {
+        gen_expr(val)
+        if li >= 0 {
+          store_slot(lslot[li])
+          if is_slice_ty(lty[li]) { store_slot2(lslot[li]) }
+        } else {
+          gi := find_global(noff[tgt], nnlen[tgt])
+          store_global(gi)
+          if is_slice_ty(gty[gi]) { store_global2(gi) }
+        }
+      } else {
+        gen_expr(tgt)
+        push_p()
+        gen_expr(val)
+        emit_binop(compound_op(na[st]), nty[tgt])
+        if li >= 0 { store_slot(lslot[li]) }
+        else { store_global(find_global(noff[tgt], nnlen[tgt])) }
+      }
+      ret
+    }
+    gen_index_store(st)
+    ret
+  }
+  if tag == ND_RET {
+    e := nchild[st]
+    if opt && e >= 0 && ntag[e] == ND_CALL && na[e] >= 0 &&
+       !is_builtin(noff[e], nnlen[e]) {
+      // tail call: args to registers, tear frame down, jump
+      gen_call_args(e)
+      gen_epilogue()
+      if is_x86() { o("  jmp ") } else { o("  j ") }
+      fn_label(na[e])
+      o("\n")
+      ret
+    }
+    if e >= 0 { gen_expr(e) }
+    emit_jmp(ret_label)
+    ret
+  }
+  if tag == ND_EXPR {
+    gen_expr(nchild[st])
+    ret
+  }
+  if tag == ND_IF {
+    cond := nchild[st]
+    then_blk := nnext[cond]
+    else_blk := nnext[then_blk]
+    if opt && ntag[cond] == ND_BOOL {
+      o("# dead branch eliminated\n")
+      if nval[cond] != 0 { gen_block(then_blk) }
+      else { gen_block(else_blk) }
+      ret
+    }
+    lelse := new_label()
+    lend := new_label()
+    gen_expr(cond)
+    emit_jmp_false(lelse)
+    gen_block(then_blk)
+    emit_jmp(lend)
+    emit_label(lelse)
+    gen_block(else_blk)
+    emit_label(lend)
+    ret
+  }
+  if tag == ND_FORCOND {
+    cond := nchild[st]
+    if opt && ntag[cond] == ND_BOOL && nval[cond] == 0 {
+      o("# dead loop eliminated\n")
+      ret
+    }
+    ltop := new_label()
+    lend := new_label()
+    emit_label(ltop)
+    gen_expr(cond)
+    emit_jmp_false(lend)
+    break_labels[loop_top] = lend
+    cont_labels[loop_top] = ltop
+    loop_top += 1
+    gen_block(nnext[cond])
+    loop_top -= 1
+    emit_jmp(ltop)
+    emit_label(lend)
+    ret
+  }
+  if tag == ND_FORRANGE {
+    lo := nchild[st]
+    hi := nnext[lo]
+    body := nnext[hi]
+    gen_expr(lo)
+    store_slot(nslot[st])
+    gen_expr(hi)
+    store_slot(na[st])
+    ltop := new_label()
+    lcont := new_label()
+    lend := new_label()
+    emit_label(ltop)
+    load_slot(nslot[st])
+    push_p()
+    load_slot(na[st])
+    emit_binop(sym('<'), TY_I64)
+    emit_jmp_false(lend)
+    push_scope()
+    push_local(noff[st], nnlen[st], TY_I64, nslot[st])
+    proven := false
+    if opt && ntag[lo] == ND_INT && nval[lo] == 0 &&
+       ntag[hi] == ND_CALL && src_eq(noff[hi], nnlen[hi], "len") &&
+       arg_count(hi) == 1 && ntag[arg_at(hi, 0)] == ND_VAR {
+      xs := arg_at(hi, 0)
+      prov_soff[prov_top] = noff[xs]
+      prov_slen[prov_top] = nnlen[xs]
+      prov_ioff[prov_top] = noff[st]
+      prov_ilen[prov_top] = nnlen[st]
+      prov_top += 1
+      proven = true
+      o("# bounds check proven in this loop, omitted where used\n")
+    }
+    break_labels[loop_top] = lend
+    cont_labels[loop_top] = lcont
+    loop_top += 1
+    gen_stmts(body)
+    loop_top -= 1
+    if proven { prov_top -= 1 }
+    pop_scope()
+    emit_label(lcont)
+    load_slot(nslot[st])
+    if is_x86() { o("  add rax, 1\n") }
+    else { o("  addi a0, a0, 1\n") }
+    store_slot(nslot[st])
+    emit_jmp(ltop)
+    emit_label(lend)
+    ret
+  }
+  if tag == ND_FORSLICE {
+    xs := nchild[st]
+    body := nnext[xs]
+    et := nty[xs] - 100
+    gen_expr(xs)
+    store_slot(nslot[st])
+    store_secondary(na[st])
+    const_p(0)
+    store_slot(nb[st])
+    ltop := new_label()
+    lcont := new_label()
+    lend := new_label()
+    emit_label(ltop)
+    load_slot(nb[st])
+    push_p()
+    load_slot(na[st])
+    emit_binop(sym('<'), TY_I64)
+    emit_jmp_false(lend)
+    load_elem_slots(nslot[st], nb[st], et)
+    store_slot(nc[st])
+    push_scope()
+    push_local(noff[st], nnlen[st], et, nc[st])
+    break_labels[loop_top] = lend
+    cont_labels[loop_top] = lcont
+    loop_top += 1
+    gen_stmts(body)
+    loop_top -= 1
+    pop_scope()
+    emit_label(lcont)
+    load_slot(nb[st])
+    if is_x86() { o("  add rax, 1\n") }
+    else { o("  addi a0, a0, 1\n") }
+    store_slot(nb[st])
+    emit_jmp(ltop)
+    emit_label(lend)
+    ret
+  }
+  if tag == ND_BREAK {
+    emit_jmp(break_labels[loop_top - 1])
+    ret
+  }
+  if tag == ND_CONT {
+    emit_jmp(cont_labels[loop_top - 1])
+    ret
+  }
+  die(nline[st], "internal: bad statement in codegen")
+}
+fn compound_op(kind:i64) -> i64 {
+  if kind == TK_PLUSEQ { ret sym('+') }
+  if kind == TK_MINUSEQ { ret sym('-') }
+  ret sym('*')
+}
+fn gen_index_store(st:i64) !io {
+  tgt := nchild[st]
+  val := nnext[tgt]
+  et := nty[tgt]
+  gen_index_addr(tgt)
+  gen_expr(val)
+  if na[st] != sym('=') {
+    push_p()
+    if is_x86() {
+      o("  mov rcx, [rsp+8]\n")
+      if esize(et) == 8 { o("  mov rax, [rcx]\n") }
+      else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx]\n") }
+      else { o("  movzx rax, byte ptr [rcx]\n") }
+    } else {
+      o("  ld t0, 16(sp)\n")
+      if esize(et) == 8 { o("  ld a0, 0(t0)\n") }
+      else if esize(et) == 4 { o("  lw a0, 0(t0)\n") }
+      else { o("  lbu a0, 0(t0)\n") }
+    }
+    pop_reg(treg())
+    emit_binop_left_primary(compound_op(na[st]), et)
+  }
+  if is_x86() {
+    o("  pop rcx\n")
+    if esize(et) == 8 { o("  mov [rcx], rax\n") }
+    else if esize(et) == 4 { o("  mov [rcx], eax\n") }
+    else { o("  mov [rcx], al\n") }
+  } else {
+    pop_reg("t0")
+    if esize(et) == 8 { o("  sd a0, 0(t0)\n") }
+    else if esize(et) == 4 { o("  sw a0, 0(t0)\n") }
+    else { o("  sb a0, 0(t0)\n") }
+  }
+}
+
+// primary = left op primary, left popped from stack into treg
+fn emit_binop(op:i64, ty:i64) {
+  if is_x86() {
+    o("  pop rcx\n")
+    if op == sym('/') || op == sym('%') {
+      o("  test rax, rax\n  jz __trap_div0\n")
+      o("  mov r8, rax\n  mov rax, rcx\n  cqo\n  idiv r8\n")
+      if op == sym('%') { o("  mov rax, rdx\n") }
+    } else if op == sym('+') || op == sym('-') || op == sym('*') {
+      o("  xchg rax, rcx\n")
+      if op == sym('+') { o("  add rax, rcx\n") }
+      if op == sym('-') { o("  sub rax, rcx\n") }
+      if op == sym('*') { o("  imul rax, rcx\n") }
+    } else {
+      o("  cmp rcx, rax\n")
+      if op == TK_EQ { o("  sete al\n") }
+      if op == TK_NE { o("  setne al\n") }
+      if op == sym('<') { o("  setl al\n") }
+      if op == TK_LE { o("  setle al\n") }
+      if op == sym('>') { o("  setg al\n") }
+      if op == TK_GE { o("  setge al\n") }
+      o("  movzx rax, al\n")
+    }
+  } else {
+    pop_reg("t1")
+    if op == sym('/') || op == sym('%') {
+      o("  beqz a0, __trap_div0\n")
+    }
+    if op == sym('+') { o("  add a0, t1, a0\n") }
+    else if op == sym('-') { o("  sub a0, t1, a0\n") }
+    else if op == sym('*') { o("  mul a0, t1, a0\n") }
+    else if op == sym('/') { o("  div a0, t1, a0\n") }
+    else if op == sym('%') { o("  rem a0, t1, a0\n") }
+    else if op == sym('<') { o("  slt a0, t1, a0\n") }
+    else if op == sym('>') { o("  slt a0, a0, t1\n") }
+    else if op == TK_EQ { o("  xor a0, t1, a0\n  seqz a0, a0\n") }
+    else if op == TK_NE { o("  xor a0, t1, a0\n  snez a0, a0\n") }
+    else if op == TK_LE { o("  slt a0, a0, t1\n  xori a0, a0, 1\n") }
+    else if op == TK_GE { o("  slt a0, t1, a0\n  xori a0, a0, 1\n") }
+  }
+  if op == sym('+') || op == sym('-') || op == sym('*') ||
+     op == sym('/') || op == sym('%') {
+    wrap_ty(ty)
+  }
+}
+// primary = primary op treg (compound index assignment)
+fn emit_binop_left_primary(op:i64, ty:i64) {
+  if is_x86() {
+    if op == sym('+') { o("  add rax, rcx\n") }
+    if op == sym('-') { o("  sub rax, rcx\n") }
+    if op == sym('*') { o("  imul rax, rcx\n") }
+  } else {
+    if op == sym('+') { o("  add a0, a0, t1\n") }
+    if op == sym('-') { o("  sub a0, a0, t1\n") }
+    if op == sym('*') { o("  mul a0, a0, t1\n") }
+  }
+  wrap_ty(ty)
+}
+fn is_pow2(v:i64) -> bool { ret v > 1 && v % 2 == 0 && is_pow2_half(v) }
+fn is_pow2_half(v:i64) -> bool {
+  for v > 1 {
+    if v % 2 != 0 { ret false }
+    v = v / 2
+  }
+  ret true
+}
+fn log2_pow2(v:i64) -> i64 {
+  k := 0
+  for v > 1 { v = v / 2; k += 1 }
+  ret k
+}
+fn proven_bounds(base:i64, idx:i64) -> bool {
+  if !opt { ret false }
+  if ntag[base] == ND_VAR && ntag[idx] == ND_VAR {
+    for i in 0..prov_top {
+      if name_eq(noff[base], nnlen[base], prov_soff[i], prov_slen[i]) &&
+         name_eq(noff[idx], nnlen[idx], prov_ioff[i], prov_ilen[i]) {
+        ret true
+      }
+    }
+  }
+  if ntag[idx] == ND_INT && (ntag[base] == ND_STR || ntag[base] == ND_ARRAY) {
+    n := nnlen[base]
+    if ntag[base] == ND_ARRAY { n = arg_count(base) }
+    if nval[idx] >= 0 && nval[idx] < n { ret true }
+  }
+  ret false
+}
+// evaluate xs[i], leave element address pushed on the stack
+fn gen_index_addr(e:i64) !io {
+  base := nchild[e]
+  idx := nnext[base]
+  et := nty[e]
+  gen_expr(base)
+  push_p()
+  push_s()
+  gen_expr(idx)
+  skip := proven_bounds(base, idx)
+  if skip { o("# bounds check proven, omitted\n") }
+  if is_x86() {
+    o("  pop rcx\n  pop rdx\n")
+    if !skip { o("  cmp rax, rcx\n  jae __trap_bounds\n") }
+    if esize(et) == 8 { o("  lea rax, [rdx+rax*8]\n") }
+    else if esize(et) == 4 { o("  lea rax, [rdx+rax*4]\n") }
+    else { o("  lea rax, [rdx+rax]\n") }
+  } else {
+    pop_reg("t2")
+    pop_reg("t0")
+    if !skip { o("  bgeu a0, t2, __trap_bounds\n") }
+    if esize(et) == 8 { o("  slli a0, a0, 3\n") }
+    if esize(et) == 4 { o("  slli a0, a0, 2\n") }
+    o("  add a0, t0, a0\n")
+  }
+  push_p()
+}
+fn intern_string(off:i64, n:i64) -> i64 {
+  for i in 0..nstrs {
+    if strtab_len[i] == n {
+      same := true
+      for j in 0..n {
+        if pool[strtab_off[i] + j] != pool[off + j] { same = false }
+      }
+      if same { ret i }
+    }
+  }
+  strtab_off[nstrs] = off
+  strtab_len[nstrs] = n
+  nstrs += 1
+  ret nstrs - 1
+}
+fn gen_expr(e:i64) !io {
+  tag := ntag[e]
+  if tag == ND_INT || tag == ND_CHAR || tag == ND_BOOL {
+    const_p(nval[e])
+    ret
+  }
+  if tag == ND_STR {
+    i := intern_string(noff[e], nnlen[e])
+    if is_x86() {
+      o("  lea rax, [rip+.Lstr")
+      on(i)
+      o("]\n  mov rdx, ")
+      on(nnlen[e])
+      o("\n")
+    } else {
+      o("  la a0, .Lstr")
+      on(i)
+      o("\n  li a1, ")
+      on(nnlen[e])
+      o("\n")
+    }
+    ret
+  }
+  if tag == ND_VAR {
+    li := find_local(noff[e], nnlen[e])
+    if li >= 0 {
+      load_slot(lslot[li])
+      if is_slice_ty(lty[li]) { load_slot2(lslot[li]) }
+    } else {
+      gi := find_global(noff[e], nnlen[e])
+      load_global(gi)
+      if is_slice_ty(gty[gi]) { load_global2(gi) }
+    }
+    ret
+  }
+  if tag == ND_ARRAY {
+    et := nty[e] - 100
+    n := arg_count(e)
+    const_p(n * esize(et))
+    call_lit("__alloc")
+    push_p()
+    i := 0
+    a := nchild[e]
+    for a >= 0 {
+      gen_expr(a)
+      if is_x86() {
+        o("  mov rcx, [rsp]\n")
+        if esize(et) == 8 {
+          o("  mov [rcx+"); on(i * 8); o("], rax\n")
+        } else if esize(et) == 4 {
+          o("  mov [rcx+"); on(i * 4); o("], eax\n")
+        } else {
+          o("  mov [rcx+"); on(i); o("], al\n")
+        }
+      } else {
+        o("  ld t0, 0(sp)\n")
+        if esize(et) == 8 { o("  sd a0, "); on(i * 8); o("(t0)\n") }
+        else if esize(et) == 4 { o("  sw a0, "); on(i * 4); o("(t0)\n") }
+        else { o("  sb a0, "); on(i); o("(t0)\n") }
+      }
+      i += 1
+      a = nnext[a]
+    }
+    pop_reg(preg())
+    if is_x86() { o("  mov rdx, "); on(n); o("\n") }
+    else { o("  li a1, "); on(n); o("\n") }
+    ret
+  }
+  if tag == ND_INDEX {
+    base := nchild[e]
+    idx := nnext[base]
+    et := nty[e]
+    li := 0 - 1
+    if ntag[base] == ND_VAR { li = find_local(noff[base], nnlen[base]) }
+    if opt && li >= 0 {
+      gen_expr(idx)
+      if !proven_bounds(base, idx) {
+        if is_x86() {
+          o("  cmp rax, [rbp")
+          if lslot[li] + 8 >= 0 { oc('+') }
+          on(lslot[li] + 8)
+          o("]\n  jae __trap_bounds\n")
+        } else {
+          o("  ld t2, "); on(lslot[li] + 8); o("(s0)\n")
+          o("  bgeu a0, t2, __trap_bounds\n")
+        }
+      } else {
+        o("# bounds check proven, omitted\n")
+      }
+      if is_x86() {
+        o("  mov rcx, [rbp")
+        if lslot[li] >= 0 { oc('+') }
+        on(lslot[li])
+        o("]\n")
+        if esize(et) == 8 { o("  mov rax, [rcx+rax*8]\n") }
+        else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx+rax*4]\n") }
+        else { o("  movzx rax, byte ptr [rcx+rax]\n") }
+      } else {
+        o("  ld t0, "); on(lslot[li]); o("(s0)\n")
+        if esize(et) == 8 { o("  slli a0, a0, 3\n") }
+        if esize(et) == 4 { o("  slli a0, a0, 2\n") }
+        o("  add t0, t0, a0\n")
+        if esize(et) == 8 { o("  ld a0, 0(t0)\n") }
+        else if esize(et) == 4 { o("  lw a0, 0(t0)\n") }
+        else { o("  lbu a0, 0(t0)\n") }
+      }
+      ret
+    }
+    gen_index_addr(e)
+    if is_x86() {
+      o("  pop rcx\n")
+      if esize(et) == 8 { o("  mov rax, [rcx]\n") }
+      else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx]\n") }
+      else { o("  movzx rax, byte ptr [rcx]\n") }
+    } else {
+      pop_reg("t0")
+      if esize(et) == 8 { o("  ld a0, 0(t0)\n") }
+      else if esize(et) == 4 { o("  lw a0, 0(t0)\n") }
+      else { o("  lbu a0, 0(t0)\n") }
+    }
+    ret
+  }
+  if tag == ND_UN {
+    gen_expr(nchild[e])
+    if na[e] == sym('-') {
+      if is_x86() { o("  neg rax\n") } else { o("  neg a0, a0\n") }
+      if nty[e] == TY_I32 { wrap_ty(TY_I32) }
+    } else {
+      if is_x86() { o("  xor rax, 1\n") } else { o("  xori a0, a0, 1\n") }
+    }
+    ret
+  }
+  if tag == ND_BIN {
+    gen_bin(e)
+    ret
+  }
+  if tag == ND_CALL {
+    gen_call(e)
+    ret
+  }
+  die(nline[e], "internal: bad expression in codegen")
+}
+fn gen_bin(e:i64) !io {
+  op := na[e]
+  l := nchild[e]
+  r := nnext[l]
+  if op == TK_AND {
+    lfalse := new_label()
+    lend := new_label()
+    gen_expr(l)
+    emit_jmp_false(lfalse)
+    gen_expr(r)
+    emit_jmp(lend)
+    emit_label(lfalse)
+    const_p(0)
+    emit_label(lend)
+    ret
+  }
+  if op == TK_OR {
+    ltrue := new_label()
+    lend := new_label()
+    gen_expr(l)
+    if is_x86() {
+      o("  test rax, rax\n  jnz .L")
+    } else {
+      o("  bnez a0, .L")
+    }
+    on(ltrue)
+    o("\n")
+    gen_expr(r)
+    emit_jmp(lend)
+    emit_label(ltrue)
+    const_p(1)
+    emit_label(lend)
+    ret
+  }
+  ty := nty[l]
+  if ty == TY_INT { ty = nty[r] }
+  if ty == TY_INT { ty = TY_I64 }
+  if opt && op == sym('*') {
+    if ntag[r] == ND_INT && is_pow2(nval[r]) {
+      gen_expr(l)
+      o("# strength: multiply by power of two as shift\n")
+      if is_x86() { o("  shl rax, "); on(log2_pow2(nval[r])); o("\n") }
+      else { o("  slli a0, a0, "); on(log2_pow2(nval[r])); o("\n") }
+      wrap_ty(ty)
+      ret
+    }
+    if ntag[l] == ND_INT && is_pow2(nval[l]) {
+      gen_expr(r)
+      o("# strength: multiply by power of two as shift\n")
+      if is_x86() { o("  shl rax, "); on(log2_pow2(nval[l])); o("\n") }
+      else { o("  slli a0, a0, "); on(log2_pow2(nval[l])); o("\n") }
+      wrap_ty(ty)
+      ret
+    }
+  }
+  if opt && (op == sym('/') || op == sym('%')) && ty == TY_U8 &&
+     ntag[r] == ND_INT && is_pow2(nval[r]) {
+    gen_expr(l)
+    o("# strength: u8 divide/modulo by power of two as shift/mask\n")
+    if op == sym('/') {
+      if is_x86() { o("  shr rax, "); on(log2_pow2(nval[r])); o("\n") }
+      else { o("  srli a0, a0, "); on(log2_pow2(nval[r])); o("\n") }
+    } else {
+      if is_x86() { o("  and rax, "); on(nval[r] - 1); o("\n") }
+      else { o("  andi a0, a0, "); on(nval[r] - 1); o("\n") }
+    }
+    ret
+  }
+  gen_expr(l)
+  push_p()
+  gen_expr(r)
+  emit_binop(op, ty)
+}
+
+fn gen_call_args(e:i64) !io {
+  f := na[e]
+  regs := 0
+  a := nchild[e]
+  i := 0
+  for a >= 0 {
+    gen_expr(a)
+    push_p()
+    regs += 1
+    if is_slice_ty(pty[fparam0[f] + i]) {
+      push_s()
+      regs += 1
+    }
+    i += 1
+    a = nnext[a]
+  }
+  j := regs - 1
+  for j >= 0 {
+    pop_reg(argreg(j))
+    j -= 1
+  }
+}
+fn gen_call(e:i64) !io {
+  off := noff[e]
+  n := nnlen[e]
+  if src_eq(off, n, "i64") || src_eq(off, n, "i32") ||
+     src_eq(off, n, "u8") {
+    gen_expr(arg_at(e, 0))
+    if src_eq(off, n, "i32") { wrap_ty(TY_I32) }
+    if src_eq(off, n, "u8") { wrap_ty(TY_U8) }
+    ret
+  }
+  if src_eq(off, n, "len") {
+    gen_expr(arg_at(e, 0))
+    mov_p(sreg())
+    ret
+  }
+  if src_eq(off, n, "sub") {
+    et := nty[e] - 100
+    gen_expr(arg_at(e, 0))
+    push_p()
+    push_s()
+    gen_expr(arg_at(e, 1))
+    push_p()
+    gen_expr(arg_at(e, 2))
+    if is_x86() {
+      o("  pop rcx\n  pop r8\n  pop r9\n")
+      o("  cmp rcx, r8\n  ja __trap_bounds\n")
+      o("  cmp rax, r8\n  ja __trap_bounds\n")
+      o("  cmp rax, rcx\n  jb __trap_bounds\n")
+      o("  mov rdx, rax\n  sub rdx, rcx\n")
+      if esize(et) == 8 { o("  lea rax, [r9+rcx*8]\n") }
+      else if esize(et) == 4 { o("  lea rax, [r9+rcx*4]\n") }
+      else { o("  lea rax, [r9+rcx]\n") }
+    } else {
+      pop_reg("t1")
+      pop_reg("t2")
+      pop_reg("t0")
+      o("  bgtu t1, t2, __trap_bounds\n")
+      o("  bgtu a0, t2, __trap_bounds\n")
+      o("  bltu a0, t1, __trap_bounds\n")
+      o("  sub a1, a0, t1\n")
+      if esize(et) == 8 { o("  slli t1, t1, 3\n") }
+      if esize(et) == 4 { o("  slli t1, t1, 2\n") }
+      o("  add a0, t0, t1\n")
+    }
+    ret
+  }
+  if src_eq(off, n, "alloc") {
+    gen_expr(arg_at(e, 1))
+    push_p()
+    if is_x86() {
+      o("  imul rax, rax, "); on(esize(na[e])); o("\n")
+    } else {
+      o("  li t0, "); on(esize(na[e])); o("\n  mul a0, a0, t0\n")
+    }
+    call_lit("__alloc")
+    pop_reg(sreg())
+    ret
+  }
+  if src_eq(off, n, "print") || src_eq(off, n, "eprint") {
+    a := arg_at(e, 0)
+    gen_expr(a)
+    pre := "__print"
+    if src_eq(off, n, "eprint") { pre = "__eprint" }
+    o("  call ")
+    o(pre)
+    if nty[a] == 100 + TY_U8 { o("_str\n") }
+    else if nty[a] == TY_BOOL { o("_bool\n") }
+    else { o("_i64\n") }
+    ret
+  }
+  if src_eq(off, n, "exit") {
+    gen_expr(arg_at(e, 0))
+    call_lit("__exit")
+    ret
+  }
+  if src_eq(off, n, "nargs") {
+    call_lit("__nargs")
+    ret
+  }
+  if src_eq(off, n, "arg") {
+    gen_expr(arg_at(e, 0))
+    call_lit("__arg")
+    ret
+  }
+  if src_eq(off, n, "readfile") {
+    gen_expr(arg_at(e, 0))
+    call_lit("__readfile")
+    ret
+  }
+  if src_eq(off, n, "writefile") {
+    gen_expr(arg_at(e, 0))
+    push_p()
+    push_s()
+    gen_expr(arg_at(e, 1))
+    push_p()
+    push_s()
+    if is_x86() {
+      o("  pop rcx\n  pop rdx\n  pop rsi\n  pop rdi\n")
+    } else {
+      pop_reg("a3")
+      pop_reg("a2")
+      pop_reg("a1")
+      pop_reg("a0")
+    }
+    call_lit("__writefile")
+    ret
+  }
+  f := na[e]
+  gen_call_args(e)
+  o("  call ")
+  fn_label(f)
+  o("\n")
+}
+fn gen_prologue() {
+  if is_x86() {
+    o("  push rbp\n  mov rbp, rsp\n")
+    if frame_size > 0 {
+      o("  sub rsp, "); on(frame_size); o("\n")
+    }
+  } else {
+    o("  addi sp, sp, -"); on(frame_size + 16); o("\n")
+    o("  sd ra, "); on(frame_size + 8); o("(sp)\n")
+    o("  sd s0, "); on(frame_size); o("(sp)\n")
+    o("  addi s0, sp, "); on(frame_size + 16); o("\n")
+  }
+}
+fn gen_epilogue() {
+  if is_x86() {
+    o("  mov rsp, rbp\n  pop rbp\n")
+  } else {
+    o("  ld ra, "); on(frame_size + 8); o("(sp)\n")
+    o("  ld s0, "); on(frame_size); o("(sp)\n")
+    o("  addi sp, sp, "); on(frame_size + 16); o("\n")
+  }
+}
+fn spill_reg(off:i64, r:[]u8) {
+  if is_x86() {
+    o("  mov [rbp")
+    if off >= 0 { oc('+') }
+    on(off)
+    o("], ")
+    o(r)
+    o("\n")
+  } else {
+    o("  sd ")
+    o(r)
+    o(", ")
+    on(off)
+    o("(s0)\n")
+  }
+}
+fn gen_fn(f:i64) !io {
+  next_off = 16  // s0-8/s0-16 hold saved ra/s0 on riscv
+  regs := 0
+  for i in 0..fnparams[f] {
+    p := fparam0[f] + i
+    if is_slice_ty(pty[p]) {
+      pslot[p] = alloc_slot(16)
+      regs += 2
+    } else {
+      pslot[p] = alloc_slot(8)
+      regs += 1
+    }
+  }
+  if regs > max_argregs() {
+    die(fline[f], "too many argument registers for this target")
+  }
+  layout_block(fbody[f])
+  frame_size = (next_off + 15) / 16 * 16
+  o_line_comment(fline[f])
+  fn_label(f)
+  o(":\n")
+  gen_prologue()
+  reg_i := 0
+  for i in 0..fnparams[f] {
+    p := fparam0[f] + i
+    spill_reg(pslot[p], argreg(reg_i))
+    reg_i += 1
+    if is_slice_ty(pty[p]) {
+      spill_reg(pslot[p] + 8, argreg(reg_i))
+      reg_i += 1
+    }
+  }
+  ltop = 0
+  scope_depth = 0
+  push_scope()
+  for i in 0..fnparams[f] {
+    p := fparam0[f] + i
+    push_local(pname_off[p], pname_len[p], pty[p], pslot[p])
+  }
+  ret_label = new_label()
+  gen_block(fbody[f])
+  pop_scope()
+  if fret[f] == TY_VOID { const_p(0) }
+  emit_label(ret_label)
+  gen_epilogue()
+  o("  ret\n")
+}
+fn gen_init_globals() !io {
+  frame_size = 0
+  o("__init_globals:\n")
+  gen_prologue()
+  ltop = 0
+  scope_depth = 0
+  push_scope()
+  for g in 0..nglobals {
+    o_line_comment(nline[ginit[g]])
+    gen_expr(ginit[g])
+    store_global(g)
+    if is_slice_ty(gty[g]) { store_global2(g) }
+  }
+  pop_scope()
+  const_p(0)
+  gen_epilogue()
+  o("  ret\n")
+}
+fn emit_bytes(label:[]u8, data:[]u8) {
+  o(label)
+  o(":\n  .byte ")
+  for i in 0..len(data) {
+    if i > 0 { oc(',') }
+    on(i64(data[i]))
+  }
+  o("\n")
+}
+fn gen_program() !io {
+  if is_x86() { o(".intel_syntax noprefix\n") }
+  o(".section .text\n.globl _start\n")
+  gen_init_globals()
+  for f in 0..nfns {
+    if opt && freach[f] == 0 { continue }
+    gen_fn(f)
+  }
+  gen_runtime()
+  o(".section .rodata\n")
+  for i in 0..nstrs {
+    o(".Lstr")
+    on(i)
+    o(":\n  .byte ")
+    if strtab_len[i] == 0 { o("0") }
+    for j in 0..strtab_len[i] {
+      if j > 0 { oc(',') }
+      on(i64(pool[strtab_off[i] + j]))
+    }
+    o("\n")
+  }
+  emit_bytes(".Lmsg_bounds", "trap: index out of bounds\n")
+  emit_bytes(".Lmsg_div0", "trap: division by zero\n")
+  emit_bytes(".Lmsg_alloc", "trap: arena exhausted\n")
+  emit_bytes(".Lmsg_true", "true")
+  emit_bytes(".Lmsg_false", "false")
+  if is_x86() { emit_bytes(".Lminus", "-") }
+  o(".section .bss\n.align 16\n")
+  for g in 0..nglobals {
+    o(".align 8\n__g_")
+    o_src(gname_off[g], gname_len[g])
+    o(": .skip 16\n")
+  }
+  o("__arena: .skip 67108864\n__arena_end:\n")
+  o("__stack: .skip 16777216\n__stack_top:\n")
+  o(".section .data\n.align 8\n")
+  o("__arena_ptr: .quad __arena\n")
+  o("__out_fd: .quad 1\n__argc: .quad 0\n__argv: .quad 0\n")
+}
+
+// ------------------------------------------------------------- runtime
+fn gen_runtime() {
+  if is_x86() { gen_runtime_x86() }
+  else { gen_runtime_riscv() }
+}
+fn gen_runtime_riscv() {
+  o("# runtime: _start, UART print, arena, traps, host builtins\n")
+  o("_start:\n  la sp, __stack_top\n  call __init_globals\n")
+  o("  call tok_main\n  mv a1, a0\n  li a0, 0xdead\n  ebreak\n")
+  o("__print_str:\n  li t0, 0x10000000\n  mv t1, a0\n  mv t2, a1\n")
+  o(".Lps_loop:\n  beqz t2, .Lps_done\n  lbu t3, 0(t1)\n")
+  o("  sb t3, 0(t0)\n  addi t1, t1, 1\n  addi t2, t2, -1\n")
+  o("  j .Lps_loop\n.Lps_done:\n  ret\n")
+  o("__print_i64:\n  addi sp, sp, -64\n  sd ra, 56(sp)\n")
+  o("  mv t0, a0\n  addi t1, sp, 48\n  bgez t0, .Lpi_pos\n")
+  o("  li a0, 45\n  li t3, 0x10000000\n  sb a0, 0(t3)\n  neg t0, t0\n")
+  o(".Lpi_pos:\n  bnez t0, .Lpi_loop\n  addi t1, t1, -1\n")
+  o("  li t3, 48\n  sb t3, 0(t1)\n  j .Lpi_out\n")
+  o(".Lpi_loop:\n  beqz t0, .Lpi_out\n  li t3, 10\n")
+  o("  remu t4, t0, t3\n  divu t0, t0, t3\n  addi t4, t4, 48\n")
+  o("  addi t1, t1, -1\n  sb t4, 0(t1)\n  j .Lpi_loop\n")
+  o(".Lpi_out:\n  mv a0, t1\n  addi a1, sp, 48\n  sub a1, a1, t1\n")
+  o("  call __print_str\n  ld ra, 56(sp)\n  addi sp, sp, 64\n  ret\n")
+  o("__print_bool:\n  beqz a0, .Lpb_f\n  la a0, .Lmsg_true\n")
+  o("  li a1, 4\n  j __print_str\n.Lpb_f:\n  la a0, .Lmsg_false\n")
+  o("  li a1, 5\n  j __print_str\n")
+  o("__alloc:\n  bltz a0, __trap_alloc\n  addi a0, a0, 15\n")
+  o("  andi a0, a0, -16\n  la t0, __arena_ptr\n  ld t1, 0(t0)\n")
+  o("  add t2, t1, a0\n  la t3, __arena_end\n  bgtu t2, t3, __trap_alloc\n")
+  o("  sd t2, 0(t0)\n  mv a0, t1\n  ret\n")
+  o("__trap_bounds:\n  la a0, .Lmsg_bounds\n  li a1, 26\n")
+  o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
+  o("__trap_div0:\n  la a0, .Lmsg_div0\n  li a1, 23\n")
+  o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
+  o("__trap_alloc:\n  la a0, .Lmsg_alloc\n  li a1, 22\n")
+  o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
+  o("# host builtins: bare metal has no files/argv, defined failure\n")
+  o("__eprint_str:\n  j __print_str\n")
+  o("__eprint_i64:\n  j __print_i64\n")
+  o("__eprint_bool:\n  j __print_bool\n")
+  o("__exit:\n  mv a1, a0\n  li a0, 0xdead\n  ebreak\n")
+  o("__nargs:\n  li a0, 0\n  ret\n")
+  o("__arg:\n  li a0, 0\n  li a1, 0\n  ret\n")
+  o("__readfile:\n  li a0, 0\n  li a1, 0\n  ret\n")
+  o("__writefile:\n  li a0, 0\n  ret\n")
+}
+fn gen_runtime_x86() {
+  o("# runtime: _start, write print, arena, traps, host builtins\n")
+  o("_start:\n  mov rax, [rsp]\n  mov [rip+__argc], rax\n")
+  o("  lea rax, [rsp+8]\n  mov [rip+__argv], rax\n")
+  o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+  o("  call tok_main\n  mov rdi, rax\n  mov rax, 60\n  syscall\n")
+  o("__print_str:\n  mov rsi, rax\n  mov rdi, [rip+__out_fd]\n")
+  o("  mov rax, 1\n  syscall\n  ret\n")
+  o("__eprint_str:\n  mov qword ptr [rip+__out_fd], 2\n")
+  o("  call __print_str\n  mov qword ptr [rip+__out_fd], 1\n  ret\n")
+  o("__eprint_i64:\n  mov qword ptr [rip+__out_fd], 2\n")
+  o("  call __print_i64\n  mov qword ptr [rip+__out_fd], 1\n  ret\n")
+  o("__eprint_bool:\n  mov qword ptr [rip+__out_fd], 2\n")
+  o("  call __print_bool\n  mov qword ptr [rip+__out_fd], 1\n  ret\n")
+  o("__print_i64:\n  sub rsp, 64\n  mov rcx, rax\n  lea rsi, [rsp+48]\n")
+  o("  test rcx, rcx\n  jns .Lpi_pos\n  push rcx\n  push rsi\n")
+  o("  lea rax, [rip+.Lminus]\n  mov rdx, 1\n  call __print_str\n")
+  o("  pop rsi\n  pop rcx\n  neg rcx\n")
+  o(".Lpi_pos:\n  test rcx, rcx\n  jnz .Lpi_loop\n  dec rsi\n")
+  o("  mov byte ptr [rsi], 48\n  jmp .Lpi_out\n")
+  o(".Lpi_loop:\n  test rcx, rcx\n  jz .Lpi_out\n  mov rax, rcx\n")
+  o("  xor rdx, rdx\n  mov r8, 10\n  div r8\n  add rdx, 48\n")
+  o("  dec rsi\n  mov [rsi], dl\n  mov rcx, rax\n  jmp .Lpi_loop\n")
+  o(".Lpi_out:\n  lea rdx, [rsp+48]\n  sub rdx, rsi\n  mov rax, rsi\n")
+  o("  call __print_str\n  add rsp, 64\n  ret\n")
+  o("__print_bool:\n  test rax, rax\n  jz .Lpb_f\n")
+  o("  lea rax, [rip+.Lmsg_true]\n  mov rdx, 4\n  jmp __print_str\n")
+  o(".Lpb_f:\n  lea rax, [rip+.Lmsg_false]\n  mov rdx, 5\n")
+  o("  jmp __print_str\n")
+  o("__alloc:\n  test rax, rax\n  js __trap_alloc\n  add rax, 15\n")
+  o("  and rax, -16\n  mov rcx, [rip+__arena_ptr]\n")
+  o("  lea rdx, [rcx+rax]\n  lea r8, [rip+__arena_end]\n")
+  o("  cmp rdx, r8\n  ja __trap_alloc\n  mov [rip+__arena_ptr], rdx\n")
+  o("  mov rax, rcx\n  ret\n")
+  o("__trap_bounds:\n  lea rax, [rip+.Lmsg_bounds]\n  mov rdx, 26\n")
+  o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
+  o("__trap_div0:\n  lea rax, [rip+.Lmsg_div0]\n  mov rdx, 23\n")
+  o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
+  o("__trap_alloc:\n  lea rax, [rip+.Lmsg_alloc]\n  mov rdx, 22\n")
+  o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
+  o("__exit:\n  mov rdi, rax\n  mov rax, 60\n  syscall\n")
+  o("__nargs:\n  mov rax, [rip+__argc]\n  ret\n")
+  o("__arg:\n  cmp rax, [rip+__argc]\n  jae .Larg_empty\n")
+  o("  mov rcx, [rip+__argv]\n  mov rax, [rcx+rax*8]\n  xor rdx, rdx\n")
+  o(".Larg_len:\n  cmp byte ptr [rax+rdx], 0\n  je .Larg_done\n")
+  o("  inc rdx\n  jmp .Larg_len\n.Larg_done:\n  ret\n")
+  o(".Larg_empty:\n  xor rax, rax\n  xor rdx, rdx\n  ret\n")
+  o("__readfile:\n  push rbx\n  push r12\n  push r13\n  push r14\n")
+  o("  sub rsp, 1200\n  cmp rdx, 1024\n  jae .Lrf_fail\n  xor rcx, rcx\n")
+  o(".Lrf_copy:\n  cmp rcx, rdx\n  jae .Lrf_copied\n")
+  o("  mov r8b, [rax+rcx]\n  mov [rsp+rcx], r8b\n  inc rcx\n")
+  o("  jmp .Lrf_copy\n.Lrf_copied:\n  mov byte ptr [rsp+rcx], 0\n")
+  o("  mov rax, 257\n  mov rdi, -100\n  mov rsi, rsp\n")
+  o("  xor rdx, rdx\n  xor r10, r10\n  syscall\n")
+  o("  test rax, rax\n  js .Lrf_fail\n  mov rbx, rax\n")
+  o("  mov rax, 5\n  mov rdi, rbx\n  lea rsi, [rsp+1024]\n  syscall\n")
+  o("  test rax, rax\n  js .Lrf_closefail\n  mov r12, [rsp+1072]\n")
+  o("  cmp r12, 0\n  jle .Lrf_closefail\n  mov rax, r12\n")
+  o("  call __alloc\n  mov r13, rax\n  xor r14, r14\n")
+  o(".Lrf_read:\n  cmp r14, r12\n  jae .Lrf_done\n  xor rax, rax\n")
+  o("  mov rdi, rbx\n  lea rsi, [r13+r14]\n  mov rdx, r12\n")
+  o("  sub rdx, r14\n  syscall\n  test rax, rax\n  jle .Lrf_done\n")
+  o("  add r14, rax\n  jmp .Lrf_read\n")
+  o(".Lrf_done:\n  mov rax, 3\n  mov rdi, rbx\n  syscall\n")
+  o("  mov rax, r13\n  mov rdx, r14\n  jmp .Lrf_out\n")
+  o(".Lrf_closefail:\n  mov rax, 3\n  mov rdi, rbx\n  syscall\n")
+  o(".Lrf_fail:\n  xor rax, rax\n  xor rdx, rdx\n")
+  o(".Lrf_out:\n  add rsp, 1200\n  pop r14\n  pop r13\n")
+  o("  pop r12\n  pop rbx\n  ret\n")
+  o("__writefile:\n  push rbx\n  push r12\n  push r13\n  push r14\n")
+  o("  sub rsp, 1032\n  mov r12, rdx\n  mov r13, rcx\n  xor r14, r14\n")
+  o("  cmp rsi, 1024\n  jae .Lwf_fail\n  xor rcx, rcx\n")
+  o(".Lwf_copy:\n  cmp rcx, rsi\n  jae .Lwf_copied\n")
+  o("  mov r8b, [rdi+rcx]\n  mov [rsp+rcx], r8b\n  inc rcx\n")
+  o("  jmp .Lwf_copy\n.Lwf_copied:\n  mov byte ptr [rsp+rcx], 0\n")
+  o("  mov rax, 257\n  mov rdi, -100\n  mov rsi, rsp\n")
+  o("  mov rdx, 577\n  mov r10, 420\n  syscall\n")
+  o("  test rax, rax\n  js .Lwf_fail\n  mov rbx, rax\n")
+  o(".Lwf_write:\n  cmp r14, r13\n  jae .Lwf_done\n  mov rax, 1\n")
+  o("  mov rdi, rbx\n  lea rsi, [r12+r14]\n  mov rdx, r13\n")
+  o("  sub rdx, r14\n  syscall\n  test rax, rax\n  jle .Lwf_closefail\n")
+  o("  add r14, rax\n  jmp .Lwf_write\n")
+  o(".Lwf_done:\n  mov rax, 3\n  mov rdi, rbx\n  syscall\n")
+  o("  mov rax, 1\n  jmp .Lwf_out\n")
+  o(".Lwf_closefail:\n  mov rax, 3\n  mov rdi, rbx\n  syscall\n")
+  o(".Lwf_fail:\n  xor rax, rax\n")
+  o(".Lwf_out:\n  add rsp, 1032\n  pop r14\n  pop r13\n")
+  o("  pop r12\n  pop rbx\n  ret\n")
+}
+
+// ------------------------------------------------------------- main
+fn usage() !io {
+  eprint("usage: tokc prog.tok [--target riscv64|x86_64] [--no-opt] [-o out.s]\n")
+  eprint("assembly only; assemble/link with clang+ld (see README)\n")
+  exit(2)
+}
+fn main() !io {
+  input := ""
+  output := ""
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if lit_eq(a, "--target") {
+      i += 1
+      if i >= nargs() { usage() }
+      t := arg(i)
+      if lit_eq(t, "x86_64") { target = 1 }
+      else if lit_eq(t, "riscv64") { target = 0 }
+      else { usage() }
+    } else if lit_eq(a, "--no-opt") {
+      opt = false
+    } else if lit_eq(a, "-o") {
+      i += 1
+      if i >= nargs() { usage() }
+      output = arg(i)
+    } else if len(a) > 0 && a[0] == '-' {
+      usage()
+    } else {
+      if len(input) != 0 { usage() }
+      input = a
+    }
+    i += 1
+  }
+  if len(input) == 0 { usage() }
+  if len(output) == 0 {
+    buf := alloc(u8, len(input) + 3)
+    n := len(input)
+    for j in 0..n { buf[j] = input[j] }
+    if n > 4 && buf[n - 4] == '.' && buf[n - 3] == 't' &&
+       buf[n - 2] == 'o' && buf[n - 1] == 'k' {
+      buf[n - 3] = 's'
+      output = sub(buf, 0, n - 2)
+    } else {
+      buf[n] = '.'
+      buf[n + 1] = 's'
+      output = sub(buf, 0, n + 2)
+    }
+  }
+  src = readfile(input)
+  if len(src) == 0 {
+    eprint("tokc: cannot read ")
+    eprint(input)
+    eprint("\n")
+    exit(1)
+  }
+  line_starts[0] = 0
+  nlines = 1
+  for j in 0..len(src) {
+    if src[j] == 10 && j + 1 < len(src) {
+      if nlines < 16384 {
+        line_starts[nlines] = j + 1
+        nlines += 1
+      }
+    }
+  }
+  lex()
+  parse_program()
+  check_program()
+  optimise()
+  gen_program()
+  if !writefile(output, sub(out, 0, out_len)) {
+    eprint("tokc: cannot write ")
+    eprint(output)
+    eprint("\n")
+    exit(1)
+  }
+  print("wrote ")
+  print(output)
+  print(" (")
+  print(out_len)
+  print(" bytes, ")
+  if is_x86() { print("x86_64") } else { print("riscv64") }
+  print(")\n")
+}

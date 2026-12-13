@@ -1,0 +1,27 @@
+// strings.tok — []u8 manipulation, arena alloc, mutation
+fn count_vowels(s:[]u8) -> i64 {
+  n := 0
+  for c in s {
+    if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+      n += 1
+    }
+  }
+  ret n
+}
+fn main() !io {
+  word := "assembly"
+  print(word)
+  print(" len=")
+  print(len(word))
+  print(" vowels=")
+  print(count_vowels(word))
+  print("\nreversed=")
+  rev := alloc(u8, len(word))
+  i := 0
+  for i < len(word) {
+    rev[i] = word[len(word) - 1 - i]
+    i += 1
+  }
+  print(rev)
+  print("\n")
+}

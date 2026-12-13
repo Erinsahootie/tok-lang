@@ -1,0 +1,7 @@
+build/
+__pycache__/
+*.s
+*.o
+*.elf
+A.elf
+B.elf

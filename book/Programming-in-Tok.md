@@ -1,0 +1,2121 @@
+# Programming in Tok
+
+*A friendly book about a small language that spends tokens carefully,
+does one thing one way, and compiles to assembly you can actually read.*
+
+Tok is a small systems programming language. It compiles the same source
+file to pure assembly for two targets: **RISC-V (RV64IM)**, where it runs
+bare-metal in the risky emulator, and **x86-64**, where it runs natively
+on Linux. There is no libc on either target, no runtime library to speak
+of, and no hidden machinery between your code and the instructions the
+processor executes.
+
+This book assumes you have seen some code before — perhaps a little C,
+Python, Rust, or JavaScript — but it explains every Tok-specific idea in
+plain words as it goes. You do not need to know assembly to read it,
+although Chapter 12 will show you how to peek at the assembly Tok
+produces, because being able to do that is one of the language's main
+pleasures.
+
+Every complete Tok program in this book is marked with a `tok` code
+fence, and every one of them has been compiled and run to check that it
+produces exactly the output shown underneath it. Short fragments that
+are not complete programs — a single line, a deliberately broken
+example, or a piece of the future language that does not exist yet —
+use plain fences and are labelled as fragments. If you copy a `tok`
+block into a file and compile it, it will work.
+
+## Contents
+
+1. Why Tok exists
+2. Getting started
+3. Values, types, and conversions
+4. Variables, globals, and shadowing
+5. Functions and effects
+6. Control flow
+7. Slices and strings
+8. Memory: the arena
+9. Printing, files, and command-line arguments
+10. Errors and traps
+11. One file, no modules
+12. Optimisation and reading the assembly
+13. The self-hosting story
+14. Patterns and idioms
+15. Pitfalls
+16. Exercises (with solutions)
+17. What is not here yet
+Appendix A: Builtins reference
+Appendix B: Grammar summary
+Appendix C: Operator precedence
+Appendix D: Trap messages and compiler flags
+
+---
+
+## Chapter 1: Why Tok exists
+
+Most programming languages were designed for human authors typing at
+human speed. Tok was designed for a different author: an AI. That one
+decision explains almost everything about it.
+
+When an AI writes code, the scarce resource is not keystrokes — it is
+*tokens*, the chunks of text the model reads and writes. Every header
+file, every repeated type name, every semicolon and format string costs
+tokens, and tokens spent on ceremony are tokens not spent on the actual
+problem. Tok's name is short for "token", and its first design rule is
+that **every token must earn its place**.
+
+That leads to a set of principles that are worth stating once, because
+the rest of the book is really just these principles applied over and
+over:
+
+**Few tokens, no ceremony.** There are no header files, no `#include`,
+no imports to write for the basics, no semicolons required at the end of
+statements, and no format strings for printing. Printing a number is
+`print(n)`, not `printf("%lld\n", n)`. Declaring a variable is
+`x := 5`, with the type worked out from the value. A function signature
+says what it takes and what it returns, and nothing else.
+
+**One way to do each thing.** There is one loop keyword, `for`, whose
+header tells you which kind of loop it is. There is one conditional
+statement, `if` / `else if` / `else`. There is no `++` or `--`, no
+ternary `? :` operator, no comma operator, no `while` *and* `do-while`
+*and* `foreach` to choose between. When there is only one way to write
+something, two authors — human or AI — will write it the same way, and
+a reader never has to wonder whether a different spelling means a
+different thing. Comments are `//` to end of line; there are no block
+comments, because one way is enough.
+
+**No undefined behaviour.** In C, some programs are "undefined": the
+language washes its hands of them, and the compiler is allowed to do
+anything, including things that look insane. Tok has none of that.
+Every operation either has a defined result or *traps* — stops the
+program with a clear message. Integer overflow wraps around in a
+defined way. Reading past the end of a slice traps. Dividing by zero
+traps. The compiler never exploits undefined behaviour to make your
+program faster, because there is no undefined behaviour to exploit.
+
+**Effects are visible.** A function that does input or output says so
+in its signature, with `!io`. A function without `!io` cannot print,
+cannot read files, and cannot call a function that does. You can tell
+whether a function touches the outside world just by reading its first
+line. This is a small feature with a large effect on how easy code is
+to reason about: pure computation and I/O never get tangled together
+by accident.
+
+**Predictable assembly.** Each Tok construct compiles to a fixed,
+recognisable pattern of instructions, and the generated assembly carries
+your source line as a comment above the code it produced. If you want
+to know what your program does at the machine level, you can open the
+`.s` file and read it. An optimiser is on by default and makes the
+code considerably faster, but it annotates what it changed and why, and
+you can switch it off with `--no-opt` to see the naive, one-to-one
+mapping.
+
+**Small enough to hold in your head.** The whole language fits in this
+book, and the whole compiler fits in one file that one person — or one
+AI — can read end to end. In fact, as Chapter 13 describes, the
+compiler has been rewritten in Tok itself, which is the strongest
+evidence that the language is big enough for real work while staying
+small enough to understand completely.
+
+What Tok deliberately does *not* have is just as important: no garbage
+collection, no borrow checker, no exceptions, no classes or
+inheritance, no macros, no operator overloading, no implicit type
+conversions of any kind, and no package ecosystem. Some of those are
+absent forever, by design. A few things — structs, enums, floats, raw
+pointers, C interop — are designed in the specification but not yet
+implemented; Chapter 17 lists them honestly and flags every place this
+book mentions them.
+
+Here is the language in one screen. It adds up a list of numbers and
+prints the total:
+
+```tok
+fn sum(xs:[]i64) -> i64 {
+  s := 0
+  for x in xs { s += x }
+  ret s
+}
+fn main() !io {
+  print(sum([10, 20, 12]))
+  print("\n")
+}
+```
+
+```text
+42
+```
+
+Even if you have never seen Tok, you can probably read that. `fn`
+declares a function, `[]i64` is a slice (a list) of 64-bit integers,
+`-> i64` is the return type, `:=` declares a variable, `for x in xs`
+walks the list, `ret` returns, and `main` is where the program starts.
+The `!io` on `main` is the effect marker: `main` prints, so it says so.
+`sum` has no `!io`, so you know it only computes.
+
+For comparison, the specification counts the same program in three
+languages. Tok takes 129 characters (about 58 tokens). The equivalent
+C takes 287 characters (111 tokens) once you include two headers, pass
+the array length separately from the pointer, and write a format
+string. Rust takes 142 characters (62 tokens) — close, because Rust is
+already terse here. Tok's edge is small things adding up: `:=` type
+inference, no `let mut`, no borrow ceremony around the list literal,
+and a `print` that already knows its argument's type.
+
+The honest caveat, stated in the design from the beginning, is that
+"terse and uniform" is optimised for an AI author. The concession to
+human readers is descriptive names and cheap comments: they cost
+tokens on purpose, and in a language this small they are usually the
+best tokens you can spend.
+
+## Chapter 2: Getting started
+
+### What you need
+
+The compiler, `tokc.py`, is a single Python 3 program with no other
+dependencies. To turn Tok source into assembly text you need nothing
+else. To go further and produce a runnable executable (an ELF file),
+you need an assembler and linker: `clang` plus `ld.lld` for the RISC-V
+target, and `clang` plus `ld` for x86-64. Assembly-only mode needs
+neither, which makes it a good way to explore the language on any
+machine with Python 3.
+
+### Your first program
+
+Save this as `hello.tok`:
+
+```tok
+fn main() !io {
+  print("hello from tok\n")
+}
+```
+
+```text
+hello from tok
+```
+
+Every Tok program has a `main` function. It takes no arguments. The
+`!io` says it does input/output — here, printing. `print` writes its
+argument exactly as given and adds nothing: no newline, no spaces. The
+`\n` inside the string is what moves to a new line. If you forget it,
+the next thing printed will continue on the same line, which is
+occasionally what you want and often a small surprise. We will meet
+`print` properly in Chapter 9.
+
+### Compiling for x86-64 (native Linux)
+
+```sh
+python3 tokc.py examples/hello.tok --target x86_64 --elf -o build/hello-x86.elf
+./build/hello-x86.elf
+```
+
+The `--target x86_64` flag chooses the target (the default is RISC-V).
+`--elf` asks for a runnable executable as well as assembly. `-o` names
+the output; the compiler writes the assembly to the same name with a
+`.s` extension and the executable with `.elf`, and tells you what it
+wrote and how big it is. The result is a static Linux ELF with no libc:
+it starts at `_start`, prints with the `write` system call, and leaves
+with the `exit` system call.
+
+### Compiling for RISC-V (risky)
+
+```sh
+python3 tokc.py examples/fib.tok --elf -o build/fib-rv.elf
+~/workspace/infektedpc/risky-riscv-emulator/target/release/rv64-emu \
+    --system build/fib-rv.elf
+# 0 1 1 2 3 5 8 13 21 34 55
+# sum=42
+```
+
+RISC-V is the default target, so no `--target` flag is needed. The
+output is a bare-metal ELF meant for the risky emulator in `--system`
+mode: the program is loaded at address `0x80000000`, printing writes to
+a UART (a simple serial device) at `0x10000000`, and the program halts
+with an `ebreak` instruction. There is no operating system underneath
+— your Tok program *is* the software running on the machine, which is
+exactly the setting Tok was built for. The same source, compiled for
+x86-64 and run natively, prints exactly the same output. That is a
+design promise: one source, both targets, identical behaviour,
+including identical trap messages when something goes wrong.
+
+### Assembly-only mode
+
+Often you do not want an executable at all; you want to *see* what the
+compiler did:
+
+```sh
+python3 tokc.py examples/fib.tok                 # RISC-V .s
+python3 tokc.py examples/fib.tok --target x86_64 # x86-64 .s (GAS Intel syntax)
+python3 tokc.py examples/fib.tok --no-opt        # naive mapping, for comparison
+```
+
+Without `--elf`, the compiler writes just the `.s` file, with your
+source lines as comments above the instructions they produced. This
+needs no assembler or linker. Chapter 12 is devoted to reading this
+output; for now, just know that it is always there, always annotated,
+and never more than one command away.
+
+### A slightly bigger taste
+
+The examples directory that ships with Tok contains `hello`, `fib`
+(recursion and slices), `fizzbuzz`, `primes`, `strings` (arena
+allocation and mutation), and `bench` (the optimisation benchmark from
+Chapter 12). Here is the heart of `fib.tok` — recursion, a range loop,
+and printing — as a complete program:
+
+```tok
+fn fib(n:i64) -> i64 {
+  if n < 2 { ret n }
+  ret fib(n-1) + fib(n-2)
+}
+fn main() !io {
+  for i in 0..11 {
+    print(fib(i))
+    print(" ")
+  }
+  print("\n")
+}
+```
+
+```text
+0 1 1 2 3 5 8 13 21 34 55 
+```
+
+Notice there are no semicolons. Statements end where they end; the
+compiler can tell. You *may* write semicolons — they are accepted and
+ignored — which is handy when you put two short statements on one line,
+as in `print(i); print("\n")`. But they are never required, and most
+Tok code leaves them out except in that one-line case.
+
+## Chapter 3: Values, types, and conversions
+
+Tok has a deliberately short list of types. In the implemented subset
+there are exactly these:
+
+| Type | Meaning |
+|---|---|
+| `i64` | signed 64-bit integer (the default integer) |
+| `i32` | signed 32-bit integer |
+| `u8` | unsigned 8-bit integer — a byte; also the character type |
+| `bool` | `true` or `false`, stored as 0 or 1 |
+| `[]T` | a slice of `T`: a pointer and a length, always together |
+| `void` | no value; only as a return type, and usually omitted |
+
+That is all. There are no floats yet, no structs or enums yet, and no
+raw pointers yet — those are designed but not implemented, and Chapter
+17 explains the plan for each. What exists is enough to write real
+programs, including, as we will see, a compiler for Tok itself.
+
+### Integers and literals
+
+Integer literals are decimal (`42`), hexadecimal with a `0x` prefix
+(`0xFF`), and may contain `_` separators for readability
+(`1_000_000`). A literal is *untyped* until context gives it a type:
+in `x := 5`, the literal becomes an `i64`, because that is the default.
+In a place that expects a `u8`, the same literal becomes a `u8` — as
+long as it fits. If it does not fit, compilation fails; Tok never
+silently chops a literal down to size.
+
+Character literals use single quotes and have type `u8`: `'a'` is the
+byte value of the letter a. Escapes work as you would expect: `'\n'`
+is newline, `'\t'` tab, and so on. String literals use double quotes
+and have type `[]u8` — a slice of bytes — with escapes `\n \t \r \0
+\\ \" \'`. A string knows its own length and is *not* NUL-terminated;
+there is no invisible terminator byte to remember or forget.
+
+```tok
+fn main() !io {
+  print(0xFF)
+  print(" ")
+  print(1_000_000)
+  print(" ")
+  print('A')
+  print("\n")
+  word := "tok"
+  print(word)
+  print(" has length ")
+  print(len(word))
+  print("\n")
+}
+```
+
+```text
+255 1000000 65
+tok has length 3
+```
+
+Printing a `u8` prints its numeric value, so `'A'` prints as `65`.
+Printing a `[]u8` prints the bytes as text. Printing a `bool` prints
+`true` or `false`. `print` knows the type of its argument at compile
+time, which is why no format string is needed.
+
+### No implicit conversions, ever
+
+This is one of Tok's firmest rules. Values never change type behind
+your back. If you want a `u8` as an `i64`, you write `i64(x)`. If you
+want an `i64` as a `u8`, you write `u8(x)`, accepting that the value
+will be truncated to fit in a byte. Binary operators require both
+operands to have exactly the same type. The single exception is an
+untyped integer literal, which adapts to the other operand's type if
+it fits — that is why `byte + 1` works when `byte` is a `u8`, while
+`byte + some_i64` is a compile error that tells you exactly what to
+write instead:
+
+```
+tokc: bad.tok: line 1: +: u8 and i64 differ (no implicit conversion; write u8(x))
+```
+
+(fragment — this is a compile error message, not a program)
+
+Conversions truncate, wrap, or sign-extend as the target type
+dictates. `u8(300)` is 44, because 300 modulo 256 is 44. `i64` of a
+`u8` zero-extends; `i64` of an `i32` sign-extends, so a negative
+`i32` stays negative.
+
+```tok
+fn main() !io {
+  small := u8(300)
+  print(small)
+  print("\n")
+  byte := u8(200)
+  wide := i64(byte)
+  print(wide + 1000)
+  print("\n")
+  neg := i32(-5)
+  print(i64(neg))
+  print("\n")
+  print(true)
+  print(" ")
+  print(1 < 2)
+  print("\n")
+}
+```
+
+```text
+44
+1200
+-5
+true true
+```
+
+Why be so strict? Because implicit conversions are a classic source of
+bugs that compile fine and misbehave quietly — a signed value becoming
+unsigned, a 64-bit value silently narrowing to 32 bits. In Tok, every
+conversion is visible in the source, costs a few tokens, and is there
+because the author meant it. For an AI author especially, "the
+compiler guessed what I meant" is a failure mode worth designing out.
+
+### Arithmetic
+
+The operators are `+ - * / %`, unary `-` (negation) and `!` (logical
+not), comparisons `== != < <= > >=`, and logical `&&` and `||`, which
+short-circuit: in `a && b`, if `a` is false, `b` is not evaluated.
+Division truncates toward zero, and `%` takes the sign of the
+dividend, so `-7 / 2` is `-3` and `-7 % 2` is `-1`.
+
+Arithmetic overflow **wraps**, by definition, on both targets,
+optimised or not. Adding 1 to the largest `i64` gives the most
+negative `i64`. This is not undefined behaviour and not a trap; it is
+simply what the arithmetic means, exactly as the hardware does it.
+Chapter 10 returns to this, because "defined wrapping" versus
+"trapping" is a deliberate split: overflow is defined, but division by
+zero and out-of-bounds indexing trap.
+
+There are no shift operators (`<<`, `>>`) and no bitwise operators
+(`&`, `|`, `^`) in the subset yet. They are in the specification's
+list of things not yet implemented. When you need to multiply or
+divide by a power of two, write the multiplication or division; the
+optimiser will turn `x * 8` into a shift for you and say so in a
+comment (Chapter 12).
+
+## Chapter 4: Variables, globals, and shadowing
+
+### Declaring and assigning
+
+A variable is declared with `:=` and its type is inferred from the
+initial value:
+
+```
+x := 5          // fragment: x is i64
+name := "tok"   // fragment: name is []u8
+flag := true    // fragment: flag is bool
+```
+
+Assignment uses plain `=`, and the types must match exactly — you
+cannot assign a `u8` to an `i64` variable, for the same
+no-implicit-conversion reason as before. Compound assignment `+=`,
+`-=`, and `*=` work on integers, including on slice elements:
+`xs[i] += 1`. There is no `++`: `i += 1` says exactly when the
+increment happens and works the same everywhere.
+
+Assigning to a name that was never declared is a compile error
+(`unknown variable z`), not a quiet creation of a new variable. That
+catches the classic typo where `count = 0` and `cuont = 1` silently
+become two different variables in more forgiving languages.
+
+```tok
+fn main() !io {
+  total := 0
+  total += 10
+  total += 32
+  total *= 2
+  total -= 42
+  print(total)
+  print("\n")
+  xs := [1, 2, 3]
+  xs[1] += 100
+  print(xs[0])
+  print(" ")
+  print(xs[1])
+  print(" ")
+  print(xs[2])
+  print("\n")
+}
+```
+
+```text
+42
+1 102 3
+```
+
+### Scope and shadowing
+
+Blocks — the `{ ... }` after `if`, `for`, or a function — introduce a
+scope. A name declared inside a block is visible from its declaration
+to the end of that block. An inner block may *redeclare* a name that
+exists outside; this is shadowing, and inside the inner block the new
+declaration wins. The same scope may not declare a name twice:
+`x := 1` followed by `x := 2` in one block is a compile error
+(`x already declared in this scope`). Use `x = 2` if you meant to
+change the existing variable.
+
+The loop variable of a `for` loop is a good everyday example of
+shadowing: it is a fresh variable for the loop, whatever else is named
+the same outside.
+
+```tok
+fn main() !io {
+  i := 100
+  for i in 0..3 {
+    print(i)
+    print(" ")
+  }
+  print("\nouter i is still ")
+  print(i)
+  print("\n")
+}
+```
+
+```text
+0 1 2 
+outer i is still 100
+```
+
+### Globals
+
+Mutable globals are declared at top level with the same `:=` as
+locals. They are initialised in source order before `main` runs, and
+every function can see them. A global initialiser may use earlier
+globals and may call any function, and it runs in an `!io` context.
+Names beginning with `__` are reserved for the runtime.
+
+```tok
+count := 0
+fn bump() -> i64 {
+  count += 1
+  ret count
+}
+fn main() !io {
+  print(bump())
+  print(" ")
+  print(bump())
+  print(" ")
+  print(count)
+  print("\n")
+}
+```
+
+```text
+1 2 2
+```
+
+Note that `bump` has no `!io`: mutating a global is not I/O, and the
+effect system only tracks contact with the outside world. Globals
+exist because some programs genuinely need shared tables — a compiler
+is the classic example, and Tok's own compiler uses them. They are the
+one deliberate piece of shared mutable state in the language, and the
+design keeps them honest by making them all visible at the top of the
+file, declared in the open with their initial values. A local variable
+or parameter may shadow a global, which is occasionally useful and
+always visible where it happens.
+
+Globals can also hold slices allocated from the arena (Chapter 8), so
+a shared buffer is just:
+
+```
+buf := alloc(i64, 1024)   // fragment: a global []i64 of 1024 zeroes
+```
+
+
+## Chapter 5: Functions and effects
+
+### Declaring functions
+
+A function declaration gives the name, the parameters with their types,
+the return type after `->`, and the effect marker if it does I/O:
+
+```
+fn name(a:i64, xs:[]u8) -> i64 !io {   // fragment: signature only
+  ret a + len(xs)
+}
+```
+
+Omitting the return type means `void` — the function returns nothing.
+A non-void function that might reach its end without a `ret` is a
+compile error (`f may reach its end without ret`), so you can never
+accidentally return whatever happened to be in a register. `ret` with
+no value returns from a void function early; plain `ret expr` returns
+a value.
+
+Parameters are passed by value. For a slice, the value is the
+(pointer, length) pair, so a function receiving a slice can read and
+write the elements it points to — the caller will see those writes —
+but reassigning the parameter itself does not affect the caller's
+variable. Chapter 7 explores what this means in practice.
+
+`main` is special only in that the runtime calls it: it takes no
+arguments and returns `void`, `i64`, or `i32`. If it returns a number,
+that number (its low byte) is the process exit code.
+
+```tok
+fn square(n:i64) -> i64 {
+  ret n * n
+}
+fn main() -> i64 !io {
+  print(square(9))
+  print("\n")
+  ret 0
+}
+```
+
+```text
+81
+```
+
+### Effects: `!io`
+
+`!io` is currently the only effect, and the rule is simple: a function
+that prints, reads or writes files, looks at command-line arguments,
+or calls a function that does any of those, must declare `!io`.
+Forgetting it is a compile error with a message that names the fix:
+`print needs !io on the function signature`. The effect propagates
+visibly up the call chain — if `greet` prints, `greet` is `!io`, and
+so is anything that calls `greet`, all the way to `main`.
+
+```tok
+fn greet(name:[]u8) !io {
+  print("hello, ")
+  print(name)
+  print("\n")
+}
+fn main() !io {
+  greet("erin")
+  greet("joel")
+}
+```
+
+```text
+hello, erin
+hello, joel
+```
+
+The payoff is that a signature is a contract you can trust. A function
+without `!io` is pure computation: it may allocate from the arena
+(allocation is explicit at the call site and does not count as an
+effect in the subset), but it cannot print, cannot touch files, and
+cannot surprise you. When you are reading unfamiliar Tok code, the
+`!io` markers tell you immediately where the program meets the world.
+The specification plans `!alloc` and user-defined effect names using
+the same syntax; the subset has `!io` only.
+
+### Recursion and tail calls
+
+Recursion is allowed and ordinary. A call in `ret` position —
+`ret f(...)` where the call's result is returned directly — is a
+**tail call** in optimised builds: it reuses the current stack frame
+instead of growing the stack, so tail recursion runs in constant stack
+however deep it goes. The trick is to carry an accumulator:
+
+```tok
+fn count_down(n:i64, acc:i64) -> i64 {
+  if n == 0 { ret acc }
+  ret count_down(n - 1, acc + 1)
+}
+fn main() !io {
+  print(count_down(100000, 0))
+  print("\n")
+}
+```
+
+```text
+100000
+```
+
+A hundred thousand nested ordinary calls would need a hundred thousand
+stack frames; as a tail call it needs one. (The stack is 16 MiB, so
+even ordinary recursion can go quite deep — a compiler compiling
+itself needs both a generous stack and a generous arena — but tail
+calls remove the limit entirely for the accumulator pattern.) Note
+that tail-call optimisation is part of the optimiser; with `--no-opt`
+the same program uses a frame per call. The *result* is identical
+either way, which is the optimiser's standing promise.
+
+### Argument registers: an honest limit
+
+Arguments are passed in registers, following each target's calling
+convention: `a0`–`a7` on RISC-V (eight registers), `rdi, rsi, rdx,
+rcx, r8, r9` on x86-64 (six). A slice takes two registers, one for the
+pointer and one for the length. The subset does not spill extra
+arguments to the stack; instead, a function needing more argument
+registers than the target has is rejected at compile time — honestly,
+up front, rather than silently. In practice this means at most six
+`i64` parameters on x86-64, or three slices, or a mixture adding up to
+the same. If you find yourself wanting more, the usual Tok answer is
+to group related values into parallel slices or a shared buffer
+(Chapter 14), which you would probably want anyway since structs are
+not here yet.
+
+## Chapter 6: Control flow
+
+Tok's control flow is intentionally tiny: `if`/`else`, one `for` loop
+with three kinds of header, and `break`/`continue`. That is the whole
+toolkit, and it is enough.
+
+### Conditionals
+
+`if cond { ... } else if cond { ... } else { ... }` works exactly as
+you expect. The condition must be a `bool`; there is no "truthiness"
+where a nonzero integer counts as true. Write `if n != 0`, not `if n`.
+
+```tok
+fn main() !io {
+  for i in 1..16 {
+    if i % 15 == 0 { print("FizzBuzz\n") }
+    else if i % 3 == 0 { print("Fizz\n") }
+    else if i % 5 == 0 { print("Buzz\n") }
+    else { print(i); print("\n") }
+  }
+}
+```
+
+```text
+1
+2
+Fizz
+4
+Buzz
+Fizz
+7
+8
+Fizz
+Buzz
+11
+Fizz
+13
+14
+FizzBuzz
+```
+
+Note that the range `1..16` visits 1 through 15: ranges exclude the
+upper bound, as the next section explains. Writing `1..16` to mean
+"1 to 15 inclusive" feels odd for about a day, and then the benefits
+take over — `0..len(xs)` is exactly the valid indices of `xs`, and the
+length of `lo..hi` is always `hi - lo`.
+
+### The one loop: three headers
+
+`for` is the only loop keyword. The shape of the header tells you
+which kind of loop it is:
+
+- `for i in lo..hi { }` — a range. `i` is an `i64`, starts at `lo`,
+  and goes up to but *not including* `hi`. If `lo >= hi`, the body
+  never runs.
+- `for x in xs { }` — slice elements. `x` is a copy of each element in
+  turn. Modifying `x` does not modify the slice.
+- `for cond { }` — while-style. The body repeats while `cond` is true,
+  checked before each iteration.
+
+One keyword, three headers, no zoo of `while`/`do`/`foreach` variants
+to choose from or misremember. The header shape is the documentation.
+
+```tok
+fn main() !io {
+  for i in 0..5 {
+    print(i)
+    print(" ")
+  }
+  print("\n")
+  for n in [10, 20, 30] {
+    print(n)
+    print(" ")
+  }
+  print("\n")
+  n := 1
+  for n < 100 {
+    n *= 2
+  }
+  print(n)
+  print("\n")
+}
+```
+
+```text
+0 1 2 3 4 
+10 20 30 
+128
+```
+
+A note on the middle loop: `[10, 20, 30]` is an array literal, a
+slice built on the spot. Array literals are covered in Chapter 8.
+
+The condition form is the right tool when the number of iterations is
+not known in advance — searching, converging, reading until done:
+
+```tok
+fn is_prime(n:i64) -> bool {
+  if n < 2 { ret false }
+  d := 2
+  for d * d <= n {
+    if n % d == 0 { ret false }
+    d += 1
+  }
+  ret true
+}
+fn main() !io {
+  count := 0
+  for n in 2..50 {
+    if is_prime(n) {
+      print(n)
+      print(" ")
+      count += 1
+    }
+  }
+  print("\ncount=")
+  print(count)
+  print("\n")
+}
+```
+
+```text
+2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 
+count=15
+```
+
+### break and continue
+
+`break` leaves the innermost loop immediately; `continue` skips to the
+next iteration. Both work in all three loop forms.
+
+```tok
+fn main() !io {
+  s := 0
+  for i in 0..10 {
+    if i == 3 { continue }
+    if i == 6 { break }
+    s += i
+  }
+  print(s)
+  print("\n")
+}
+```
+
+```text
+12
+```
+
+That is 0+1+2, skipping 3, plus 4+5, stopping before 6: 12. And there
+is deliberately no `++` anywhere in this chapter, because there is no
+`++` in Tok. `i += 1` says exactly when the increment happens, which
+removes a whole family of "did it increment before or after?" puzzles
+that C programmers know too well.
+
+## Chapter 7: Slices and strings
+
+A slice, written `[]T`, is Tok's one collection type: a pointer to a
+run of elements plus the length of that run, always travelling
+together. There is no bare array pointer in safe Tok, so a length can
+never get separated from the data it describes — the bug where a
+function receives a pointer and has to trust the caller about how much
+memory is behind it simply cannot be written. (Raw pointers, `ptr T`,
+are designed for C interop and memory-mapped hardware, visibly unsafe,
+and not yet implemented.)
+
+### Length, indexing, and mutation
+
+`len(xs)` returns the length as an `i64`. Indexing `xs[i]` requires an
+`i64` index and is bounds-checked: an index outside `0..len(xs)-1`,
+including a negative index, traps with `trap: index out of bounds`
+and exit code 1 (Chapter 10). Elements can be read and written,
+provided the underlying memory is writable — arena allocations and
+array literals are; string literals live in read-only data and must
+not be written through.
+
+```tok
+fn main() !io {
+  xs := [10, 20, 30, 40]
+  print(len(xs))
+  print("\n")
+  xs[2] = 99
+  for i in 0..len(xs) {
+    print(xs[i])
+    print(" ")
+  }
+  print("\n")
+}
+```
+
+```text
+4
+10 20 99 40 
+```
+
+Two ways to walk a slice appear above and in earlier chapters:
+`for x in xs` when you only need the values, and `for i in 0..len(xs)`
+when you need the index — for writing, or for looking at neighbours.
+The index form has a bonus: the optimiser can prove `xs[i]` is in
+bounds inside `for i in 0..len(xs)` and remove the bounds check,
+noting `# bounds check proven, omitted` in the assembly. You get the
+safety and, in the common case, you do not pay for it.
+
+Remember that `for x in xs` copies each element into `x`. Writing to
+`x` changes the copy, not the slice:
+
+```tok
+fn main() !io {
+  xs := [3, 1, 4]
+  for v in xs { v = 0 }
+  print(xs[0])
+  print(" ")
+  print(xs[1])
+  print("\n")
+  for i in 0..len(xs) { xs[i] = 0 }
+  print(xs[0])
+  print("\n")
+}
+```
+
+```text
+3 1
+0
+```
+
+### Strings are byte slices
+
+A string is a `[]u8`. Everything you can do with a slice you can do
+with a string: take its length, index its bytes, loop over its
+characters, pass it to functions. There is no separate string type to
+convert to and from, and no encoding machinery — a string is bytes,
+and if those bytes are text, `print` will show them as text.
+
+```tok
+fn count_vowels(s:[]u8) -> i64 {
+  n := 0
+  for c in s {
+    if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+      n += 1
+    }
+  }
+  ret n
+}
+fn main() !io {
+  word := "assembly"
+  print(word)
+  print(" len=")
+  print(len(word))
+  print(" vowels=")
+  print(count_vowels(word))
+  print("\n")
+}
+```
+
+```text
+assembly len=8 vowels=2
+```
+
+Comparing a byte with a character literal, `c == 'a'`, is the everyday
+way to test characters. Comparing two whole strings with `==` is not
+allowed — the compiler says `== cannot compare []u8` — because
+comparing slices byte-by-byte is a loop, and Tok prefers that you
+write the loop (or a helper function) and see the cost. Chapter 14
+shows the idiom.
+
+### sub: views into a slice
+
+`sub(xs, lo, hi)` returns a slice view of `xs[lo..hi]` — same element
+type, pointing into the same memory, no copying. It is bounds-checked
+just like indexing, so an out-of-range `lo` or `hi` traps rather than
+producing a view into someone else's memory. An empty view, where
+`lo == hi`, is perfectly legal and has length 0.
+
+```tok
+fn main() !io {
+  s := "hello world"
+  print(sub(s, 6, 11))
+  print("\n")
+  print(sub(s, 0, 5))
+  print("\n")
+  print(len(sub(s, 3, 3)))
+  print("\n")
+}
+```
+
+```text
+world
+hello
+0
+```
+
+Because a `sub` view shares memory with the original, writing through
+a view of a writable slice writes into the original. That is usually
+exactly what you want — it is how you hand a function "this part of
+the buffer" without copying — but it is worth remembering when a
+change appears somewhere you did not expect. The same aliasing applies
+to slice assignment generally: `ys := xs` copies the (pointer, length)
+pair, not the elements, so `ys[0] = 9` also changes `xs[0]`.
+
+### Indexing traps, briefly
+
+Indexing is where Tok's "no undefined behaviour" promise is most
+visible. In C, `xs[1000]` on a four-element array reads whatever
+memory happens to be there. In Tok it stops the program with a message
+and exit code 1, every time, on both targets, optimised or not —
+unless the optimiser can *prove* the index is in range, in which case
+the check is removed because it could never fire. Chapter 10 shows
+the trap happening and discusses the philosophy.
+
+## Chapter 8: Memory: the arena
+
+Tok has no garbage collector, no borrow checker, and no per-object
+`free`. Instead, all allocation comes from an **arena**: a large
+region of memory (64 MiB) from which allocations are carved by simply
+moving a pointer forward — "bump allocation". Allocation is therefore
+extremely cheap, 16-byte aligned, and never freed individually. When
+the arena runs out, allocation traps with `trap: arena exhausted`
+rather than returning a null pointer you might forget to check.
+
+This sounds limiting until you notice how much systems code already
+works this way: a compiler pass, a request handler, a frame of a game
+— each allocates freely while it works and then throws everything away
+at once. The arena's lifetime is the memory's lifetime. In the subset
+there is one global arena for the whole program, so "throwing away"
+happens at exit; the specification generalises this to named arenas
+with lifetimes and a whole-arena free at scope exit, which is designed
+but not yet implemented.
+
+### alloc
+
+`alloc(T, n)` allocates space for `n` elements of type `T` and returns
+a `[]T`. Fresh arena memory is zero-filled, so a new slice starts as
+all zeroes. `alloc(u8, 256)` is a 256-byte buffer; `alloc(i64, n)` is
+a list of `n` integers.
+
+```tok
+fn main() !io {
+  xs := alloc(i64, 5)
+  for i in 0..len(xs) { xs[i] = i * i }
+  for x in xs {
+    print(x)
+    print(" ")
+  }
+  print("\n")
+  buf := alloc(u8, 4)
+  print(buf[0])
+  print(buf[3])
+  print("\n")
+}
+```
+
+```text
+0 1 4 9 16 
+00
+```
+
+The second part shows the zero-fill: a fresh buffer's bytes are 0
+before you write anything. Reversing a string into a fresh buffer is
+the classic small example:
+
+```tok
+fn main() !io {
+  word := "assembly"
+  rev := alloc(u8, len(word))
+  i := 0
+  for i < len(word) {
+    rev[i] = word[len(word) - 1 - i]
+    i += 1
+  }
+  print(rev)
+  print("\n")
+}
+```
+
+```text
+ylbmessa
+```
+
+### Array literals
+
+`[1, 2, 3]` allocates a slice in the arena and fills it, evaluating
+the elements left to right. The element type is inferred from the
+first element, with integer literals defaulting to `i64`; so `[1, 2,
+3]` is a `[]i64`, `['h', 'i']` is a `[]u8` (and prints as `hi`). A literal of strings
+would be a slice of slices, and nested slices like
+`[][]u8` are not in the subset yet — Chapter 14 shows how to live
+without them using parallel arrays and offset/length pairs.
+
+Array literals are the quick way to get a small, writable list.
+`alloc` is the way to get a big one, or one whose size is only known
+at run time. Both draw from the same arena, and neither is ever freed.
+
+### Living without free
+
+The discipline the arena asks of you is: allocate what you need, and
+do not worry about giving it back. For programs that run to completion
+— compilers, tools, batch jobs, most of what Tok is for — this is not
+a compromise at all; it is simpler and faster than tracking lifetimes.
+For a program that runs forever allocating in a loop, 64 MiB will
+eventually run out and trap, loudly, rather than corrupting memory
+quietly. The named-arena design in the specification is the intended
+answer for long-running programs: allocate a fresh arena per request
+or per frame, free the whole thing at scope exit. Until that lands,
+the practical patterns are in Chapter 14, including a growable buffer
+that doubles its capacity and abandons the old storage to the arena —
+wasteful in principle, perfectly fine in practice, and exactly what
+the Tok compiler itself does.
+
+## Chapter 9: Printing, files, and command-line arguments
+
+### print and eprint
+
+`print(x)` writes `x` to standard output; `eprint(x)` writes to
+standard error. Both accept `i64`, `i32`, `u8`, `bool`, and `[]u8`,
+both require `!io`, and neither adds a newline or any other
+decoration. What you pass is what appears. On bare-metal RISC-V there
+is only the UART, so both go there; on Linux they are the `write`
+system call to file descriptors 1 and 2 respectively.
+
+```tok
+fn main() !io {
+  print("result: ")
+  print(42)
+  print("\n")
+  eprint("this line goes to stderr\n")
+  print(true)
+  print("\n")
+}
+```
+
+```text
+result: 42
+this line goes to stderr
+true
+```
+
+(If you run that in a terminal, both streams appear together as shown.
+Redirect standard output to a file and the `eprint` line will still
+show on the terminal, which is the whole point of having two streams:
+results on one, diagnostics on the other.)
+
+There is no format string and no string interpolation in the subset.
+Building a line of output means a few `print` calls, as above. That
+costs a token or two more than interpolation would, and buys complete
+predictability: each call prints one value of a known type, and the
+assembly for each is a fixed pattern. String interpolation is on the
+specification's not-yet list.
+
+### Files: readfile and writefile
+
+Two host builtins cover the common file operations:
+
+```
+readfile(path:[]u8) -> []u8        // fragment: empty slice on failure
+writefile(path:[]u8, data:[]u8) -> bool
+```
+
+`readfile` reads a whole file into the arena and returns it as a byte
+slice. On any failure — the file does not exist, cannot be opened —
+it returns an *empty slice*. `writefile` writes a byte slice to a
+file, creating or truncating it, and returns `true` on success,
+`false` on failure. Both require `!io`. On x86-64 Linux they are
+direct system calls (`openat`/`read`/`write`/`close`); there is no
+libc in between.
+
+```tok
+fn main() !io {
+  ok := writefile("tok-book-test.txt", "saved bytes\n")
+  print(ok)
+  print(" ")
+  data := readfile("tok-book-test.txt")
+  print(data)
+  missing := readfile("no-such-file-xyz.txt")
+  print("missing length: ")
+  print(len(missing))
+  print("\n")
+}
+```
+
+```text
+true saved bytes
+missing length: 0
+```
+
+The empty-slice-on-failure convention is worth pausing on. It means
+"could not read" and "read an empty file" look the same, which is a
+real limitation — but it also means there is no error object to unwrap
+and no exception to catch, and the check is simply `len(data) == 0`.
+For a compiler reading a source file, that is exactly the right
+amount of machinery: an empty result means "nothing to compile", and
+the program prints usage and exits. Chapter 14 returns to this
+error-by-empty-slice pattern, and Chapter 17 describes the designed
+error values (`!T` and the `?` operator) that will eventually give
+finer distinctions.
+
+### Command-line arguments: nargs and arg
+
+```
+nargs() -> i64      // fragment: including the program name
+arg(n:i64) -> []u8  // fragment: empty slice out of range
+```
+
+`nargs()` counts the arguments including the program name itself, so
+it is at least 1 on Linux. `arg(0)` is the program name as invoked,
+`arg(1)` the first real argument, and so on. Asking beyond the end
+returns an empty slice rather than trapping — the same forgiving
+convention as `readfile`.
+
+```tok
+fn main() !io {
+  print("nargs=")
+  print(nargs())
+  print(" arg99 length=")
+  print(len(arg(99)))
+  print("\n")
+  if nargs() > 1 {
+    print("first argument: ")
+    print(arg(1))
+    print("\n")
+  }
+}
+```
+
+```text
+nargs=1 arg99 length=0
+```
+
+That output is for running with no arguments. Run it as
+`./prog hello` and it will additionally print `first argument: hello`
+with `nargs=2`. On x86-64 the arguments come from the initial process
+stack, exactly as the kernel laid them out; no runtime library
+processes them first.
+
+### exit
+
+`exit(code)` ends the program immediately with the given exit code
+and never returns. It requires `!io`. Use it for the "print usage and
+give up" path, where threading a return value back up through every
+caller would be pure ceremony. For normal completion, returning from
+`main` (optionally with a code) is cleaner.
+
+### Bare metal: defined failure
+
+On bare-metal RISC-V there is no filesystem and no command line. Tok
+does not pretend otherwise, and it does not leave the behaviour
+undefined either. The defined behaviour is failure, in the same
+shapes as ordinary failure on Linux: `readfile` and `arg` return an
+empty slice, `writefile` returns `false`, and `nargs()` returns 0.
+This is why the self-hosted Tok compiler, built for RISC-V and run in
+risky, prints its usage message and exits with code 2 — it asks for
+its arguments, is told there are none, and follows its ordinary
+no-arguments path. The same source does the sensible thing on both
+targets without a single target-conditional in sight. `print` and
+`eprint` still work on bare metal, writing to the UART, so a
+bare-metal program can always talk to you.
+
+## Chapter 10: Errors and traps
+
+Tok draws a sharp line between two kinds of "something went wrong":
+
+- A **bug** — indexing out of bounds, dividing by zero, exhausting
+  the arena — *traps*: the program prints a message and exits with
+  code 1, immediately, on both targets. There is no catching a trap
+  and no unwinding. A trap means the program was wrong, and the kind
+  thing to do is stop loudly at the exact point of wrongness.
+- An **expected failure** — a file that does not exist, an argument
+  that was not supplied — is reported as an ordinary value: an empty
+  slice, `false`, `0`. The program decides what to do next.
+
+Error *values* as a language feature (`!T`, `?` propagation) are
+designed but not yet implemented; the empty-slice/false conventions
+are the subset's honest stand-in. There are no exceptions, ever, by
+design.
+
+### The three traps
+
+There are exactly three trap messages in the subset:
+
+| Trap | Cause |
+|---|---|
+| `trap: index out of bounds` | indexing or `sub` outside the slice |
+| `trap: division by zero` | `/` or `%` with a zero divisor |
+| `trap: arena exhausted` | allocation beyond the 64 MiB arena |
+
+Here is division by zero happening. Note that the divisor is a
+variable: `10 / 0` written literally would be caught even earlier, but
+a zero that only shows up at run time traps at run time.
+
+```tok
+fn main() !io {
+  print("before\n")
+  x := 10
+  y := 0
+  print(x / y)
+  print("after\n")
+}
+```
+
+```text
+before
+trap: division by zero
+```
+
+The program exits with code 1 and `after` is never printed. Bounds
+traps behave the same way:
+
+```tok
+fn main() !io {
+  xs := [1, 2]
+  i := 5
+  print(xs[i])
+  print("\n")
+}
+```
+
+```text
+trap: index out of bounds
+```
+
+Again, exit code 1. A negative index traps identically. The optimiser
+removes a bounds check only when it can prove the index is in range —
+a literal index into a known-length literal, or `xs[i]` inside
+`for i in 0..len(xs)` — so an optimised program traps in exactly the
+situations an unoptimised one does. The same care applies everywhere
+in the optimiser: a folded constant expression traps exactly when the
+unfolded one would, and an identity rule like `x * 1` never deletes a
+subexpression that might trap. Speed is never bought with changed
+meaning.
+
+### Wrapping overflow is not an error
+
+Integer overflow does not trap, because it is not an error in Tok; it
+is defined arithmetic. Values wrap modulo 2ⁿ for the type's width,
+exactly as the hardware computes them:
+
+```tok
+fn main() !io {
+  big := 9223372036854775807
+  print(big)
+  print("\n")
+  print(big + 1)
+  print("\n")
+}
+```
+
+```text
+9223372036854775807
+-9223372036854775808
+```
+
+The largest `i64` plus one is the most negative `i64`, on RISC-V and
+x86-64 alike, optimised or not. If your program needs to detect
+overflow, check before you add — the language gives you defined
+behaviour to reason with, and the check you write will mean the same
+thing on every target. This is the opposite of C, where signed
+overflow is undefined and the compiler may assume it never happens,
+with consequences that have surprised many programmers.
+
+### Compile errors
+
+Mistakes the compiler can see are reported at compile time, with the
+file, the line, and a message that usually names the fix. The compiler
+exits with code 1 and produces no output file. A small gallery
+(fragments, all deliberately broken):
+
+```
+fn main() { print("x") }
+```
+```
+tokc: bad.tok: line 1: print needs !io on the function signature
+```
+
+```
+fn f() -> i64 { if true { ret 1 } }
+```
+```
+tokc: bad.tok: line 1: f may reach its end without ret
+```
+
+```
+fn main() !io { z = 3 }
+```
+```
+tokc: bad.tok: line 1: unknown variable z
+```
+
+```
+fn main() !io { x := 1; x := 2 }
+```
+```
+tokc: bad.tok: line 1: x already declared in this scope
+```
+
+```
+fn main() !io { print("a" == "a") }
+```
+```
+tokc: bad.tok: line 1: == cannot compare []u8
+```
+
+The pattern to notice: each message says what is wrong and, where
+there is an obvious remedy, what it is. There are no cascading
+follow-on errors to wade through, because the compiler stops at the
+first real problem. For an AI author iterating quickly, one precise
+error at a time is worth more than a page of diagnostics.
+
+## Chapter 11: One file, no modules
+
+A Tok program is one file. There are no imports, no modules, no header
+files, no separate compilation, and no package manager. Everything —
+globals, functions, `main` — lives in a single `.tok` file, and the
+compiler reads that file and produces assembly.
+
+This is a real limitation, and the book will not pretend otherwise: a
+program of ten thousand lines in one file needs discipline to stay
+navigable. But it is also a deliberate simplification with real
+benefits. There is no build system to configure, no header to keep in
+sync with an implementation, no question of which version of a library
+you linked. The whole program is in front of the compiler, which is
+what makes whole-program optimisations like dead-function elimination
+trivial: if `main` cannot reach a function, the function is not in the
+output. And the whole program is in front of *you*, searchable with
+one `grep`.
+
+The evidence that one file can go a long way is the Tok compiler
+itself: roughly 2,800 lines of Tok in a single file, lexer to code
+generator for both targets (Chapter 13). The working style that makes
+this manageable is the one the language nudges you toward anyway:
+globals at the top where everyone can see them, small functions with
+descriptive names, `!io` marking the boundary with the outside world,
+and comments spending tokens where they help a human reader most.
+Modules and imports are on the specification's not-yet list; when
+they arrive, the one-file program will still work, because one way to
+do each thing cuts both ways — the simple case stays simple.
+
+## Chapter 12: Optimisation and reading the assembly
+
+### The naive mapping and the optimiser
+
+With `--no-opt`, Tok compiles each construct to a fixed, boring
+pattern: every local has a stack-frame slot in source order,
+expressions use an explicit push/pop stack, every bounds check is
+present. This is the reference mapping — the definition of what the
+language means at the machine level, simple enough to verify by
+reading.
+
+By default the optimiser is on. It performs constant folding,
+dead-code and dead-function elimination, inlining of small pure
+functions, strength reduction (multiplying by a power of two becomes a
+shift; dividing a `u8` by a power of two becomes a shift or mask),
+provable bounds-check elimination, register allocation for scalar
+locals and loop variables (in callee-saved registers: `s1`–`s6` on
+RISC-V, `rbx` and `r12`–`r15` on x86-64), tail calls, and peephole
+cleanup of the generated assembly (removing push/pop pairs,
+self-moves, and jumps to the next instruction). Two rules bind all of
+it: defined behaviour is never traded for speed, and the assembly
+stays annotated — when the optimiser removes something, a comment says
+what and why, such as `# bounds check proven, omitted` or
+`# strength: *8 as shift`.
+
+### Reading the assembly
+
+Compile any program without `--elf` and open the `.s` file. Your
+source lines appear as comments above the instructions they produced,
+so you can follow the correspondence line by line. Scalars live in the
+primary register during expression evaluation (`a0` on RISC-V, `rax`
+on x86-64); a slice is the pair (`a0`, `a1`) or (`rax`, `rdx`).
+`i32` values are sign-extended, `u8` zero-extended, `bool` is 0 or 1 —
+one representation, no surprises.
+
+A good exercise is to compile the same small program both ways and
+diff the results:
+
+```sh
+python3 tokc.py examples/bench.tok --target x86_64 -o /tmp/bench-opt
+python3 tokc.py examples/bench.tok --target x86_64 --no-opt -o /tmp/bench-noopt
+diff /tmp/bench-noopt.s /tmp/bench-opt.s
+```
+
+The hot loop is where the difference concentrates: frame slots become
+registers, the bounds check disappears with its explanatory comment,
+and the multiply-by-eight becomes a shift.
+
+### What it is worth: the benchmark
+
+`examples/bench.tok` fills a 1024-element slice and sums it 200,000
+times. Same source, same output, optimiser on versus off:
+
+| | unoptimised | optimised | ratio |
+|---|---|---|---|
+| x86-64 native wall time | 0.583 s | 0.131 s | **4.5×** |
+| risky instructions retired (2,000-round variant) | 77,915,155 | 20,528,815 | **3.8× fewer** |
+
+That is the honest shape of Tok's performance story: the naive mapping
+is simple enough to trust completely, and the optimiser — a modest,
+well-understood set of transformations, each preserving defined
+behaviour exactly — recovers most of the speed a hand-written loop
+would have. A smaller version of the same idea, suitable for running
+while you read:
+
+```tok
+fn main() !io {
+  xs := alloc(i64, 1024)
+  for i in 0..len(xs) { xs[i] = i * 8 }
+  total := 0
+  for round in 0..2000 {
+    for i in 0..len(xs) {
+      total += xs[i]
+    }
+  }
+  print(total)
+  print("\n")
+}
+```
+
+```text
+8380416000
+```
+
+Compile it with and without `--no-opt`, time both, and read both `.s`
+files. The total is the same; the instruction count is not. That
+pair of facts — same meaning, measurably less work, and assembly you
+can read to see why — is the optimiser in one sentence.
+
+## Chapter 13: The self-hosting story
+
+A language's traditional rite of passage is compiling itself: writing
+the compiler in the language it compiles. Tok has done this.
+`tokc.tok` is the Tok compiler written in Tok — lexer, parser,
+checker, optimiser, and code generators for both targets — at 2,806
+lines and 18,424 lexical tokens. The original Python compiler,
+`tokc.py`, is 1,743 lines and 20,047 tokens. The Tok version has more
+lines (one statement per line, and the runtime emitted line by line)
+but fewer tokens and slightly fewer characters, while carrying both
+backends and the checker. The language designed to spend tokens
+carefully spends fewer of them on its own compiler than Python does.
+
+Self-hosting is proven by a bootstrap fixpoint. The Python compiler
+compiles `tokc.tok` into a first compiler binary (stage 0 producing
+stage 1); that binary compiles `tokc.tok` again (stage 2); and the
+assembly produced by stage 1 and stage 2 is byte-identical:
+
+```sh
+python3 tokc.py tokc.tok --target x86_64 --elf -o A.elf  # stage 0
+./A.elf tokc.tok --target x86_64 -o B.s                  # stage 1
+clang -c B.s -o B.o && ld -o B.elf B.o
+./B.elf tokc.tok --target x86_64 -o C.s                  # stage 2
+sha256sum B.s C.s   # identical: the fixpoint
+```
+
+The shared hash of `B.s` and `C.s` is
+`5589a365f25cd0ea7ce41ebed064425d36208af2e19d806ddf310d995330edfa`.
+Byte-identical output matters: it means the Tok compiler, compiled by
+itself, generates exactly the code the Python-compiled version
+generates — no drift, no "mostly works". Each stage compiles
+`tokc.tok` in about 0.02 seconds.
+
+Two honest qualifications. First, the self-hosted compiler is
+assembly-only: it has no `--elf` flag, so you assemble and link its
+output with `clang` and `ld` as in the commands above. Second, it
+implements the same optimiser list minus inlining, register
+allocation, and peephole cleanup; its locals are frame slots, so its
+output is correct and deterministic — determinism is what makes the
+fixpoint byte-identical — but slower on hot loops than the Python
+compiler's output. It does do constant folding, dead-function and
+dead-branch elimination, strength reduction, provable bounds-check
+removal, and tail calls.
+
+And the bare-metal coda from Chapter 9: the RISC-V build of the
+compiler runs in risky, finds no filesystem and no arguments there,
+prints its usage message, and exits with code 2. Self-hosting runs
+natively, where the files are. That a 2,800-line compiler fits
+comfortably in a language with five types, one loop, no structs, and
+one arena is the best argument this book can make for the design: the
+subset is small, but it is not a toy.
+
+## Chapter 14: Patterns and idioms
+
+Tok's subset has no structs, no nested slices, and no error type.
+Real programs — including the compiler — still get written, using a
+handful of patterns that are worth learning as vocabulary. Each one is
+simple; together they cover most of what the missing features would
+have done.
+
+### Parallel arrays
+
+When you would reach for a struct or a list of records, use several
+slices of the same length, one per field, indexed by the same `i`.
+The record is the column; the slices are the rows.
+
+```tok
+fn main() !io {
+  players := [7, 12, 4]
+  scores := [98, 87, 92]
+  best := 0
+  for i in 0..len(scores) {
+    if scores[i] > scores[best] { best = i }
+  }
+  print("best: player ")
+  print(players[best])
+  print(" scored ")
+  print(scores[best])
+  print("\n")
+}
+```
+
+```text
+best: player 7 scored 98
+```
+
+Parallel arrays have a genuine virtue beyond making do: the data is
+laid out field by field, which is often how you want to scan it
+anyway, and adding a field is adding one slice, not changing a type
+everywhere.
+
+### Names as (offset, length) into one buffer
+
+A slice of strings would be `[][]u8`, which the subset does not have.
+The standard replacement: keep all the text in one big byte buffer,
+and store each name as an offset and a length into it — two parallel
+`[]i64` arrays. `sub(buf, off, off + len)` recovers the name as a
+slice whenever you need it, with no copying.
+
+```tok
+fn main() !io {
+  buf := "adagraceedsger"
+  offs := [0, 3, 8]
+  lens := [3, 5, 6]
+  for i in 0..len(offs) {
+    print(sub(buf, offs[i], offs[i] + lens[i]))
+    print(" ")
+  }
+  print("\n")
+}
+```
+
+```text
+ada grace edsger 
+```
+
+This is exactly how a compiler stores identifiers: one buffer of
+source text, and every name a pair of integers. It is compact, it
+never copies, and comparing two names is comparing lengths and then
+bytes. Which brings us to the string-equality helper promised in
+Chapter 7:
+
+```tok
+fn equal(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) {
+    if a[i] != b[i] { ret false }
+  }
+  ret true
+}
+fn main() !io {
+  print(equal("tok", "tok"))
+  print(" ")
+  print(equal("tok", "cat"))
+  print(" ")
+  print(equal("tok", "toks"))
+  print("\n")
+}
+```
+
+```text
+true false false
+```
+
+### The growable buffer
+
+Slices have a fixed length, but a buffer that grows is easy to build
+from globals: the storage, how much is used, and the capacity. When
+it fills, allocate double, copy, and abandon the old storage to the
+arena — never freed, and that is fine, because the total abandoned
+memory is bounded by the final size.
+
+```tok
+buf := alloc(u8, 4)
+used := 0
+cap := 4
+fn push(c:u8) {
+  if used == cap {
+    bigger := alloc(u8, cap * 2)
+    for i in 0..used { bigger[i] = buf[i] }
+    buf = bigger
+    cap *= 2
+  }
+  buf[used] = c
+  used += 1
+}
+fn main() !io {
+  for c in "the arena provides" { push(c) }
+  print(sub(buf, 0, used))
+  print("\nused=")
+  print(used)
+  print(" cap=")
+  print(cap)
+  print("\n")
+}
+```
+
+```text
+the arena provides
+used=18 cap=32
+```
+
+Note `push` has no `!io`: allocating and mutating globals is not I/O.
+The capacity doubled 4 → 8 → 16 → 32 to hold 18 bytes, copying at each
+step, and the abandoned buffers simply stay in the arena. This is the
+pattern the Tok compiler uses for its own tables, and it is the
+subset's answer to "where is the vector type?" — about fifteen lines,
+fully visible, no magic.
+
+### Errors as empty slices and false
+
+Until error values arrive, expected failure is reported in-band: an
+empty slice, `false`, or a sentinel like `-1` where negative values
+are otherwise impossible. The convention works because the check is
+unmissable and the failure shape is the same one the host builtins
+use.
+
+```tok
+fn find(xs:[]i64, want:i64) -> i64 {
+  for i in 0..len(xs) {
+    if xs[i] == want { ret i }
+  }
+  ret -1
+}
+fn main() !io {
+  xs := [10, 20, 30]
+  print(find(xs, 20))
+  print(" ")
+  print(find(xs, 99))
+  print("\n")
+  data := readfile("definitely-not-here.txt")
+  if len(data) == 0 {
+    print("no data; carrying on\n")
+  }
+}
+```
+
+```text
+1 -1
+no data; carrying on
+```
+
+Choose the sentinel so it cannot be confused with a real result:
+`-1` for an index, empty for bytes, `false` for success. And check it
+immediately at the call site, while the context is fresh — the
+compiler cannot yet force you to, which is precisely what error values
+will fix.
+
+### A few smaller idioms
+
+- **Accumulator recursion** for loops that must not grow the stack
+  (Chapter 5): carry the partial answer as a parameter and make the
+  recursive call a tail call.
+- **Index loops for neighbours**: `for i in 0..len(xs)` whenever the
+  body needs `xs[i-1]` or `xs[i+1]` (with a bounds guard), and value
+  loops otherwise.
+- **Globals as the program's tables**, declared at the top with their
+  initial values, rather than state smuggled through parameters.
+- **Print in pieces**: `print("count="); print(count); print("\n")`
+  instead of building a string first. Allocation is cheap, but not
+  allocating is cheaper.
+
+## Chapter 15: Pitfalls
+
+Small language, short list — but these are the ones that bite.
+
+**Forgetting the newline.** `print` adds nothing. Two prints run
+together on one line unless you print `"\n"` yourself. Conversely,
+when building a line from pieces, that is exactly what you want.
+
+**Range upper bound.** `for i in 0..10` runs ten times, for `i` from
+0 to 9. `1..16` ends at 15. If you want to include the endpoint, write
+one past it.
+
+**Modifying the loop copy.** `for x in xs { x = 0 }` changes copies,
+not the slice. Use an index loop to write elements.
+
+**Slice aliasing.** `ys := xs` and `sub` views share memory with the
+original. Writing through one is visible through the other. Copy
+explicitly — allocate and loop — when you need independence.
+
+**Writing into a string literal.** Strings live in read-only data.
+`word := "tok"` then `word[0] = 'T'` writes through a slice into
+read-only memory; do not do it. Allocate a buffer and copy, as the
+reversal example in Chapter 8 does.
+
+**Type mismatches that look fine.** `byte + count` where `byte` is
+`u8` and `count` is `i64` is a compile error, even though every other
+language you know would just do it. Convert explicitly:
+`i64(byte) + count`, or `byte + u8(count)` if you truly want byte
+arithmetic. The error message tells you which conversion to write.
+
+**Literals that do not fit.** An untyped literal adapts to its
+context, but only if it fits. A literal too big for a `u8` in a `u8`
+context fails compilation rather than truncating. `u8(300)` as an
+explicit conversion truncates to 44 — the difference is that you
+wrote the conversion, so you meant it.
+
+**Argument register limits.** Six registers on x86-64, eight on
+RISC-V, slices count double. A function with too many parameters is
+rejected at compile time. Group values into slices or globals.
+
+**Arena exhaustion in a long loop.** Allocation is never freed.
+Allocating inside an unbounded loop will eventually trap with
+`trap: arena exhausted`. Reuse a buffer, or allocate once outside the
+loop. The trap is loud and immediate, which is the consolation.
+
+**Assuming failure looks different.** `readfile` of a missing file
+and of an empty file both give an empty slice; `arg` past the end
+gives an empty slice; on bare metal, all the host builtins fail in
+these same shapes. Check lengths, and design so the distinction does
+not matter, or check `nargs()` before trusting `arg`.
+
+**Missing `!io`.** The most common compile error for new Tok
+programmers, and the easiest to fix: the message names the function
+and the remedy. Add `!io` to the signature — and to its callers, up
+the chain to `main`. That propagation is the feature working as
+intended, showing you the true I/O boundary of your program.
+
+## Chapter 16: Exercises
+
+Work these in order; each uses only what the chapters before it
+covered. Solutions follow, as complete programs. Try before peeking —
+the language is small enough that the attempt is the lesson.
+
+1. **Sum of evens.** Print the sum of the even numbers from 1 to 100.
+2. **Factorial, iteratively.** Write `fact(n)` with a loop (no
+   recursion) and print `fact(10)`.
+3. **Maximum.** Write `max_of(xs)` returning the largest element of a
+   non-empty `[]i64`, and print the maximum of `[3, 9, 4, 9, 1]`.
+4. **GCD.** Write `gcd(a, b)` using the Euclidean algorithm with a
+   condition loop, and print `gcd(1071, 462)`.
+5. **Count a character.** Write `count_char(s, want)` counting how
+   many times byte `want` occurs in `s`, and use it to count the
+   letter `s` in `"mississippi"`.
+6. **Multiplication table row.** Print the 7 times table from
+   `7*1` to `7*10`, one per line, in the form `7*3=21`.
+
+### Solutions
+
+**1. Sum of evens.** The answer is 2550: there are fifty even numbers,
+averaging 51.
+
+```tok
+fn main() !io {
+  s := 0
+  for i in 1..101 {
+    if i % 2 == 0 { s += i }
+  }
+  print(s)
+  print("\n")
+}
+```
+
+```text
+2550
+```
+
+**2. Factorial, iteratively.** 10! is 3628800.
+
+```tok
+fn fact(n:i64) -> i64 {
+  r := 1
+  for i in 2..n + 1 { r *= i }
+  ret r
+}
+fn main() !io {
+  print(fact(10))
+  print("\n")
+}
+```
+
+```text
+3628800
+```
+
+Note `2..n + 1`: the range excludes its top, so `n + 1` includes `n`.
+
+**3. Maximum.**
+
+```tok
+fn max_of(xs:[]i64) -> i64 {
+  m := xs[0]
+  for x in xs {
+    if x > m { m = x }
+  }
+  ret m
+}
+fn main() !io {
+  print(max_of([3, 9, 4, 9, 1]))
+  print("\n")
+}
+```
+
+```text
+9
+```
+
+**4. GCD.** 1071 = 2·462 + 147, 462 = 3·147 + 21, 147 = 7·21, so the
+answer is 21.
+
+```tok
+fn gcd(a:i64, b:i64) -> i64 {
+  x := a
+  y := b
+  for y != 0 {
+    t := x % y
+    x = y
+    y = t
+  }
+  ret x
+}
+fn main() !io {
+  print(gcd(1071, 462))
+  print("\n")
+}
+```
+
+```text
+21
+```
+
+**5. Count a character.** `"mississippi"` has four `s` letters.
+
+```tok
+fn count_char(s:[]u8, want:u8) -> i64 {
+  n := 0
+  for c in s {
+    if c == want { n += 1 }
+  }
+  ret n
+}
+fn main() !io {
+  print(count_char("mississippi", 's'))
+  print("\n")
+}
+```
+
+```text
+4
+```
+
+**6. Multiplication table row.**
+
+```tok
+fn main() !io {
+  for i in 1..11 {
+    print("7*")
+    print(i)
+    print("=")
+    print(7 * i)
+    print("\n")
+  }
+}
+```
+
+```text
+7*1=7
+7*2=14
+7*3=21
+7*4=28
+7*5=35
+7*6=42
+7*7=49
+7*8=56
+7*9=63
+7*10=70
+```
+
+## Chapter 17: What is not here yet
+
+Tok's specification designs more than the subset implements, and the
+specification is blunt about the difference: every gap is listed,
+nothing is silently absent. This chapter is that list, so you never
+waste an afternoon looking for a feature that does not exist yet.
+Anything described here is **[spec]** — designed, not implemented —
+and code fragments showing it will not compile today.
+
+- **Floats** (`f32`, `f64`, IEEE). Integer, bool, and slice only, for
+  now. There are no float literals; `1.5` is a compile error.
+- **Raw pointers** (`ptr T`), for C interop and memory-mapped
+  hardware. Slices are the only way to refer to memory in the subset.
+- **Structs and enums**, with `match` for exhaustive case analysis:
+
+  ```
+  struct Point { x:i64, y:i64 }          // fragment: [spec], not implemented
+  enum Shape { Dot, Circle(r:i64) }
+  ```
+
+  Parallel arrays and offset/length pairs (Chapter 14) are the
+  subset's stand-in.
+- **Error values**: `!T` meaning "T or an error code", with `x := f()?`
+  propagating failure. Traps are for bugs; error values will be for
+  expected failure, replacing the empty-slice/false conventions.
+- **`extern fn` C interop.** Tok already uses the platform C calling
+  convention on both targets, so an `extern fn` declaration will be a
+  direct call, and Tok functions will be callable from C. Slices will
+  cross the boundary as (pointer, length) pairs.
+- **Shifts and bitwise operators** (`<<`, `>>`, `&`, `|`, `^`). Write
+  the multiplication or division; the optimiser strength-reduces
+  powers of two into shifts for you.
+- **Nested slices** (`[][]u8`). Use parallel arrays or
+  (offset, length) pairs into one buffer.
+- **Named arenas with lifetimes**: allocate an arena, allocate from
+  it, free the whole arena at scope exit. The subset has the one
+  global 64 MiB arena that never frees.
+- **Modules and imports.** One file, for now (Chapter 11).
+- **String interpolation.** Print in pieces.
+- **More argument registers** than the target provides, and
+  **user-defined effects** beyond `!io` (such as `!alloc`), using the
+  same signature syntax.
+
+The stated next steps, in order, are structs with `match`, then error
+values, then `extern fn` C interop. And some things are absent
+forever, not merely pending: garbage collection, a borrow checker,
+exceptions, classes and inheritance, macros, operator overloading,
+implicit conversions, `++`/`--`, the ternary operator, `goto`,
+fallthrough switch, format strings, and header files. Each omission
+removes a choice an author could make inconsistently, and a class of
+bugs that comes with it. The subset — one file, integer/bool/slice,
+one arena — is enough to write real programs and a compiler for
+itself. It is not yet enough to write a kernel. That is the honest
+state of the language, and the direction of travel is written down.
+
+---
+
+## Appendix A: Builtins reference
+
+| Builtin | Signature | Needs `!io` | Notes |
+|---|---|---|---|
+| `print` | `print(x)` | yes | `i64`/`i32`/`u8`/`bool`/`[]u8`; no newline added |
+| `eprint` | `eprint(x)` | yes | as `print`, to stderr (UART on bare metal) |
+| `len` | `len(xs) -> i64` | no | slice length |
+| `alloc` | `alloc(T, n) -> []T` | no | arena allocation, zero-filled, never freed |
+| `sub` | `sub(xs, lo, hi) -> []T` | no | bounds-checked view of `xs[lo..hi]` |
+| `i64` `i32` `u8` | `i64(x)` etc. | no | explicit conversion: truncate/wrap/sign-extend |
+| `readfile` | `readfile(path:[]u8) -> []u8` | yes | empty slice on failure |
+| `writefile` | `writefile(path:[]u8, data:[]u8) -> bool` | yes | `false` on failure |
+| `nargs` | `nargs() -> i64` | yes | includes program name; 0 on bare metal |
+| `arg` | `arg(n:i64) -> []u8` | yes | empty slice out of range |
+| `exit` | `exit(code:i64)` | yes | never returns |
+
+## Appendix B: Grammar summary
+
+Informal, covering the implemented subset. `//` comments run to end of
+line; `;` is accepted and ignored; blocks are `{ ... }`.
+
+```
+program   := (global | fn)*
+global    := name ":=" expr
+fn        := "fn" name "(" params? ")" ("->" type)? ("!io")? block
+params    := name ":" type ("," name ":" type)*
+type      := "i64" | "i32" | "u8" | "bool" | "void" | "[]" type
+stmt      := name ":=" expr
+           | lvalue ("=" | "+=" | "-=" | "*=") expr
+           | "if" expr block ("else" "if" expr block)* ("else" block)?
+           | "for" name "in" expr ".." expr block
+           | "for" name "in" expr block
+           | "for" expr block
+           | "break" | "continue"
+           | "ret" expr?
+           | expr
+lvalue    := name | expr "[" expr "]"
+expr      := or
+or        := and ("||" and)*
+and       := cmp ("&&" cmp)*
+cmp       := add (("=="|"!="|"<"|"<="|">"|">=") add)?
+add       := mul (("+"|"-") mul)*
+mul       := unary (("*"|"/"|"%") unary)*
+unary     := ("-"|"!") unary | postfix
+postfix   := primary ("[" expr "]")*
+primary   := literal | name | name "(" args? ")" | "(" expr ")"
+           | "[" (expr ("," expr)*)? "]"
+literal   := integer | char | string | "true" | "false"
+```
+
+Keywords: `fn ret if else for in break continue true false`, plus
+`extern` reserved for the specified-but-unimplemented C interop.
+Identifiers are `[A-Za-z_][A-Za-z0-9_]*`; names beginning `__` are
+reserved for the runtime.
+
+## Appendix C: Operator precedence
+
+Lowest to highest. Parentheses group explicitly; when in doubt, write
+them — they cost two tokens and remove all doubt.
+
+| Level | Operators | Notes |
+|---|---|---|
+| 1 | `\|\|` | short-circuit |
+| 2 | `&&` | short-circuit |
+| 3 | `== != < <= > >=` | operands must have the same type |
+| 4 | `+ -` | wrapping arithmetic |
+| 5 | `* / %` | `/` truncates toward zero; `%` takes dividend's sign |
+| 6 | `-x`, `!x` | unary negation, logical not |
+| 7 | `xs[i]`, `f(...)` | indexing and calls bind tightest |
+
+## Appendix D: Trap messages and compiler flags
+
+### Traps (message printed, exit code 1)
+
+| Message | Cause |
+|---|---|
+| `trap: index out of bounds` | index or `sub` range outside the slice |
+| `trap: division by zero` | `/` or `%` by zero |
+| `trap: arena exhausted` | allocation beyond the 64 MiB arena |
+
+### Compiler CLI
+
+```
+python3 tokc.py FILE.tok [--target riscv64|x86_64] [--elf] [--no-opt] [-o OUT]
+```
+
+| Flag | Meaning |
+|---|---|
+| (default target) | `riscv64` — bare-metal ELF for risky with `--elf` |
+| `--target x86_64` | native Linux x86-64 |
+| `--elf` | also assemble and link an executable (needs `clang` + `ld.lld` for RISC-V, `clang` + `ld` for x86-64) |
+| `--no-opt` | naive reference mapping instead of the optimiser |
+| `-o OUT` | output base name; assembly goes to `OUT.s`, executable to `OUT.elf` |
+
+Without `--elf`, only assembly is written and no assembler or linker
+is needed — just Python 3. The compiler reports what it wrote and its
+size. Compile errors exit with code 1 and name the file and line;
+usage errors (unknown option, wrong number of files) exit with code
+2. The self-hosted compiler, `tokc.tok`, accepts the same source and
+target flags but is assembly-only: assemble and link its output with
+`clang` and `ld` yourself (Chapter 13).
+
+---
+
+*Tok: every token earns its place. Now go spend a few.*

@@ -1,0 +1,13 @@
+// bench.tok — hot loop: register locals + strength reduction matter here
+fn main() !io {
+  xs := alloc(i64, 1024)
+  for i in 0..len(xs) { xs[i] = i * 8 }
+  total := 0
+  for round in 0..200000 {
+    for i in 0..len(xs) {
+      total += xs[i]
+    }
+  }
+  print(total)
+  print("\n")
+}

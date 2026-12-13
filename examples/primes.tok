@@ -1,0 +1,23 @@
+// primes.tok — nested loops, break, bool
+fn is_prime(n:i64) -> bool {
+  if n < 2 { ret false }
+  d := 2
+  for d * d <= n {
+    if n % d == 0 { ret false }
+    d += 1
+  }
+  ret true
+}
+fn main() !io {
+  count := 0
+  for n in 2..50 {
+    if is_prime(n) {
+      print(n)
+      print(" ")
+      count += 1
+    }
+  }
+  print("\ncount=")
+  print(count)
+  print("\n")
+}

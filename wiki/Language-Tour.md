@@ -1,0 +1,92 @@
+# Language Tour
+
+The whole implemented language. For the friendly, thorough
+version see *Programming in Tok* in the repository's `book/`
+folder; for the formal version see `SPEC.md`.
+
+## Values and types
+
+Types: `i64`, `i32`, `u8`, `bool`, and slices `[]T` (pointer +
+length, always together — a slice can never lose its length).
+Strings are `[]u8`, not NUL-terminated. Char literals like `'a'`
+are `u8`.
+
+**No implicit conversions, ever.** Binary operators need both
+sides the same type; convert explicitly with `i64(x)`, `i32(x)`,
+`u8(x)`. The one exception is an integer literal, which adapts to
+context if it fits — and compilation fails if it does not.
+
+Overflow **wraps**, defined, on both targets. Division truncates
+toward zero; division by zero and out-of-bounds indexing **trap**
+with a message and exit code 1. There is no undefined behaviour.
+
+## Variables and globals
+
+```tok
+x := 41          // declare, type inferred (i64)
+x += 1           // also -=  *=
+```
+
+Top-level `name := expr` declares a mutable global, initialised
+in source order before `main`, visible everywhere; locals may
+shadow it. An inner block may redeclare a name; the same scope
+may not.
+
+## Functions and effects
+
+```tok
+fn area(w:i64, h:i64) -> i64 { ret w * h }
+fn greet() !io { print("hi\n") }
+```
+
+`!io` means the function does I/O; any caller must declare `!io`
+too, so effects propagate visibly up the call chain. Return type
+omitted means `void`. A non-void function that can reach its end
+without `ret` is a compile error. Recursion is allowed; a call in
+`ret` position is a tail call in optimised builds. `main` takes
+no arguments and may return `void`/`i64`/`i32` as the exit code.
+
+## Control flow: one loop
+
+```tok
+if cond { } else if other { } else { }
+for i in 0..n { }     // range, top excluded
+for x in xs { }       // slice elements
+for cond { }          // while-style
+break
+continue
+```
+
+One loop keyword, three header shapes. There is deliberately no
+`++`: `i += 1` says exactly when the increment happens.
+
+## Slices, strings, arena
+
+```tok
+xs := [10, 20, 12]        // array literal, arena-allocated
+buf := alloc(u8, 256)     // []u8 from the arena
+n := len(xs)              // i64
+part := sub(xs, 1, 3)     // bounds-checked view
+word := "assembly"        // []u8
+```
+
+Allocation is from one bump arena (64 MiB): no garbage
+collection, no per-object free, exhaustion traps. Indexing is
+bounds-checked; the optimiser removes a check only when it can
+prove the index in range.
+
+## Printing, files, arguments
+
+`print(x)` / `eprint(x)` accept integers, `bool`, and `[]u8`,
+add no newline, and need no format string. Host builtins (all
+`!io`): `readfile(path)`, `writefile(path, data)`, `nargs()`,
+`arg(n)`, `exit(code)`. On bare-metal RISC-V there is no
+filesystem or argv, so these return defined failure (empty slice
+/ `false` / 0) instead of crashing.
+
+## What is not there yet
+
+Floats, structs/enums, `match`, error values, raw pointers, C
+interop, shifts/bitwise operators, nested slices, modules, and
+named arenas are specified but not implemented. See [[FAQ]] and
+[[Reference]].

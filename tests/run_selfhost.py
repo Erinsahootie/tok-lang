@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Self-hosting proof for Tok.
+
+Stage 0: tokc.py compiles tokc.tok        -> compiler A
+Stage 1: A compiles tokc.tok              -> assembly -> compiler B
+Stage 2: B compiles tokc.tok              -> assembly -> compiler C
+Fixpoint: B and C assembly byte-identical (sha256 reported).
+
+Also: B compiles every example for x86-64 (run natively) and
+RISC-V (run in risky), optimised and --no-opt, outputs checked;
+error cases are rejected by B with the right message; the RISC-V
+build of the compiler itself runs in risky (bare metal has no
+filesystem/argv, so it prints usage and exits 2 — defined
+behaviour, checked here).
+
+Run: python3 tests/run_selfhost.py
+"""
+import hashlib, os, subprocess, sys, tempfile, time
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+RISKY = os.path.expanduser(
+    "~/workspace/infektedpc/risky-riscv-emulator/target/release/rv64-emu")
+TMP = tempfile.mkdtemp(prefix="tok-selfhost-")
+passed = failed = 0
+failures = []
+
+def check(name, cond, detail=""):
+    global passed, failed
+    if cond: passed += 1
+    else:
+        failed += 1; failures.append(f"{name}: {detail}")
+
+def run(cmd, timeout=120):
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=timeout)
+
+def assemble_x86(asm, elf):
+    obj = asm + ".o"
+    r = run(["clang", "-c", asm, "-o", obj])
+    assert r.returncode == 0, r.stderr
+    r = run(["ld", "-o", elf, obj])
+    assert r.returncode == 0, r.stderr
+
+LINK_RISCV = """ENTRY(_start)
+SECTIONS { . = 0x80000000;
+  .text : { *(.text) } .rodata : { *(.rodata) }
+  .data : { *(.data) } .bss : { *(.bss) } }
+"""
+
+def assemble_riscv(asm, elf):
+    obj = asm + ".o"
+    r = run(["clang", "--target=riscv64", "-march=rv64im",
+             "-mabi=lp64", "-c", asm, "-o", obj])
+    assert r.returncode == 0, r.stderr
+    ld = asm + ".ld"
+    open(ld, "w").write(LINK_RISCV)
+    r = run(["ld.lld", "-T", ld, obj, "-o", elf])
+    assert r.returncode == 0, r.stderr
+
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+tokc_tok = os.path.join(ROOT, "tokc.tok")
+
+# ---- stage 0: Python compiles tokc.tok -> A
+a_elf = os.path.join(TMP, "A.elf")
+r = run([sys.executable, os.path.join(ROOT, "tokc.py"), tokc_tok,
+         "--target", "x86_64", "--elf", "-o", a_elf])
+check("stage0-python-compiles-tokc.tok", r.returncode == 0, r.stderr)
+
+# ---- stage 1: A compiles tokc.tok -> B
+b_asm = os.path.join(TMP, "B.s")
+t0 = time.time()
+r = run([a_elf, tokc_tok, "--target", "x86_64", "-o", b_asm])
+t_a = time.time() - t0
+check("stage1-A-compiles-tokc.tok", r.returncode == 0, r.stderr)
+b_elf = os.path.join(TMP, "B.elf")
+assemble_x86(b_asm, b_elf)
+
+# ---- stage 2: B compiles tokc.tok -> C ; fixpoint
+c_asm = os.path.join(TMP, "C.s")
+t0 = time.time()
+r = run([b_elf, tokc_tok, "--target", "x86_64", "-o", c_asm])
+t_b = time.time() - t0
+check("stage2-B-compiles-tokc.tok", r.returncode == 0, r.stderr)
+check("fixpoint-B-asm-eq-C-asm", sha(b_asm) == sha(c_asm),
+      f"B {sha(b_asm)} C {sha(c_asm)}")
+print(f"stage1 A->B assembly sha256 {sha(b_asm)}")
+print(f"stage2 B->C assembly sha256 {sha(c_asm)}")
+print(f"compile tokc.tok: A {t_a:.3f}s, B {t_b:.3f}s")
+
+# ---- B compiles the examples, both targets, opt and no-opt
+EXPECTED = {
+    "hello": "hello from tok\n",
+    "fib": "0 1 1 2 3 5 8 13 21 34 55 \nsum=42\n",
+    "fizzbuzz": "".join(
+        ("FizzBuzz" if i % 15 == 0 else "Fizz" if i % 3 == 0 else
+         "Buzz" if i % 5 == 0 else str(i)) + "\n" for i in range(1, 16)),
+    "primes": "2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 \ncount=15\n",
+    "strings": "assembly len=8 vowels=2\nreversed=ylbmessa\n",
+    "bench": "838041600000\n",
+}
+for name, want in EXPECTED.items():
+    src = os.path.join(ROOT, "examples", name + ".tok")
+    for target in ("x86_64", "riscv64"):
+        for opt in (True, False):
+            if name == "bench" and target == "riscv64":
+                continue  # 200k rounds in the interpreter: too slow
+            asm = os.path.join(TMP, f"{name}-{target}-{opt}.s")
+            elf = asm + ".elf"
+            cmd = [b_elf, src, "--target", target, "-o", asm]
+            if not opt: cmd.append("--no-opt")
+            r = run(cmd)
+            ok = r.returncode == 0
+            out = ""
+            if ok:
+                if target == "x86_64":
+                    assemble_x86(asm, elf)
+                    rr = run([elf], timeout=60)
+                else:
+                    assemble_riscv(asm, elf)
+                    rr = run([RISKY, "--system", elf], timeout=60)
+                out, ok = rr.stdout, rr.returncode == 0
+            check(f"example/{name}/{target}/{'opt' if opt else 'noopt'}",
+                  ok and out == want, f"got {out!r} want {want!r}")
+
+# ---- B rejects bad programs with the right message
+ERR_CASES = [
+    ("implicit-conv", "fn f(x:u8) -> i64 { ret x }"
+                      "fn main() !io { print(f(1)) }",
+     "no implicit conversion"),
+    ("io-effect", 'fn f() { print("x") } fn main() !io { f() }',
+     "needs !io"),
+    ("unknown-var", "fn main() !io { print(nope) }", "unknown variable"),
+    ("literal-range", "fn f(x:u8) -> u8 { ret x }"
+                      "fn main() !io { print(f(300)) }", "does not fit"),
+    ("missing-ret", "fn f() -> i64 { x := 1 } fn main() !io { print(f()) }",
+     "without ret"),
+    ("index-non-slice", "fn main() !io { x := 3; print(x[0]) }",
+     "not a slice"),
+    ("bool-cond", "fn main() !io { if 1 { print(1) } }", "must be bool"),
+    ("dup-global", "x := 1\nx := 2\nfn main() !io { print(x) }",
+     "duplicate"),
+    ("nested-slice", "fn f(xs:[][]u8) -> i64 { ret len(xs) }"
+                     "fn main() !io { print(1) }", "nested slices"),
+]
+for name, src, needle in ERR_CASES:
+    path = os.path.join(TMP, name + ".tok")
+    open(path, "w").write(src)
+    r = run([b_elf, path, "--target", "x86_64", "-o", path + ".s"])
+    check(f"err/{name}", r.returncode != 0 and needle in r.stderr,
+          f"code={r.returncode} stderr={r.stderr!r}")
+
+# ---- the compiler itself, built for RISC-V by B, runs in risky.
+# Bare metal has no filesystem/argv: defined behaviour is usage
+# on stderr (the UART) and exit 2.
+rv_asm = os.path.join(TMP, "tokc-riscv.s")
+r = run([b_elf, tokc_tok, "--target", "riscv64", "-o", rv_asm])
+check("B-compiles-tokc.tok-for-riscv", r.returncode == 0, r.stderr)
+rv_elf = rv_asm + ".elf"
+assemble_riscv(rv_asm, rv_elf)
+r = run([RISKY, "--system", rv_elf], timeout=60)
+check("tokc-riscv-runs-in-risky-usage-exit2",
+      r.returncode == 2 and "usage: tokc" in r.stdout,
+      f"code={r.returncode} out={r.stdout!r}")
+
+# ---- size comparison (the token-budget proof)
+def stats(path):
+    text = open(path).read()
+    return len(text.splitlines()), len(text.split()), len(text)
+print("tokc.tok lines/words/chars:", stats(tokc_tok))
+print("tokc.py  lines/words/chars:",
+      stats(os.path.join(ROOT, "tokc.py")))
+
+print(f"{passed} passed, {failed} failed")
+for f in failures: print("FAIL", f)
+sys.exit(1 if failed else 0)

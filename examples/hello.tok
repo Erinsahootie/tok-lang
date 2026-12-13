@@ -1,0 +1,4 @@
+// hello.tok — smallest useful Tok program
+fn main() !io {
+  print("hello from tok\n")
+}
