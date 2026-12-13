@@ -272,7 +272,8 @@ fn is_builtin(off:i64, n:i64) -> bool {
       src_eq(off, n, "sub") || src_eq(off, n, "readfile") ||
       src_eq(off, n, "writefile") || src_eq(off, n, "nargs") ||
       src_eq(off, n, "arg") || src_eq(off, n, "exit") ||
-      src_eq(off, n, "addr")
+      src_eq(off, n, "addr") || src_eq(off, n, "arena_mark") ||
+      src_eq(off, n, "arena_reset")
 }
 fn find_fn(off:i64, n:i64) -> i64 {
   for i in 0..nfns {
@@ -1225,6 +1226,15 @@ fn check_call(e:i64) -> i64 !io {
     if !is_int_ty(t) && t != TY_BOOL && t != 100 + TY_U8 && t != TY_INT {
       die(line, "print cannot print this value")
     }
+    ret TY_VOID
+  }
+  if src_eq(off, n, "arena_mark") {
+    if argc != 0 { die(line, "arena_mark() takes no arguments") }
+    ret TY_I64
+  }
+  if src_eq(off, n, "arena_reset") {
+    if argc != 1 { die(line, "arena_reset(mark) takes one argument") }
+    fits(TY_I64, arg_at(e, 0), "arena_reset mark")
     ret TY_VOID
   }
   if src_eq(off, n, "readfile") {
@@ -2440,6 +2450,15 @@ fn gen_call(e:i64) !io {
     call_lit("__arg")
     ret
   }
+  if src_eq(off, n, "arena_mark") {
+    call_lit("__arena_mark")
+    ret
+  }
+  if src_eq(off, n, "arena_reset") {
+    gen_expr(arg_at(e, 0))
+    call_lit("__arena_reset")
+    ret
+  }
   if src_eq(off, n, "readfile") {
     gen_expr(arg_at(e, 0))
     call_lit("__readfile")
@@ -2721,6 +2740,7 @@ fn gen_program() !io {
   emit_bytes(".Lmsg_bounds", "trap: index out of bounds\n")
   emit_bytes(".Lmsg_div0", "trap: division by zero\n")
   emit_bytes(".Lmsg_alloc", "trap: arena exhausted\n")
+  emit_bytes(".Lmsg_arena", "trap: bad arena mark\n")
   emit_bytes(".Lmsg_true", "true")
   emit_bytes(".Lmsg_false", "false")
   if is_x86() { emit_bytes(".Lminus", "-") }
@@ -2771,11 +2791,19 @@ fn gen_runtime_riscv() {
   o("  andi a0, a0, -16\n  la t0, __arena_ptr\n  ld t1, 0(t0)\n")
   o("  add t2, t1, a0\n  la t3, __arena_end\n  bgtu t2, t3, __trap_alloc\n")
   o("  sd t2, 0(t0)\n  mv a0, t1\n  ret\n")
+  o("__arena_mark:\n  la t0, __arena_ptr\n  ld a0, 0(t0)\n")
+  o("  la t1, __arena\n  sub a0, a0, t1\n  ret\n")
+  o("__arena_reset:\n  bltz a0, __trap_arena\n")
+  o("  la t0, __arena_ptr\n  ld t1, 0(t0)\n  la t2, __arena\n")
+  o("  add t3, t2, a0\n  bgtu t3, t1, __trap_arena\n")
+  o("  sd t3, 0(t0)\n  ret\n")
   o("__trap_bounds:\n  la a0, .Lmsg_bounds\n  li a1, 26\n")
   o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
   o("__trap_div0:\n  la a0, .Lmsg_div0\n  li a1, 23\n")
   o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
   o("__trap_alloc:\n  la a0, .Lmsg_alloc\n  li a1, 22\n")
+  o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
+  o("__trap_arena:\n  la a0, .Lmsg_arena\n  li a1, 21\n")
   o("  call __print_str\n  li a0, 0xdead\n  li a1, 1\n  ebreak\n")
   o("# host builtins: bare metal has no files/argv, defined failure\n")
   o("__eprint_str:\n  j __print_str\n")
@@ -2830,11 +2858,19 @@ fn gen_runtime_x86() {
   o("  lea rdx, [rcx+rax]\n  lea r8, [rip+__arena_end]\n")
   o("  cmp rdx, r8\n  ja __trap_alloc\n  mov [rip+__arena_ptr], rdx\n")
   o("  mov rax, rcx\n  ret\n")
+  o("__arena_mark:\n  mov rax, [rip+__arena_ptr]\n")
+  o("  lea rcx, [rip+__arena]\n  sub rax, rcx\n  ret\n")
+  o("__arena_reset:\n  test rax, rax\n  js __trap_arena\n")
+  o("  lea rcx, [rip+__arena]\n  lea rdx, [rcx+rax]\n")
+  o("  cmp rdx, [rip+__arena_ptr]\n  ja __trap_arena\n")
+  o("  mov [rip+__arena_ptr], rdx\n  ret\n")
   o("__trap_bounds:\n  lea rax, [rip+.Lmsg_bounds]\n  mov rdx, 26\n")
   o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
   o("__trap_div0:\n  lea rax, [rip+.Lmsg_div0]\n  mov rdx, 23\n")
   o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
   o("__trap_alloc:\n  lea rax, [rip+.Lmsg_alloc]\n  mov rdx, 22\n")
+  o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
+  o("__trap_arena:\n  lea rax, [rip+.Lmsg_arena]\n  mov rdx, 21\n")
   o("  call __print_str\n  mov rdi, 1\n  mov rax, 60\n  syscall\n")
   o("__exit:\n  mov rdi, rax\n  mov rax, 60\n  syscall\n")
   o("__nargs:\n  mov rax, [rip+__argc]\n  ret\n")

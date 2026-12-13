@@ -212,9 +212,31 @@ xs  := alloc(i64, n)      // []i64
 
 In the subset there is one global arena (64 MiB of BSS; the stack
 is 16 MiB — a compiler compiling itself needs both); allocation
-is 16-byte aligned, never freed, and exhaustion traps with
+is 16-byte aligned and exhaustion traps with
 `trap: arena exhausted`. Array literals allocate here too. Strings
 live in read-only data and must not be written through.
+
+Long-running programs reclaim scratch space with a mark/reset pair
+(no `!io` needed; both compilers, both targets):
+
+```
+mark := arena_mark()      // i64: bytes of arena in use
+got  := readfile(path)    // allocates in the arena
+copy_out(got)             // keep what you need elsewhere
+arena_reset(mark)         // rewind: that space is reusable
+```
+
+`arena_reset(mark)` rewinds the bump pointer to `mark`. A mark
+that is negative or beyond current use traps with
+`trap: bad arena mark` — never a wild pointer. Slices allocated
+after the mark dangle after reset; using one is a bug the
+language does not check (same honesty as raw arena lifetimes).
+Reused space is *not* re-zeroed. The pattern is for frames,
+requests, and file reads in a loop: mark, allocate freely, reset.
+Allocating in a loop *without* reset leaks until exhaustion —
+the native IDE's first version did exactly that in its redraw
+path and trapped on a real desktop; it now preallocates its
+scratch buffers and mark/resets around file reads.
 
 [spec] generalises this to named arenas with lifetimes:
 

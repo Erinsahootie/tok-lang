@@ -349,7 +349,7 @@ number).
 - `!io` is the only effect. It is required by `print`, `eprint`,
   `readfile`, `writefile`, `nargs`, `arg`, `exit`, and by calling any
   `!io` function: the effect propagates up the whole call chain.
-  `alloc`, `len`, `sub`, conversions, and pure user functions need no
+  `alloc`, `len`, `sub`, `arena_mark`, `arena_reset`, conversions, and pure user functions need no
   effect. Declaring `!io` unnecessarily is legal but infects callers, so
   declare it only where needed. Errors:
   `print needs !io on the function signature`,
@@ -426,9 +426,16 @@ the top of the file, initialised in dependency order.
   type name (`alloc is written alloc(T, n), T = i64/i32/u8/bool`
   otherwise), `n:i64` (literal adapts). One global bump arena: 64 MiB of
   BSS, 16-byte aligned, **never freed**, no per-object free, no GC, no
-  borrow checker. Fresh arena memory is zero-filled (BSS, never reused),
-  so `alloc` results start zeroed. `alloc(T, 0)` is a valid empty slice.
+  borrow checker. Fresh arena memory is zero-filled (BSS), so first-use
+  `alloc` results start zeroed. `alloc(T, 0)` is a valid empty slice.
   Negative or arena-exceeding counts trap `trap: arena exhausted`.
+- `arena_mark() -> i64` (bytes in use) and `arena_reset(mark)` rewind
+  the bump pointer: the long-running-program pattern is mark →
+  allocate freely (incl. `readfile`) → copy out what you keep →
+  reset. Negative or beyond-current-use marks trap
+  `trap: bad arena mark`. Slices from after the mark dangle after
+  reset (unchecked); reused space is NOT re-zeroed. Allocating in a
+  loop/redraw without reset leaks to exhaustion — do not do it.
   Array literals allocate here too. Budget: every array literal, `alloc`,
   `readfile`, and buffer growth permanently consumes arena; a loop that
   allocates per iteration will exhaust 64 MiB — allocate once outside,

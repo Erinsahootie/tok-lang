@@ -95,6 +95,19 @@ RUN_CASES = [
           ' print(ys[0]+ys[1]); print("\\n") }', "world 50\n", 0),
  ("eprint", 'fn main() !io { eprint("err\\n"); print("out\\n") }',
   "out\n", 0),
+ # arena mark/reset: 100k x 4 KiB allocs = 400 MiB of bump
+ # allocation; without reset this traps arena-exhausted (the
+ # native IDE redraw leak). With reset, mark returns to start.
+ ("arena-reset-loop",
+  "fn main() !io { m := arena_mark(); s := 0;"
+  " for i in 0..100000 { xs := alloc(u8, 4096); xs[0] = 65;"
+  " s += i64(xs[0]); arena_reset(m) }"
+  ' print(s); print(" "); print(arena_mark() - m);'
+  ' print("\\n") }', "6500000 0\n", 0),
+ ("arena-bad-mark", "fn main() !io { arena_reset(999999999) }",
+  "trap: bad arena mark\n", 1),
+ ("arena-neg-mark", "fn main() !io { arena_reset(0 - 1) }",
+  "trap: bad arena mark\n", 1),
 ]
 
 # (name, source, substring expected in the compile error)
@@ -134,6 +147,10 @@ ERR_CASES = [
   'fn g() { puts("x\\0") } fn main() !io { g() }', "must declare !io"),
  ("addr-non-slice", "fn main() !io { x := 3; print(addr(x)) }",
   "addr(xs) takes one slice"),
+ ("arena-mark-args", "fn main() !io { print(arena_mark(1)) }",
+  "arena_mark() takes no arguments"),
+ ("arena-reset-args", "fn main() !io { arena_reset() }",
+  "arena_reset(mark) takes one argument"),
 ]
 
 for name, src, want_out, want_code in RUN_CASES:

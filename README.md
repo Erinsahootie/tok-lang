@@ -80,7 +80,9 @@ fn main() !io {
 - Overflow wraps (defined); bounds and divide-by-zero trap with a
   message and exit 1.
 - `!io` in a signature means it does I/O; callers must declare it.
-- `alloc(T, n)` allocates a slice from the arena. No GC, no free.
+- `alloc(T, n)` allocates a slice from the arena. No GC, no
+  per-object free; `arena_mark()` / `arena_reset(mark)` reclaim
+  scratch space in long-running programs (SPEC §7).
 - `print(x)` prints integers, bools, and strings; no format string.
 
 Examples in `examples/`: `hello`, `fib` (recursion + slices),
@@ -147,7 +149,8 @@ check bounds/div-zero behaviour at runtime.
 ## Honest limits
 
 The implemented subset is integer/bool/slice only, one file, one
-global arena that never frees, at most 8 (RISC-V) / 6 (x86-64)
+global arena (mark/reset reclaim, no per-object free), at most
+8 (RISC-V) / 6 (x86-64)
 argument registers, no nested slices. Floats, structs/enums,
 `match`, error values, raw pointers, shifts/bitwise ops, and
 named arenas are specified in SPEC.md but not yet implemented.

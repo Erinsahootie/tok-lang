@@ -44,6 +44,8 @@ Compound assignment: `+= -= *=` (including `xs[i] += v`).
 | `print` / `eprint` | `(i64\|i32\|u8\|bool\|[]u8) -> void` | yes |
 | `len` | `([]T) -> i64` | no |
 | `alloc` | `(T, n:i64) -> []T` | no |
+| `arena_mark` | `() -> i64` | no |
+| `arena_reset` | `(mark:i64) -> void` | no |
 | `sub` | `([]T, lo:i64, hi:i64) -> []T` | no |
 | `readfile` | `([]u8) -> []u8` (empty on failure) | yes |
 | `writefile` | `([]u8, []u8) -> bool` | yes |
@@ -59,6 +61,7 @@ On bare-metal RISC-V, `readfile`/`arg` return an empty slice,
 - `trap: division by zero`
 - `trap: index out of bounds`
 - `trap: arena exhausted`
+- `trap: bad arena mark`
 
 ## Limits
 
@@ -66,7 +69,9 @@ On bare-metal RISC-V, `readfile`/`arg` return an empty slice,
 - At most 8 (RISC-V) / 6 (x86-64) argument registers; a slice
   takes two. Exceeding this is a compile error, not a silent spill.
 - No nested slices (`[][]u8` is rejected).
-- Arena 64 MiB, stack 16 MiB, allocation 16-byte aligned, never freed.
+- Arena 64 MiB, stack 16 MiB, allocation 16-byte aligned.
+  `arena_mark`/`arena_reset` reclaim scratch space (SPEC §7);
+  allocating in a loop without reset leaks to exhaustion.
 - Names starting `__` are reserved. Builtin names cannot be redefined.
 
 ## Optimiser (default on)

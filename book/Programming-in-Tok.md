@@ -1007,10 +1007,12 @@ This sounds limiting until you notice how much systems code already
 works this way: a compiler pass, a request handler, a frame of a game
 — each allocates freely while it works and then throws everything away
 at once. The arena's lifetime is the memory's lifetime. In the subset
-there is one global arena for the whole program, so "throwing away"
-happens at exit; the specification generalises this to named arenas
-with lifetimes and a whole-arena free at scope exit, which is designed
-but not yet implemented.
+there is one global arena for the whole program. Short-lived programs
+can ignore it — "throwing away" happens at exit. Long-running
+programs (an IDE redrawing on every event, say) reclaim scratch
+space with a mark/reset pair, covered below. The specification
+generalises this to named arenas with lifetimes and a whole-arena
+free at scope exit, which is designed but not yet implemented.
 
 ### alloc
 
@@ -1091,6 +1093,38 @@ the practical patterns are in Chapter 14, including a growable buffer
 that doubles its capacity and abandons the old storage to the arena —
 wasteful in principle, perfectly fine in practice, and exactly what
 the Tok compiler itself does.
+
+### Mark and reset: reclaiming scratch space
+
+`arena_mark()` returns how many arena bytes are in use;
+`arena_reset(mark)` rewinds the bump pointer to an earlier mark, so
+everything allocated since becomes reusable space:
+
+```tok
+fn main() !io {
+  mark := arena_mark()
+  for i in 0..100000 {
+    xs := alloc(u8, 4096)
+    xs[0] = 65
+    arena_reset(mark)
+  }
+  print("survived\n")
+}
+```
+
+```text
+survived
+```
+
+That loop allocates 400 MiB in total and never traps, because each
+iteration rewinds. Without the reset it traps with
+`trap: arena exhausted` — allocating inside a loop or a redraw
+handler without reclaiming is a leak, and Tok's first native IDE
+did exactly that before this pair existed. Two cautions: slices
+allocated after the mark dangle after reset (copy out anything you
+keep first, as the IDE does with file contents), and reused space
+is not re-zeroed. A mark that is negative or beyond current use
+traps with `trap: bad arena mark` rather than corrupting memory.
 
 ## Chapter 9: Printing, files, and command-line arguments
 

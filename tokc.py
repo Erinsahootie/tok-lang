@@ -282,7 +282,7 @@ class Parser:
 INTS={"i64","i32","u8"}
 RANGES={"u8":(0,255),"i32":(-2**31,2**31-1),"i64":(-2**63,2**63-1)}
 BUILTINS={"print","eprint","len","alloc","sub","readfile","writefile",
-          "nargs","arg","exit","addr"}
+          "nargs","arg","exit","addr","arena_mark","arena_reset"}
 
 def is_slice(t): return t.startswith("[]")
 def elem(t): return t[2:]
@@ -497,6 +497,14 @@ class Checker:
                     raise Err("alloc is written alloc(T, n), T = i64/i32/u8/bool",line)
                 s.fits("i64",args[1],line,"alloc count")
                 return "[]"+args[0][2]
+            if name=="arena_mark":
+                if args: raise Err("arena_mark() takes no arguments",line)
+                return "i64"
+            if name=="arena_reset":
+                if len(args)!=1:
+                    raise Err("arena_reset(mark) takes one argument",line)
+                s.fits("i64",args[0],line,"arena_reset mark")
+                return "void"
             if name in ("print","eprint"):
                 if not s.fn[5]:
                     raise Err(f"{name} needs !io on the function signature",line)
@@ -547,6 +555,7 @@ ESIZE={"i64":8,"i32":4,"u8":1,"bool":1}
 MSGS={"bounds":"trap: index out of bounds\n",
       "div0":"trap: division by zero\n",
       "alloc":"trap: arena exhausted\n",
+      "arena":"trap: bad arena mark\n",
       "true":"true","false":"false"}
 
 class Target:
@@ -694,9 +703,9 @@ class Gen:
             return rt if lt=="int" else lt
         if tag=="call":
             if e[2] in INTS: return e[2]
-            if e[2] in ("len","addr"): return "i64"
+            if e[2] in ("len","addr","arena_mark"): return "i64"
             if e[2]=="alloc": return "[]"+e[3][0][2]
-            if e[2] in ("print","eprint","exit"): return "void"
+            if e[2] in ("print","eprint","exit","arena_reset"): return "void"
             if e[2] in ("readfile","arg"): return "[]u8"
             if e[2]=="writefile": return "bool"
             if e[2]=="nargs": return "i64"
@@ -1287,6 +1296,10 @@ class Gen:
                 return
             if name=="exit":
                 s.expr(args[0],"i64"); t.call("__exit"); return
+            if name=="arena_mark":
+                t.call("__arena_mark"); return
+            if name=="arena_reset":
+                s.expr(args[0],"i64"); t.call("__arena_reset"); return
             if name=="nargs":
                 t.call("__nargs"); return
             if name=="arg":
@@ -1436,7 +1449,19 @@ class Gen:
         t.e("  add t2, t1, a0"); t.e("  la t3, __arena_end")
         t.e("  bgtu t2, t3, __trap_alloc")
         t.e("  sd t2, 0(t0)"); t.e("  mv a0, t1"); t.e("  ret")
-        for name in ("bounds","div0","alloc"):
+        # __arena_mark() -> a0 = bytes used; __arena_reset(a0=mark)
+        # rewinds the bump pointer. A mark beyond current use (or
+        # negative) is a defined trap, never a wild pointer.
+        t.label("__arena_mark")
+        t.e("  la t0, __arena_ptr"); t.e("  ld a0, 0(t0)")
+        t.e("  la t1, __arena"); t.e("  sub a0, a0, t1"); t.e("  ret")
+        t.label("__arena_reset")
+        t.e("  bltz a0, __trap_arena")
+        t.e("  la t0, __arena_ptr"); t.e("  ld t1, 0(t0)")
+        t.e("  la t2, __arena"); t.e("  add t3, t2, a0")
+        t.e("  bgtu t3, t1, __trap_arena")
+        t.e("  sd t3, 0(t0)"); t.e("  ret")
+        for name in ("bounds","div0","alloc","arena"):
             t.label(f"__trap_{name}")
             t.e(f"  la a0, .Lmsg_{name}"); t.e(f"  li a1, {MSGS[name].__len__()}")
             t.e("  call __print_str")
@@ -1521,7 +1546,15 @@ class Gen:
         t.e("  lea rdx, [rcx+rax]"); t.e("  lea r8, [rip+__arena_end]")
         t.e("  cmp rdx, r8"); t.e("  ja __trap_alloc")
         t.e("  mov [rip+__arena_ptr], rdx"); t.e("  mov rax, rcx"); t.e("  ret")
-        for name in ("bounds","div0","alloc"):
+        t.label("__arena_mark")
+        t.e("  mov rax, [rip+__arena_ptr]")
+        t.e("  lea rcx, [rip+__arena]"); t.e("  sub rax, rcx"); t.e("  ret")
+        t.label("__arena_reset")
+        t.e("  test rax, rax"); t.e("  js __trap_arena")
+        t.e("  lea rcx, [rip+__arena]"); t.e("  lea rdx, [rcx+rax]")
+        t.e("  cmp rdx, [rip+__arena_ptr]"); t.e("  ja __trap_arena")
+        t.e("  mov [rip+__arena_ptr], rdx"); t.e("  ret")
+        for name in ("bounds","div0","alloc","arena"):
             t.label(f"__trap_{name}")
             t.e(f"  lea rax, [rip+.Lmsg_{name}]")
             t.e(f"  mov rdx, {len(MSGS[name])}")
