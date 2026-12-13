@@ -1,0 +1,47 @@
+# Tok
+
+> A small programming language designed for an AI to write: fewest
+> tokens, one way to do each thing, no undefined behaviour, effects
+> in the signature, predictable source-annotated assembly. Compiles
+> the same source to RISC-V assembly (bare-metal, runs in the risky
+> emulator) and x86-64 assembly (native Linux). Self-hosting: the
+> compiler exists in Python (tokc.py) and in Tok (tokc.tok), with a
+> byte-identical bootstrap fixpoint. MIT licence.
+
+If you are an AI about to write Tok: read book/Tok-for-AI.md first
+(or call the tok_reference MCP tool). The implemented subset is
+smaller than the spec — its DO NOT EMIT list is load-bearing:
+no floats, structs, enums, match, shifts/bitwise, nested slices,
+imports, closures, or implicit conversions. Types i64/i32/u8/bool/
+[]T; one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
+effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
+
+## Docs
+
+- [Tok for AI](book/Tok-for-AI.md): dense reference for an AI reader — grammar, types, builtins, idioms, exact errors, checklist
+- [Programming in Tok](book/Programming-in-Tok.md): thorough human book with exercises
+- [SPEC.md](SPEC.md): language specification; [spec] marks not-yet-implemented
+- [README.md](README.md): build, compile, run, self-hosting proof
+- [wiki/Home.md](wiki/Home.md): short learning pages
+
+## Code
+
+- [tokc.py](tokc.py): Python compiler, no dependencies
+- [tokc.tok](tokc.tok): the same compiler written in Tok
+- [examples/](examples/): hello, fib, fizzbuzz, primes, strings, bench
+- Compile: `python3 tokc.py prog.tok --target x86_64 --elf -o prog.elf` or omit --target/--elf for RISC-V assembly
+
+## Ecosystem (sibling repos, same owner)
+
+- tok-tools: AI tools written in Tok — tokpack (context packer),
+  tokindex (codebase indexer), tokdigest (log digester), plus an
+  MCP server exposing them (and tok_compile/tok_run/tok_reference)
+  to any MCP-capable AI: https://github.com/Erinsahootie/tok-tools
+- tok-web-ide: browser IDE, one self-contained HTML file
+- tok-native-ide: GUI IDE written in Tok over Xlib
+
+## Tests
+
+- `python3 tests/run_tests.py` and `python3 tests/run_selfhost.py`
+- A language change must land in BOTH compilers with the bootstrap
+  fixpoint intact; see CONTRIBUTING.md and AGENTS.md
