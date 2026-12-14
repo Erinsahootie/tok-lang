@@ -13,7 +13,7 @@ processor executes.
 This book assumes you have seen some code before — perhaps a little C,
 Python, Rust, or JavaScript — but it explains every Tok-specific idea in
 plain words as it goes. You do not need to know assembly to read it,
-although Chapter 12 will show you how to peek at the assembly Tok
+although Chapter 13 will show you how to peek at the assembly Tok
 produces, because being able to do that is one of the language's main
 pleasures.
 
@@ -34,16 +34,17 @@ block into a file and compile it, it will work.
 5. Functions and effects
 6. Control flow
 7. Slices and strings
-8. Memory: the arena
-9. Printing, files, and command-line arguments
-10. Errors and traps
-11. One file, no modules
-12. Optimisation and reading the assembly
-13. The self-hosting story
-14. Patterns and idioms
-15. Pitfalls
-16. Exercises (with solutions)
-17. What is not here yet
+8. Structs, enums, and match
+9. Memory: the arena
+10. Printing, files, and command-line arguments
+11. Errors and traps
+12. One file, no modules
+13. Optimisation and reading the assembly
+14. The self-hosting story
+15. Patterns and idioms
+16. Pitfalls
+17. Exercises (with solutions)
+18. What is not here yet
 Appendix A: Builtins reference
 Appendix B: Grammar summary
 Appendix C: Operator precedence
@@ -113,7 +114,7 @@ mapping.
 
 **Small enough to hold in your head.** The whole language fits in this
 book, and the whole compiler fits in one file that one person — or one
-AI — can read end to end. In fact, as Chapter 13 describes, the
+AI — can read end to end. In fact, as Chapter 14 describes, the
 compiler has been rewritten in Tok itself, which is the strongest
 evidence that the language is big enough for real work while staying
 small enough to understand completely.
@@ -122,9 +123,9 @@ What Tok deliberately does *not* have is just as important: no garbage
 collection, no borrow checker, no exceptions, no classes or
 inheritance, no macros, no operator overloading, no implicit type
 conversions of any kind, and no package ecosystem. Some of those are
-absent forever, by design. A few things — structs, enums, floats, raw
+absent forever, by design. A few things — floats, raw
 pointers, C interop — are designed in the specification but not yet
-implemented; Chapter 17 lists them honestly and flags every place this
+implemented; Chapter 18 lists them honestly and flags every place this
 book mentions them.
 
 Here is the language in one screen. It adds up a list of numbers and
@@ -200,7 +201,7 @@ argument exactly as given and adds nothing: no newline, no spaces. The
 `\n` inside the string is what moves to a new line. If you forget it,
 the next thing printed will continue on the same line, which is
 occasionally what you want and often a small surprise. We will meet
-`print` properly in Chapter 9.
+`print` properly in Chapter 10.
 
 ### Compiling for x86-64 (native Linux)
 
@@ -251,7 +252,7 @@ python3 tokc.py examples/fib.tok --no-opt        # naive mapping, for comparison
 
 Without `--elf`, the compiler writes just the `.s` file, with your
 source lines as comments above the instructions they produced. This
-needs no assembler or linker. Chapter 12 is devoted to reading this
+needs no assembler or linker. Chapter 13 is devoted to reading this
 output; for now, just know that it is always there, always annotated,
 and never more than one command away.
 
@@ -260,7 +261,7 @@ and never more than one command away.
 The examples directory that ships with Tok contains `hello`, `fib`
 (recursion and slices), `fizzbuzz`, `primes`, `strings` (arena
 allocation and mutation), and `bench` (the optimisation benchmark from
-Chapter 12). Here is the heart of `fib.tok` — recursion, a range loop,
+Chapter 13). Here is the heart of `fib.tok` — recursion, a range loop,
 and printing — as a complete program:
 
 ```tok
@@ -301,7 +302,7 @@ there are exactly these:
 | `[]T` | a slice of `T`: a pointer and a length, always together |
 | `void` | no value; only as a return type, and usually omitted |
 
-That is all. There are no floats yet, no structs or enums yet, and no
+Plus your own struct/enum types (Chapter 8). There are no floats yet, and no
 raw pointers yet — those are designed but not implemented, and Chapter
 17 explains the plan for each. What exists is enough to write real
 programs, including, as we will see, a compiler for Tok itself.
@@ -417,7 +418,7 @@ Arithmetic overflow **wraps**, by definition, on both targets,
 optimised or not. Adding 1 to the largest `i64` gives the most
 negative `i64`. This is not undefined behaviour and not a trap; it is
 simply what the arithmetic means, exactly as the hardware does it.
-Chapter 10 returns to this, because "defined wrapping" versus
+Chapter 11 returns to this, because "defined wrapping" versus
 "trapping" is a deliberate split: overflow is defined, but division by
 zero and out-of-bounds indexing trap.
 
@@ -426,7 +427,7 @@ There are no shift operators (`<<`, `>>`) and no bitwise operators
 list of things not yet implemented. When you need to multiply or
 divide by a power of two, write the multiplication or division; the
 optimiser will turn `x * 8` into a shift for you and say so in a
-comment (Chapter 12).
+comment (Chapter 13).
 
 ## Chapter 4: Variables, globals, and shadowing
 
@@ -549,7 +550,7 @@ file, declared in the open with their initial values. A local variable
 or parameter may shadow a global, which is occasionally useful and
 always visible where it happens.
 
-Globals can also hold slices allocated from the arena (Chapter 8), so
+Globals can also hold slices allocated from the arena (Chapter 9), so
 a shared buffer is just:
 
 ```
@@ -681,9 +682,8 @@ registers than the target has is rejected at compile time — honestly,
 up front, rather than silently. In practice this means at most six
 `i64` parameters on x86-64, or three slices, or a mixture adding up to
 the same. If you find yourself wanting more, the usual Tok answer is
-to group related values into parallel slices or a shared buffer
-(Chapter 14), which you would probably want anyway since structs are
-not here yet.
+to group related values into a struct parameter (Chapter 8) or
+shared state.
 
 ## Chapter 6: Control flow
 
@@ -776,7 +776,7 @@ fn main() !io {
 ```
 
 A note on the middle loop: `[10, 20, 30]` is an array literal, a
-slice built on the spot. Array literals are covered in Chapter 8.
+slice built on the spot. Array literals are covered in Chapter 9.
 
 The condition form is the right tool when the number of iterations is
 not known in advance — searching, converging, reading until done:
@@ -855,7 +855,7 @@ and not yet implemented.)
 `len(xs)` returns the length as an `i64`. Indexing `xs[i]` requires an
 `i64` index and is bounds-checked: an index outside `0..len(xs)-1`,
 including a negative index, traps with `trap: index out of bounds`
-and exit code 1 (Chapter 10). Elements can be read and written,
+and exit code 1 (Chapter 11). Elements can be read and written,
 provided the underlying memory is writable — arena allocations and
 array literals are; string literals live in read-only data and must
 not be written through.
@@ -946,7 +946,7 @@ Comparing a byte with a character literal, `c == 'a'`, is the everyday
 way to test characters. Comparing two whole strings with `==` is not
 allowed — the compiler says `== cannot compare []u8` — because
 comparing slices byte-by-byte is a loop, and Tok prefers that you
-write the loop (or a helper function) and see the cost. Chapter 14
+write the loop (or a helper function) and see the cost. Chapter 15
 shows the idiom.
 
 ### sub: views into a slice
@@ -990,10 +990,95 @@ visible. In C, `xs[1000]` on a four-element array reads whatever
 memory happens to be there. In Tok it stops the program with a message
 and exit code 1, every time, on both targets, optimised or not —
 unless the optimiser can *prove* the index is in range, in which case
-the check is removed because it could never fire. Chapter 10 shows
+the check is removed because it could never fire. Chapter 11 shows
 the trap happening and discusses the philosophy.
 
-## Chapter 8: Memory: the arena
+## Chapter 8: Structs, enums, and match
+
+A struct groups named fields into one value; an enum is a value
+that is exactly one of several variants, each optionally carrying
+a payload; `match` takes an enum apart, and the compiler checks
+you handled every variant.
+
+```tok
+struct Point { x:i64, y:i64 }
+struct Named { name:[]u8, at:Point }
+enum Shape { Circle(i64), Rect(Point), Empty }
+
+fn area(s:Shape) -> i64 {
+  ret match s {
+    Circle(r) => r * r,
+    Rect(p) => p.x * p.y,
+    Empty => 0
+  }
+}
+
+fn main() !io {
+  home := Named{name:"home", at:Point{x:3, y:4}}
+  print(home.name); print(" ")
+  print(home.at.x + home.at.y); print(" ")
+  shapes := alloc(Shape, 3)
+  shapes[0] = Shape.Circle(3)
+  shapes[1] = Shape.Rect(home.at)
+  shapes[2] = Shape.Empty
+  total := 0
+  for s in shapes { total += area(s) }
+  print(total); print("\n")
+}
+```
+
+Output: `home 7 21`. This is `examples/structs.tok`.
+
+The rules that matter:
+
+- **Layout is C's layout.** Fields sit in declaration order at
+  their natural alignment, padded like a C struct, so
+  `addr(home.at)` is a real `struct Point*` you can hand to an
+  `extern fn` — that is how you map C structs like Xlib's
+  `XEvent`. An enum is an `i64` tag (variants numbered in
+  declaration order) followed by the payload at offset 8.
+- **Values copy.** `q := p; q.x = 10` leaves `p.x` alone.
+  Passing, returning, storing into a slice, iterating and match
+  binding all copy. The only aliasing is through slices and
+  `addr()`, exactly as before.
+- **Literals name every field**, in any order; a missing,
+  duplicate or unknown field is a compile error, not a silent
+  zero. Fields can be scalars, slices, structs or enums, nested
+  as deep as you like — except a type cannot contain itself by
+  value. For recursion use a slice: `struct Node { v:i64,
+  next:[]Node }`.
+- **Match is exhaustive.** Forget a variant and compilation
+  fails, naming the missing ones; a trailing `_` arm catches
+  the rest. As an expression the arms produce one type; as a
+  statement the arms are blocks:
+
+```tok
+enum Opt { Some(i64), None }
+fn main() !io {
+  o := Opt.Some(41)
+  match o {
+    Some(v) => { print(v + 1) }
+    None => { print(0) }
+  }
+  print("\n")
+}
+```
+
+Output: `42`.
+
+- **Calling convention.** A struct/enum up to 16 bytes travels
+  in two registers, like a slice. Bigger values travel by a
+  hidden pointer to a copy, and return through a hidden pointer
+  too — you never write either; they just count against the
+  argument-register limit from Chapter 5. `extern fn` cannot
+  take or return one by value; pass `addr(p)`.
+- There is no printing or comparing whole structs/enums. Print
+  and compare the fields — one way to do each thing, and the
+  compiler will not invent a format for you.
+
+---
+
+## Chapter 9: Memory: the arena
 
 Tok has no garbage collector, no borrow checker, and no per-object
 `free`. Instead, all allocation comes from an **arena**: a large
@@ -1071,7 +1156,7 @@ the elements left to right. The element type is inferred from the
 first element, with integer literals defaulting to `i64`; so `[1, 2,
 3]` is a `[]i64`, `['h', 'i']` is a `[]u8` (and prints as `hi`). A literal of strings
 would be a slice of slices, and nested slices like
-`[][]u8` are not in the subset yet — Chapter 14 shows how to live
+`[][]u8` are not in the subset yet — Chapter 15 shows how to live
 without them using parallel arrays and offset/length pairs.
 
 Array literals are the quick way to get a small, writable list.
@@ -1089,7 +1174,7 @@ eventually run out and trap, loudly, rather than corrupting memory
 quietly. The named-arena design in the specification is the intended
 answer for long-running programs: allocate a fresh arena per request
 or per frame, free the whole thing at scope exit. Until that lands,
-the practical patterns are in Chapter 14, including a growable buffer
+the practical patterns are in Chapter 15, including a growable buffer
 that doubles its capacity and abandons the old storage to the arena —
 wasteful in principle, perfectly fine in practice, and exactly what
 the Tok compiler itself does.
@@ -1126,7 +1211,7 @@ keep first, as the IDE does with file contents), and reused space
 is not re-zeroed. A mark that is negative or beyond current use
 traps with `trap: bad arena mark` rather than corrupting memory.
 
-## Chapter 9: Printing, files, and command-line arguments
+## Chapter 10: Printing, files, and command-line arguments
 
 ### print and eprint
 
@@ -1208,8 +1293,8 @@ real limitation — but it also means there is no error object to unwrap
 and no exception to catch, and the check is simply `len(data) == 0`.
 For a compiler reading a source file, that is exactly the right
 amount of machinery: an empty result means "nothing to compile", and
-the program prints usage and exits. Chapter 14 returns to this
-error-by-empty-slice pattern, and Chapter 17 describes the designed
+the program prints usage and exits. Chapter 15 returns to this
+error-by-empty-slice pattern, and Chapter 18 describes the designed
 error values (`!T` and the `?` operator) that will eventually give
 finer distinctions.
 
@@ -1274,7 +1359,7 @@ targets without a single target-conditional in sight. `print` and
 `eprint` still work on bare metal, writing to the UART, so a
 bare-metal program can always talk to you.
 
-## Chapter 10: Errors and traps
+## Chapter 11: Errors and traps
 
 Tok draws a sharp line between two kinds of "something went wrong":
 
@@ -1424,7 +1509,7 @@ follow-on errors to wade through, because the compiler stops at the
 first real problem. For an AI author iterating quickly, one precise
 error at a time is worth more than a page of diagnostics.
 
-## Chapter 11: One file, no modules
+## Chapter 12: One file, no modules
 
 A Tok program is one file. There are no imports, no modules, no header
 files, no separate compilation, and no package manager. Everything —
@@ -1444,7 +1529,7 @@ one `grep`.
 
 The evidence that one file can go a long way is the Tok compiler
 itself: roughly 2,800 lines of Tok in a single file, lexer to code
-generator for both targets (Chapter 13). The working style that makes
+generator for both targets (Chapter 14). The working style that makes
 this manageable is the one the language nudges you toward anyway:
 globals at the top where everyone can see them, small functions with
 descriptive names, `!io` marking the boundary with the outside world,
@@ -1453,7 +1538,7 @@ Modules and imports are on the specification's not-yet list; when
 they arrive, the one-file program will still work, because one way to
 do each thing cuts both ways — the simple case stays simple.
 
-## Chapter 12: Optimisation and reading the assembly
+## Chapter 13: Optimisation and reading the assembly
 
 ### The naive mapping and the optimiser
 
@@ -1542,7 +1627,7 @@ files. The total is the same; the instruction count is not. That
 pair of facts — same meaning, measurably less work, and assembly you
 can read to see why — is the optimiser in one sentence.
 
-## Chapter 13: The self-hosting story
+## Chapter 14: The self-hosting story
 
 A language's traditional rite of passage is compiling itself: writing
 the compiler in the language it compiles. Tok has done this.
@@ -1586,17 +1671,17 @@ compiler's output. It does do constant folding, dead-function and
 dead-branch elimination, strength reduction, provable bounds-check
 removal, and tail calls.
 
-And the bare-metal coda from Chapter 9: the RISC-V build of the
+And the bare-metal coda from Chapter 10: the RISC-V build of the
 compiler runs in risky, finds no filesystem and no arguments there,
 prints its usage message, and exits with code 2. Self-hosting runs
 natively, where the files are. That a 2,800-line compiler fits
-comfortably in a language with five types, one loop, no structs, and
+comfortably in a language with a handful of types, one loop, and
 one arena is the best argument this book can make for the design: the
 subset is small, but it is not a toy.
 
-## Chapter 14: Patterns and idioms
+## Chapter 15: Patterns and idioms
 
-Tok's subset has no structs, no nested slices, and no error type.
+Tok's subset has no nested slices and no error type.
 Real programs — including the compiler — still get written, using a
 handful of patterns that are worth learning as vocabulary. Each one is
 simple; together they cover most of what the missing features would
@@ -1784,7 +1869,7 @@ will fix.
   instead of building a string first. Allocation is cheap, but not
   allocating is cheaper.
 
-## Chapter 15: Pitfalls
+## Chapter 16: Pitfalls
 
 Small language, short list — but these are the ones that bite.
 
@@ -1806,7 +1891,7 @@ explicitly — allocate and loop — when you need independence.
 **Writing into a string literal.** Strings live in read-only data.
 `word := "tok"` then `word[0] = 'T'` writes through a slice into
 read-only memory; do not do it. Allocate a buffer and copy, as the
-reversal example in Chapter 8 does.
+reversal example in Chapter 9 does.
 
 **Type mismatches that look fine.** `byte + count` where `byte` is
 `u8` and `count` is `i64` is a compile error, even though every other
@@ -1841,7 +1926,7 @@ and the remedy. Add `!io` to the signature — and to its callers, up
 the chain to `main`. That propagation is the feature working as
 intended, showing you the true I/O boundary of your program.
 
-## Chapter 16: Exercises
+## Chapter 17: Exercises
 
 Work these in order; each uses only what the chapters before it
 covered. Solutions follow, as complete programs. Try before peeking —
@@ -1991,7 +2076,7 @@ fn main() !io {
 7*10=70
 ```
 
-## Chapter 17: What is not here yet
+## Chapter 18: What is not here yet
 
 Tok's specification designs more than the subset implements, and the
 specification is blunt about the difference: every gap is listed,
@@ -2004,15 +2089,8 @@ and code fragments showing it will not compile today.
   now. There are no float literals; `1.5` is a compile error.
 - **Raw pointers** (`ptr T`), for C interop and memory-mapped
   hardware. Slices are the only way to refer to memory in the subset.
-- **Structs and enums**, with `match` for exhaustive case analysis:
-
-  ```
-  struct Point { x:i64, y:i64 }          // fragment: [spec], not implemented
-  enum Shape { Dot, Circle(r:i64) }
-  ```
-
-  Parallel arrays and offset/length pairs (Chapter 14) are the
-  subset's stand-in.
+- **Structs and enums with `match` — now implemented**
+  (Chapter 8): C layout, value copies, exhaustive match.
 - **Error values**: `!T` meaning "T or an error code", with `x := f()?`
   propagating failure. Traps are for bugs; error values will be for
   expected failure, replacing the empty-slice/false conventions.
@@ -2020,7 +2098,7 @@ and code fragments showing it will not compile today.
   originally listed it as future work; it landed with the native
   Tok IDE, [tok-native-ide](https://github.com/Erinsahootie/tok-native-ide)). `extern fn puts(s:[]u8) -> i32 !io`
   declares a C function with no body; slices cross as (pointer,
-  length) pairs, pointers are `i64` via `addr(xs)`, extra
+  length) pairs, pointers are `i64` via `addr(x)`, extra
   arguments spill to the stack per the C ABI, and x86-64
   programs using it link through libc (`--link X11` and
   friends). See SPEC §9 for the exact rules. Tok functions
@@ -2033,21 +2111,20 @@ and code fragments showing it will not compile today.
 - **Named arenas with lifetimes**: allocate an arena, allocate from
   it, free the whole arena at scope exit. The subset has the one
   global 64 MiB arena that never frees.
-- **Modules and imports.** One file, for now (Chapter 11).
+- **Modules and imports.** One file, for now (Chapter 12).
 - **String interpolation.** Print in pieces.
 - **More argument registers** than the target provides, and
   **user-defined effects** beyond `!io` (such as `!alloc`), using the
   same signature syntax.
 
-The stated next steps, in order, are structs with `match`, then error
-values. (`extern fn` C interop, originally third on this list,
-has since landed — see above and SPEC §9.) And some things are absent
+The stated next step is error values. (Structs/`match` and
+`extern fn` C interop have since landed — Chapter 8 and SPEC §9.) And some things are absent
 forever, not merely pending: garbage collection, a borrow checker,
 exceptions, classes and inheritance, macros, operator overloading,
 implicit conversions, `++`/`--`, the ternary operator, `goto`,
 fallthrough switch, format strings, and header files. Each omission
 removes a choice an author could make inconsistently, and a class of
-bugs that comes with it. The subset — one file, integer/bool/slice,
+bugs that comes with it. The subset — one file, integer/bool/slice/struct/enum,
 one arena — is enough to write real programs and a compiler for
 itself. It is not yet enough to write a kernel. That is the honest
 state of the language, and the direction of travel is written down.
@@ -2063,6 +2140,8 @@ state of the language, and the direction of travel is written down.
 | `len` | `len(xs) -> i64` | no | slice length |
 | `alloc` | `alloc(T, n) -> []T` | no | arena allocation, zero-filled, never freed |
 | `sub` | `sub(xs, lo, hi) -> []T` | no | bounds-checked view of `xs[lo..hi]` |
+| `addr` | `addr(x) -> i64` | no | address of slice/struct/enum/field/element, for C interop |
+| `arena_mark`/`arena_reset` | `arena_mark() -> i64` | no | reclaim arena scratch space |
 | `i64` `i32` `u8` | `i64(x)` etc. | no | explicit conversion: truncate/wrap/sign-extend |
 | `readfile` | `readfile(path:[]u8) -> []u8` | yes | empty slice on failure |
 | `writefile` | `writefile(path:[]u8, data:[]u8) -> bool` | yes | `false` on failure |
@@ -2076,11 +2155,15 @@ Informal, covering the implemented subset. `//` comments run to end of
 line; `;` is accepted and ignored; blocks are `{ ... }`.
 
 ```
-program   := (global | fn)*
+program   := (global | fn | typedef)*
 global    := name ":=" expr
-fn        := "fn" name "(" params? ")" ("->" type)? ("!io")? block
+typedef   := "struct" name "{" field ("," field)* "}"
+           | "enum" name "{" variant ("," variant)* "}"
+field     := name ":" type
+variant   := name ("(" type ")")?
+fn        := "extern"? "fn" name "(" params? ")" ("->" type)? ("!io")? block?
 params    := name ":" type ("," name ":" type)*
-type      := "i64" | "i32" | "u8" | "bool" | "void" | "[]" type
+type      := "i64" | "i32" | "u8" | "bool" | name | "[]" type
 stmt      := name ":=" expr
            | lvalue ("=" | "+=" | "-=" | "*=") expr
            | "if" expr block ("else" "if" expr block)* ("else" block)?
@@ -2090,7 +2173,7 @@ stmt      := name ":=" expr
            | "break" | "continue"
            | "ret" expr?
            | expr
-lvalue    := name | expr "[" expr "]"
+lvalue    := name | expr "[" expr "]" | expr "." name
 expr      := or
 or        := and ("||" and)*
 and       := cmp ("&&" cmp)*
@@ -2098,13 +2181,16 @@ cmp       := add (("=="|"!="|"<"|"<="|">"|">=") add)?
 add       := mul (("+"|"-") mul)*
 mul       := unary (("*"|"/"|"%") unary)*
 unary     := ("-"|"!") unary | postfix
-postfix   := primary ("[" expr "]")*
+postfix   := primary ("[" expr "]" | "." name ("(" expr? ")")?)*
 primary   := literal | name | name "(" args? ")" | "(" expr ")"
+           | name "{" name ":" expr ("," name ":" expr)* "}"
+           | "match" expr "{" arm (","? arm)* "}"
            | "[" (expr ("," expr)*)? "]"
+arm       := (name ("(" name ")")? | "_") "=>" (expr | block)
 literal   := integer | char | string | "true" | "false"
 ```
 
-Keywords: `fn ret if else for in break continue true false extern`
+Keywords: `fn ret if else for in break continue true false extern struct enum match`
 (`extern` introduces a C function declaration, SPEC §9).
 Identifiers are `[A-Za-z_][A-Za-z0-9_]*`; names beginning `__` are
 reserved for the runtime.
@@ -2122,7 +2208,7 @@ them — they cost two tokens and remove all doubt.
 | 4 | `+ -` | wrapping arithmetic |
 | 5 | `* / %` | `/` truncates toward zero; `%` takes dividend's sign |
 | 6 | `-x`, `!x` | unary negation, logical not |
-| 7 | `xs[i]`, `f(...)` | indexing and calls bind tightest |
+| 7 | `xs[i]`, `p.x`, `f(...)` | indexing, fields and calls bind tightest |
 
 ## Appendix D: Trap messages and compiler flags
 
@@ -2154,7 +2240,7 @@ size. Compile errors exit with code 1 and name the file and line;
 usage errors (unknown option, wrong number of files) exit with code
 2. The self-hosted compiler, `tokc.tok`, accepts the same source and
 target flags but is assembly-only: assemble and link its output with
-`clang` and `ld` yourself (Chapter 13).
+`clang` and `ld` yourself (Chapter 14).
 
 ---
 

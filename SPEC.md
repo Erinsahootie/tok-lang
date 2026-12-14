@@ -58,7 +58,7 @@ ABI (§9), not via growing the language.
 
 - Comments: `//` to end of line. No block comments (one way).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else
-  for in break continue true false extern`.
+  for in break continue true false extern struct enum match`.
 - Integer literals: decimal or `0x` hex, `_` separators allowed.
   A literal is *untyped* until context gives it a type; it must fit
   that type or compilation fails.
@@ -79,7 +79,7 @@ ABI (§9), not via growing the language.
 | `void` | no value (return type only; may be omitted) |
 | `f32` `f64` | **[spec]** IEEE floats |
 | `ptr T` | **[spec]** raw pointer, for C interop and MMIO |
-| `struct` / `enum` | **[spec]** §8 |
+| `struct Name { … }` / `enum Name { … }` | declared aggregate types, §8 |
 
 Rules:
 
@@ -100,9 +100,18 @@ Precedence, low to high: `||`, `&&`, comparison
 calls. Parentheses group. `&&`/`||` short-circuit.
 
 - Arithmetic on `i64`/`i32`/`u8` **wraps** modulo 2ⁿ — defined,
-  always, on both targets, optimised or not. Division truncates
-  toward zero; `%` takes the dividend's sign. Division or modulo
-  by zero **traps**: prints `trap: division by zero`, exits 1.
+  always, on both targets, optimised or not (including narrow
+  declarations, compound assignment, arguments, returns and slice
+  elements: `x := u8(200); x += 100` is 44 in every mode).
+  Division truncates toward zero; `%` takes the dividend's sign.
+  Division or modulo by zero **traps**: prints
+  `trap: division by zero`, exits 1. `i64` minimum `/ -1` wraps
+  to `i64` minimum and `% -1` is 0 on both targets (x86-64
+  special-cases it; `idiv` would otherwise raise SIGFPE).
+- An untyped literal adapting to a narrow type must fit it,
+  including negated literals and literals in binary operations:
+  `ret -1` from a `u8` function and `x + 300` on a `u8` are
+  compile errors; write `u8(300)` to wrap explicitly.
 - Indexing is bounds-checked; out of range (including negative)
   traps with `trap: index out of bounds`, exit 1. The optimiser
   removes a check only when it can prove the index in range
@@ -114,8 +123,8 @@ calls. Parentheses group. `&&`/`||` short-circuit.
 - Builtins: `print(x)` / `eprint(x)` for `i64`/`i32`/`u8`/`bool`/
   `[]u8` (no newline added; requires `!io`; on bare metal both go
   to the UART), `len(xs)`, `alloc(T, n)` (§7), `sub(xs, lo, hi)`
-  (bounds-checked slice view, same type), `addr(xs)` (the slice's
-  address as `i64`, for C interop §9), the conversion forms
+  (bounds-checked slice view, same type), `addr(x)` (address of a slice, struct/enum,
+  field or element as `i64`, for C interop §9), the conversion forms
   `i64(x)` etc., and the host builtins (§6.1).
 
 ## 5. Statements **[subset]**
@@ -123,7 +132,9 @@ calls. Parentheses group. `&&`/`||` short-circuit.
 ```
 x := expr            declare (type inferred; literal -> i64)
 x = expr             assign (types must match exactly)
-x += expr            also -=  *=   (integers; xs[i] += expr too)
+x += expr            also -=  *=   (integers; xs[i] += expr,
+                     p.field += expr too)
+match e { A(n) => { }, _ => { } }   statement form, §8
 if cond { } else if cond { } else { }
 for i in lo..hi { }  range, hi exclusive, i is i64
 for x in xs { }      slice elements, copied
@@ -192,11 +203,16 @@ fn name(a:i64, xs:[]u8) -> i64 !io {
 - Recursion is allowed. A call in `ret` position is a **tail call**
   in optimised builds: constant stack however deep the recursion.
 - Arguments are passed in registers (RISC-V `a0`–`a7`, x86-64
-  `rdi rsi rdx rcx r8 r9`; a slice takes two). Tok functions
-  needing more argument registers than the target has are
-  rejected honestly at compile time rather than spilling
-  silently; `extern fn` (§9) follows the C ABI and spills extra
-  arguments to the stack, up to 16 argument slots.
+  `rdi rsi rdx rcx r8 r9`; a slice takes two; a struct/enum of
+  ≤16 bytes takes two, larger takes one hidden pointer to a
+  caller copy, and a >16-byte return takes a hidden sret
+  pointer first — §8). Tok functions needing more argument
+  registers than the target has are rejected at compile time —
+  checked for every function before optimisation, so dead or
+  inlined over-budget functions cannot compile in one mode
+  only — rather than spilling silently; `extern fn` (§9)
+  follows the C ABI and spills extra arguments to the stack,
+  up to 16 argument slots.
 - `main` takes no arguments, returns `void`/`i64`/`i32`; the value
   is the process exit code (low byte).
 
@@ -251,26 +267,78 @@ copies the (ptr, len) pair, and the arena's lifetime is the memory's
 lifetime. That is the whole memory model — most systems code
 (a compiler pass, a request, a frame) already works this way.
 
-## 8. Structs, enums, errors **[spec]**
-
-Designed, not in the subset:
+## 8. Structs, enums, match **[subset]**; errors **[spec]**
 
 ```
 struct Point { x:i64, y:i64 }
-enum Shape { Dot, Circle(r:i64), Box(w:i64, h:i64) }
+struct Named { name:[]u8, at:Point }
+enum Shape { Circle(i64), Rect(Point), Empty }
 fn area(s:Shape) -> i64 {
-  match s {
-    Dot => ret 0
-    Circle(r) => ret 3 * r * r
-    Box(w,h) => ret w * h
+  ret match s {
+    Circle(r) => r * r,
+    Rect(p) => p.x * p.y,
+    Empty => 0
   }
+}
+fn main() !io {
+  p := Point{x:3, y:4}
+  q := p
+  q.x = 10            // q is a copy; p.x is still 3
+  print(area(Shape.Rect(p)))
 }
 ```
 
-`match` must be exhaustive. Errors are values: `!T` is "T or an
-error code", `x := f()?` propagates. No exceptions, no unwinding —
-a trap is for bugs (bounds, div-zero, arena), an error value is for
-expected failure. The subset has traps only.
+- **Structs** are plain aggregates with **C-compatible layout**:
+  fields in declaration order, each at its natural alignment
+  (`i64`/slice/struct/enum align 8 unless a smaller member says
+  otherwise, `i32` 4, `u8`/`bool` 1), size padded to the largest
+  field alignment — the layout C would give the same fields, so
+  `addr(p)` can be handed to C as a `struct Point*` (§9).
+  Literals name every field exactly once, in any order:
+  `Point{y:4, x:3}`. Field access is `p.x`; assignment targets
+  include `p.x`, `xs[i].x` and compound forms. Fields may be
+  scalars, slices, or other structs/enums (nested by value);
+  a type may not contain itself by value (use a slice of itself
+  for recursion: `struct Node { v:i64, next:[]Node }`).
+  `alloc(Point, n)` and `[]Point` slices work as for scalars,
+  with the struct size as the stride; `for p in xs` copies each
+  element. Array literals of structs/enums work; array literals
+  of slices are still nested slices and are rejected.
+- **Enums** are tagged unions. Variants take at most one payload
+  (scalar, slice, struct or enum) or none. Layout: `i64` tag at
+  offset 0 (variants numbered in declaration order), payload at
+  offset 8, size rounded up to 8 past the largest payload,
+  alignment 8. Construction is `Shape.Circle(3)` /
+  `Shape.Empty`; a payload variant without its payload, or a
+  no-payload variant with parentheses, is a compile error.
+- **`match`** is exhaustive: every variant must have an arm, or
+  a trailing `_` arm catches the rest. Missing, duplicate or
+  unknown variants are compile errors. An arm may bind the
+  payload (`Circle(r)`, or `Circle(_)` to ignore it). As an
+  expression, arms are expressions of one type (integer
+  literals adapt, range-checked) and the match yields that
+  value; as a statement, arms are blocks. The binding is scoped
+  to its arm; a block arm may shadow it.
+- **Value semantics.** Structs/enums copy on declaration,
+  assignment, argument passing, return, slice-element store,
+  `for x in xs` and match binding. There is no aliasing except
+  through slices and `addr()`. Equality/comparison and `print`
+  do not accept aggregates — compare/print fields.
+- **Calling convention.** A struct/enum of ≤16 bytes passes and
+  returns in two registers, like a slice. Larger values pass as
+  one hidden pointer to a fresh caller copy (the callee copies
+  it into its frame) and return through a hidden sret pointer
+  passed first. These slots count against the argument-register
+  budget (§6). Tail calls are not used for aggregate returns.
+- Forward references between type declarations, and from
+  functions/globals declared before the type, are allowed.
+  Type names share the top-level namespace with functions and
+  globals. `main` cannot return an aggregate.
+
+Errors as values remain **[spec]**: `!T` is "T or an error
+code", `x := f()?` propagates. No exceptions, no unwinding —
+a trap is for bugs (bounds, div-zero, arena), an error value is
+for expected failure. The subset has traps only.
 
 ## 9. C interop **[subset]**
 
@@ -293,7 +361,11 @@ are re-extended to Tok's representation invariant.
 
 Rules of the subset:
 
-- Parameters are scalars or slices. A slice crosses as a
+- Parameters are scalars or slices — **not** structs/enums by
+  value (C's aggregate ABI differs per class/target; declaring
+  one is a compile error). Pass `addr(p)` as `i64` instead:
+  Tok's C layout (§8) means the pointer is a real
+  `struct Point*` / `XEvent*`-style mapping. A slice crosses as a
   (pointer, length) pair, which C sees as two arguments — so
   `[]u8` matches C's `(char*, int)` shape exactly, and a
   trailing `[]u8` also works for a plain `char*` parameter
@@ -305,8 +377,9 @@ Rules of the subset:
   and use a buffer instead.
 - Pointers are `i64` values (`ptr T` remains [spec]).
   `addr(xs)` gives a slice's address for out-parameters and
-  `char*` arguments; C structs are byte buffers (`alloc(u8, n)`)
-  read/written at their ABI offsets. This is visibly unsafe
+  `char*` arguments; C structs are either declared as Tok
+  structs with the same fields and passed by `addr()`, or byte
+  buffers (`alloc(u8, n)`) read/written at their ABI offsets. This is visibly unsafe
   territory: a wrong declaration is a wrong call, exactly as
   in C. There is no callback support (C calling back into Tok)
   in the subset.
@@ -345,7 +418,9 @@ Both targets, optimised or not:
   (`# bounds check proven, omitted`, `# strength: *8 as shift`).
 - Scalars live in the primary register (`a0` / `rax`) during
   expression evaluation; a slice is (ptr, len) in (`a0`,`a1`) /
-  (`rax`,`rdx`). `i32` is sign-extended, `u8` zero-extended,
+  (`rax`,`rdx`); a struct/enum value is a pointer to its
+  storage in the primary register (copied at every value
+  boundary, §8). `i32` is sign-extended, `u8` zero-extended,
   `bool` is 0/1 — one representation, no surprises.
 - With `--no-opt`: every local has a frame slot in source order,
   expressions use an explicit push/pop stack, every bounds check
@@ -389,13 +464,13 @@ switch, format strings. Each omission removes a choice an author
 could make inconsistently and a class of bugs that comes with it.
 
 In the spec but **not yet in the subset**: floats, `ptr T`
-(pointers are `i64` + `addr()` today, §9), structs,
-enums/`match`, error values, named arenas with free,
+(pointers are `i64` + `addr()` today, §9), error values,
+named arenas with free,
 shifts `<<`/`>>`, bitwise `& | ^`, nested slices (`[][]u8`),
 more than 6 (x86-64) / 8 (RISC-V) argument registers for Tok
 functions (extern calls spill to the stack, §9), string
 interpolation, modules/imports, C callbacks into Tok. The subset is one file,
-integer/bool/slice only — enough to write real programs and a
+integer/bool/slice/struct/enum only — enough to write real programs and a
 compiler for itself (see `examples/` and `tokc.tok`), not yet
 enough to write a kernel.
 

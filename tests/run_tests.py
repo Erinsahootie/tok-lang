@@ -108,6 +108,99 @@ RUN_CASES = [
   "trap: bad arena mark\n", 1),
  ("arena-neg-mark", "fn main() !io { arena_reset(0 - 1) }",
   "trap: bad arena mark\n", 1),
+ # --- quirk regressions (2026-12-13): opt/no-opt must agree
+ ("quirk-narrow-u8", "fn main() !io { x := u8(200); x += 100;"
+  ' print(x); print("\\n") }', "44\n", 0),
+ ("quirk-narrow-i32", "fn main() !io { x := i32(2000000000);"
+  ' x += 1000000000; print(x); print("\\n") }', "-1294967296\n", 0),
+ ("quirk-narrow-ret", "fn f() -> u8 { ret u8(200) }"
+  ' fn main() !io { x := f(); x += 100; print(x); print("\\n") }',
+  "44\n", 0),
+ ("quirk-narrow-arg", "fn f(x:u8) -> u8 { ret x + 100 }"
+  ' fn main() !io { print(f(u8(200))); print("\\n") }', "44\n", 0),
+ ("quirk-narrow-slice", "fn main() !io { xs := [u8(200), u8(1)];"
+  ' xs[0] += 100; print(xs[0]); print("\\n") }', "44\n", 0),
+ ("quirk-narrow-global", "g := u8(200)\n"
+  'fn main() !io { g += 100; print(g); print("\\n") }', "44\n", 0),
+ ("quirk-narrow-bin", "fn main() !io { x := u8(200) + u8(100);"
+  ' x += 1; print(x); print("\\n") }', "45\n", 0),
+ ("quirk-shadow-if", "fn main() !io { x := 1;"
+  ' if true { x := 2; print(x) } print(x); print("\\n") }',
+  "21\n", 0),
+ ("quirk-shadow-else", "fn main() !io { x := 1;"
+  ' if false { x := 2 } else { x := 3; print(x) }'
+  ' print(x); print("\\n") }', "31\n", 0),
+ ("quirk-inline-capture", "g := 5\nfn helper() -> i64 { ret g + 1 }\n"
+  'fn main() !io { g := 100; print(helper()); print("\\n") }',
+  "6\n", 0),
+ ("quirk-param-shadows-global", "x := 5\n"
+  "fn f(x:i64) -> i64 { ret x }\n"
+  'fn main() !io { print(f(9)); print(x); print("\\n") }',
+  "95\n", 0),
+ ("quirk-div-min", "fn main() !io { x := 0 - 9223372036854775807 - 1;"
+  ' y := 0 - 1; print(x / y); print(" "); print(x % y);'
+  ' print("\\n") }', "-9223372036854775808 0\n", 0),
+ ("quirk-params7-riscv-ok", "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,"
+  "f:i64,g:i64) -> i64 { ret a+b+c+d+e+f+g }"
+  ' fn main() !io { print(f(1,2,3,4,5,6,7)); print("\\n") }',
+  "28\n", 0),
+ ("struct-basic", """
+struct Point { x:i64, y:i64 }
+struct Big { a:i64, b:i64, c:i64 }
+enum Shape { Circle(i64), Rect(Point), Empty }
+fn sum(p:Point) -> i64 { ret p.x + p.y }
+fn make(n:i64) -> Point { ret Point{x:n, y:n+1} }
+fn bigsum(b:Big) -> i64 { ret b.a + b.b + b.c }
+fn makebig(n:i64) -> Big { ret Big{a:n, b:n+1, c:n+2} }
+fn area(s:Shape) -> i64 {
+  ret match s { Circle(r) => r*r, Rect(p) => p.x*p.y, Empty => 0 }
+}
+fn main() !io {
+  p := Point{x:3, y:4}; q := p; q.x = 10
+  print(sum(p)); print(" "); print(sum(q)); print(" ")
+  print(make(5).y); print(" ")
+  print(bigsum(makebig(1))); print(" ")
+  print(area(Shape.Circle(3))); print(" ")
+  print(area(Shape.Rect(p))); print(" ")
+  print(area(Shape.Empty)); print("\\n")
+}
+""", "7 14 6 6 9 12 0\n", 0),
+ ("struct-nested-slice", """
+struct Inner { v:i64, tag:u8 }
+struct Outer { inner:Inner, name:[]u8, n:i32 }
+enum Opt { Some(Outer), None }
+fn main() !io {
+  xs := alloc(Outer, 2)
+  xs[0] = Outer{inner:Inner{v:1, tag:u8(7)}, name:"ada", n:i32(3)}
+  xs[1] = Outer{inner:Inner{v:2, tag:u8(8)}, name:"grace", n:i32(4)}
+  for o in xs { print(o.name); print(o.inner.v); print(" ") }
+  xs[1].inner.v += 40
+  print(xs[1].inner.v); print(" ")
+  ys := sub(xs, 1, 2)
+  print(len(ys)); print(ys[0].n); print(" ")
+  match Opt.Some(xs[0]) {
+    Some(v) => { print(v.name) }
+    None => { print("none") }
+  }
+  print("\\n")
+}
+""", "ada1 grace2 42 14 ada\n", 0),
+ ("struct-match-block-shadow", """
+enum E { A(i64), B }
+fn main() !io {
+  match E.A(5) { A(r) => { r := r + 1; print(r) } B => { print(0) } }
+  print("\\n")
+}
+""", "6\n", 0),
+ ("struct-addr-layout", """
+struct Ev { kind:i32, pad:i32, x:i64 }
+fn main() !io {
+  e := Ev{kind:i32(2), pad:i32(0), x:42}
+  print(addr(e) != 0); print(" ")
+  print(addr(e.x) - addr(e)); print("\\n")
+}
+""", "true 8\n", 0),
+
 ]
 
 # (name, source, substring expected in the compile error)
@@ -146,15 +239,40 @@ ERR_CASES = [
  ("extern-io", "extern fn puts(s:[]u8) -> i32 !io\n"
   'fn g() { puts("x\\0") } fn main() !io { g() }', "must declare !io"),
  ("addr-non-slice", "fn main() !io { x := 3; print(addr(x)) }",
-  "addr(xs) takes one slice"),
+  "addr(x) needs a slice, struct/enum, field or element"),
  ("arena-mark-args", "fn main() !io { print(arena_mark(1)) }",
   "arena_mark() takes no arguments"),
  ("arena-reset-args", "fn main() !io { arena_reset() }",
   "arena_reset(mark) takes one argument"),
+ ("quirk-nested-array", "fn main() !io { xs := [[1,2],[3]];"
+  " print(len(xs)) }", "nested slices"),
+ ("quirk-nested-strings", 'fn main() !io { xs := ["ada","grace"];'
+  " print(len(xs)) }", "nested slices"),
+ ("quirk-neg-literal-u8", "fn f() -> u8 { ret -1 }"
+  " fn main() !io { print(f()) }", "does not fit in u8"),
+ ("quirk-literal-binop-u8", "fn main() !io { x := u8(10);"
+  " print(x + 300) }", "does not fit in u8"),
+ ("quirk-params9", "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,"
+  "g:i64,h:i64,i:i64) -> i64 { ret a }"
+  " fn main() !io { print(f(1,2,3,4,5,6,7,8,9)) }",
+  "argument registers"),
+ ("struct-missing-field", "struct P{x:i64,y:i64} fn main() !io { p:=P{x:1}; print(p.x)}", "missing field"),
+ ("struct-unknown-field", "struct P{x:i64} fn main() !io { p:=P{x:1,z:2}; print(p.x)}", "has no field z"),
+ ("match-not-exhaustive", "enum E{A,B} fn main() !io { e:=E.A; print(match e { A => 1 })}", "not exhaustive"),
+ ("match-duplicate", "enum E{A,B} fn main() !io { e:=E.A; print(match e { A => 1, A => 2, _ => 3 })}", "duplicate match arm"),
+ ("match-unknown-variant", "enum E{A,B} fn main() !io { e:=E.A; print(match e { C => 1, _ => 3 })}", "has no variant C"),
+ ("variant-needs-payload", "enum E{A(i64),B} fn main() !io { e:=E.A; print(1)}", "needs a payload"),
+ ("variant-no-payload", "enum E{A,B} fn main() !io { e:=E.A(1); print(1)}", "has no payload"),
+ ("struct-recursive", "struct P{x:P} fn main() !io { print(1)}", "contains itself by value"),
+ ("extern-struct-by-value", "struct P{x:i64} extern fn f(p:P) -> i64 fn main() !io { print(1)}", "extern fn cannot"),
+ ("print-struct", "struct P{x:i64} fn main() !io { p:=P{x:1}; print(p)}", "cannot print P"),
+
 ]
 
 for name, src, want_out, want_code in RUN_CASES:
     for target in ("riscv64", "x86_64"):
+        if name == "quirk-params7-riscv-ok" and target == "x86_64":
+            continue  # 7 registers: legal RISC-V, error x86-64 (below)
         for opt in ((True,) if name == "tailcall" else (True, False)):
             # tailcall at depth 100000 only survives with TCO (opt);
             # unoptimised it correctly exhausts the fixed stack
@@ -251,6 +369,30 @@ for name, src, needle in ERR_CASES:
         check(f"err/{name}", False, "compiled but should not")
     except tokc.Err as ex:
         check(f"err/{name}", needle in str(ex), f"error was: {ex}")
+
+# 7-parameter Tok fn: error on x86-64 in BOTH modes (inlining
+# must not hide it), fine on RISC-V (run case above)
+for opt in (True, False):
+    try:
+        tokc.compile_source(
+            "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64)"
+            " -> i64 { ret a+b+c+d+e+f+g }"
+            " fn main() !io { print(f(1,2,3,4,5,6,7)) }",
+            "x86_64", opt=opt)
+        check(f"err/quirk-params7-x86/{opt}", False, "compiled")
+    except tokc.Err as ex:
+        check(f"err/quirk-params7-x86/{opt}",
+              "argument registers" in str(ex), str(ex))
+    # dead over-budget function also errors in both modes
+    try:
+        tokc.compile_source(
+            "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64)"
+            " -> i64 { ret a } fn main() !io { print(1) }",
+            "x86_64", opt=opt)
+        check(f"err/quirk-dead-params7-x86/{opt}", False, "compiled")
+    except tokc.Err as ex:
+        check(f"err/quirk-dead-params7-x86/{opt}",
+              "argument registers" in str(ex), str(ex))
 
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)

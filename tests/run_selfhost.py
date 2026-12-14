@@ -143,6 +143,22 @@ ERR_CASES = [
      "duplicate"),
     ("nested-slice", "fn f(xs:[][]u8) -> i64 { ret len(xs) }"
                      "fn main() !io { print(1) }", "nested slices"),
+    ("quirk-nested-array", "fn main() !io { xs := [[1,2],[3]];"
+     " print(len(xs)) }", "nested slices"),
+    ("quirk-neg-literal-u8", "fn f() -> u8 { ret -1 }"
+     " fn main() !io { print(f()) }", "does not fit"),
+    ("quirk-literal-binop-u8", "fn main() !io { x := u8(10);"
+     " print(x + 300) }", "does not fit"),
+    ("match-not-exhaustive",
+     "enum E{A,B} fn main() !io { e:=E.A; print(match e { A => 1 })}",
+     "not exhaustive"),
+    ("struct-missing-field",
+     "struct P{x:i64,y:i64} fn main() !io { p:=P{x:1}; print(p.x)}",
+     "missing field"),
+    ("quirk-params7-x86",
+     "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) -> i64"
+     " { ret a } fn main() !io { print(1) }",
+     "argument registers"),
 ]
 for name, src, needle in ERR_CASES:
     path = os.path.join(TMP, name + ".tok")
@@ -150,6 +166,50 @@ for name, src, needle in ERR_CASES:
     r = run([b_elf, path, "--target", "x86_64", "-o", path + ".s"])
     check(f"err/{name}", r.returncode != 0 and needle in r.stderr,
           f"code={r.returncode} stderr={r.stderr!r}")
+
+# ---- B on the quirk regressions: opt/no-opt agree, both targets
+QUIRK_CASES = [
+    ("narrow", "fn main() !io { x := u8(200); x += 100;"
+     ' print(x); print("\\n") }', "44\n"),
+    ("shadow", "fn main() !io { x := 1;"
+     ' if true { x := 2; print(x) } print(x); print("\\n") }',
+     "21\n"),
+    ("div-min", "fn main() !io { x := 0 - 9223372036854775807 - 1;"
+     ' y := 0 - 1; print(x / y); print(" "); print(x % y);'
+     ' print("\\n") }', "-9223372036854775808 0\n"),
+    ("structs",
+     "struct Point { x:i64, y:i64 }\n"
+     "struct Big { a:i64, b:i64, c:i64 }\n"
+     "enum Shape { Circle(i64), Rect(Point), Empty }\n"
+     "fn area(s:Shape) -> i64 { ret match s {"
+     " Circle(r) => r*r, Rect(p) => p.x*p.y, Empty => 0 } }\n"
+     "fn makebig(n:i64) -> Big { ret Big{a:n, b:n+1, c:n+2} }\n"
+     "fn main() !io { p := Point{x:3, y:4}; b := makebig(1);"
+     " print(area(Shape.Rect(p))); print(\" \");"
+     " print(b.a + b.b + b.c); print(\"\\n\") }",
+     "12 6\n"),
+    ("param-shadow", "x := 5\nfn f(x:i64) -> i64 { ret x }\n"
+     'fn main() !io { print(f(9)); print(x); print("\\n") }',
+     "95\n"),
+]
+for name, src, want in QUIRK_CASES:
+    path = os.path.join(TMP, "quirk-" + name + ".tok")
+    open(path, "w").write(src)
+    for target in ("x86_64", "riscv64"):
+        for opt in (True, False):
+            asm = path + f".{target}.{opt}.s"; elf = asm + ".elf"
+            cmd = [b_elf, path, "--target", target, "-o", asm]
+            if not opt: cmd.append("--no-opt")
+            r = run(cmd); ok = r.returncode == 0; out = ""
+            if ok:
+                if target == "x86_64":
+                    assemble_x86(asm, elf); rr = run([elf])
+                else:
+                    assemble_riscv(asm, elf)
+                    rr = run([RISKY, "--system", elf], timeout=60)
+                out, ok = rr.stdout, rr.returncode == 0
+            check(f"quirk/{name}/{target}/{'opt' if opt else 'noopt'}",
+                  ok and out == want, f"got {out!r} want {want!r}")
 
 # ---- the compiler itself, built for RISC-V by B, runs in risky.
 # Bare metal has no filesystem/argv: defined behaviour is usage

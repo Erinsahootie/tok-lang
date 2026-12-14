@@ -11,9 +11,9 @@
 If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is
 smaller than the spec — its DO NOT EMIT list is load-bearing:
-no floats, structs, enums, match, shifts/bitwise, nested slices,
+no floats, shifts/bitwise, nested slices,
 imports, closures, or implicit conversions. Types i64/i32/u8/bool/
-[]T; one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
+[]T plus structs/enums with exhaustive match (C layout, value copies); one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
 effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
 
 ## Docs
@@ -28,7 +28,7 @@ effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
 
 - [tokc.py](tokc.py): Python compiler, no dependencies
 - [tokc.tok](tokc.tok): the same compiler written in Tok
-- [examples/](examples/): hello, fib, fizzbuzz, primes, strings, bench
+- [examples/](examples/): hello, fib, fizzbuzz, primes, strings, structs, bench
 - Compile: `python3 tokc.py prog.tok --target x86_64 --elf -o prog.elf` or omit --target/--elf for RISC-V assembly
 
 ## Ecosystem (sibling repos, same owner)
@@ -42,6 +42,6 @@ effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
 
 ## Tests
 
-- `python3 tests/run_tests.py` and `python3 tests/run_selfhost.py`
+- `python3 tests/run_tests.py`, `tests/run_selfhost.py`, `tests/run_differential.py`
 - A language change must land in BOTH compilers with the bootstrap
   fixpoint intact; see CONTRIBUTING.md and AGENTS.md

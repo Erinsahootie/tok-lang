@@ -27,6 +27,7 @@ accepts the same flags except `--elf`.
 | `u8` | unsigned byte; char/string element |
 | `bool` | `true` / `false` |
 | `[]T` | slice: pointer + length |
+| `Point`/`Shape` | declared struct/enum: C layout, value copy, exhaustive `match` |
 | `void` | no value; return type only, may be omitted |
 
 Conversions are explicit: `i64(x)`, `i32(x)`, `u8(x)`.
@@ -34,8 +35,8 @@ Conversions are explicit: `i64(x)`, `i32(x)`, `u8(x)`.
 ## Operators, low to high precedence
 
 `||`, `&&` (both short-circuit), comparison `== != < <= > >=`,
-`+ -`, `* / %`, unary `- !`, indexing `xs[i]`, calls.
-Compound assignment: `+= -= *=` (including `xs[i] += v`).
+`+ -`, `* / %`, unary `- !`, indexing `xs[i]`, field `p.x`, calls.
+Compound assignment: `+= -= *=` (including `xs[i] += v`, `p.x += v`).
 
 ## Builtins
 
@@ -47,6 +48,7 @@ Compound assignment: `+= -= *=` (including `xs[i] += v`).
 | `arena_mark` | `() -> i64` | no |
 | `arena_reset` | `(mark:i64) -> void` | no |
 | `sub` | `([]T, lo:i64, hi:i64) -> []T` | no |
+| `addr` | `(x) -> i64` | no |
 | `readfile` | `([]u8) -> []u8` (empty on failure) | yes |
 | `writefile` | `([]u8, []u8) -> bool` | yes |
 | `nargs` | `() -> i64` (includes program name) | yes |
@@ -66,8 +68,10 @@ On bare-metal RISC-V, `readfile`/`arg` return an empty slice,
 ## Limits
 
 - One file; no modules/imports yet.
-- At most 8 (RISC-V) / 6 (x86-64) argument registers; a slice
-  takes two. Exceeding this is a compile error, not a silent spill.
+- At most 8 (RISC-V) / 6 (x86-64) argument registers; a slice or
+  ≤16-byte struct/enum takes two, larger aggregates a hidden
+  pointer (+1 sret for large returns). Compile error, checked
+  before optimisation.
 - No nested slices (`[][]u8` is rejected).
 - Arena 64 MiB, stack 16 MiB, allocation 16-byte aligned.
   `arena_mark`/`arena_reset` reclaim scratch space (SPEC §7);

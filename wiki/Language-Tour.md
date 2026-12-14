@@ -6,8 +6,8 @@ folder; for the formal version see `SPEC.md`.
 
 ## Values and types
 
-Types: `i64`, `i32`, `u8`, `bool`, and slices `[]T` (pointer +
-length, always together — a slice can never lose its length).
+Types: `i64`, `i32`, `u8`, `bool`, slices `[]T` (pointer +
+length, always together), and your own structs/enums (below).
 Strings are `[]u8`, not NUL-terminated. Char literals like `'a'`
 are `u8`.
 
@@ -84,9 +84,22 @@ add no newline, and need no format string. Host builtins (all
 filesystem or argv, so these return defined failure (empty slice
 / `false` / 0) instead of crashing.
 
+## Structs, enums, match
+
+```tok
+struct Point { x:i64, y:i64 }
+enum Shape { Circle(i64), Rect(Point), Empty }
+fn area(s:Shape) -> i64 {
+  ret match s { Circle(r) => r * r, Rect(p) => p.x * p.y, Empty => 0 }
+}
+```
+
+C-compatible layout, values copy on assignment/passing/return,
+`match` must be exhaustive (or end with `_`). `addr(p)` hands a
+struct to C as a real pointer. See `examples/structs.tok`.
+
 ## What is not there yet
 
-Floats, structs/enums, `match`, error values, raw pointers, C
-interop, shifts/bitwise operators, nested slices, modules, and
-named arenas are specified but not implemented. See [[FAQ]] and
-[[Reference]].
+Floats, error values, raw pointers, shifts/bitwise operators,
+nested slices, modules, and named arenas are specified but not
+implemented. See [[FAQ]] and [[Reference]].

@@ -40,16 +40,16 @@ x86-64 argument-register budget (6) even when targeting RISC-V (8).
 
 ### DO NOT EMIT — specified, not implemented
 
-Floats (`f32`/`f64`), `ptr T`, structs, enums, `match`, error values
+Floats (`f32`/`f64`), `ptr T`, error values
 (`!T`, `?`), shifts `<<`/`>>`, bitwise `& | ^ ~`,
 nested slices (`[][]u8`), modules/imports, named arenas/`defer`/free,
 string interpolation, user effects other than `!io`. Also absent by
 design, forever: `++`/`--`, ternary, comma operator, macros, headers,
 classes, exceptions, GC, borrow checker, `goto`, format strings, implicit
 conversions, operator overloading, function values/closures, stdin builtin,
-methods/member access (`.`), type annotations on declarations, `const`.
-Workarounds: shifts/bitwise via `*`/`/`/`%` by powers of two; structs via
-parallel arrays (§13); nested data via flat slice + index arithmetic;
+methods, type annotations on declarations, `const`.
+Workarounds: shifts/bitwise via `*`/`/`/`%` by powers of two;
+nested data via flat slice + index arithmetic;
 optional/error via sentinel + separate `bool`; string building via arena
 buffer (§13).
 
@@ -58,20 +58,22 @@ buffer (§13).
 > `extern fn puts(s:[]u8) -> i32 !io` — no body, scalar/`void`
 > return only (slice return is a compile error), slice params
 > cross as (ptr, len) two C arguments, pointers are `i64`
-> (`addr(xs)` for a slice address / out-params; C structs are
-> `alloc(u8, n)` byte buffers at ABI offsets), arguments past
+> (`addr(x)` for a slice/struct/field address / out-params;
+> declare the C struct as a Tok struct and pass `addr(p)`, or
+> `alloc(u8, n)` byte buffers; aggregate by value in extern is
+> an error), arguments past
 > the registers spill to the stack (max 16 slots), `!io` only
 > if declared. x86-64 extern programs get a C `main` and link
 > via clang/libc (`tokc.py --elf --link X11`); RISC-V emits the
 > call with no libc to resolve it. No C callbacks into Tok.
-> Also implemented: the `addr(xs) -> i64` builtin. Worked
+> Also implemented: `addr(x) -> i64`, structs/enums/`match` (§3). Worked
 > example: `ide.tok` in tok-native-ide (a GUI IDE in Tok over Xlib).
 
 ## 1. Lexical rules
 
 - Comments `//` to end of line. No block comments.
 - Identifiers `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else for in
-  break continue true false extern` (`extern fn` C interop IS
+  break continue true false extern struct enum match` (`extern fn` C interop IS
   implemented — see the note below this list).
   Type/builtin names (`i64 i32 u8 bool print len alloc sub readfile
   writefile nargs arg exit eprint`) are contextual identifiers; defining a
@@ -97,30 +99,34 @@ buffer (§13).
   an expression statement followed by a line starting `-`, `[`, `(` etc.
   continues the expression. Use `;` or restructure when in doubt.
 - Operators/punctuation, complete list: `-> .. := == != <= >= && || += -=
-  *= ( ) { } [ ] , : ; + - * / % < > = ! .` (`.` alone is lexed but has no
-  valid use). Single `&`/`|`/`^`/`~`/`?`/`$`/`#`/`@` give
+  *= => ( ) { } [ ] , : ; + - * / % < > = ! .` (`.` is field access /
+  variant construction). Single `&`/`|`/`^`/`~`/`?`/`$`/`#`/`@` give
   `unexpected character '&'` (with the actual character).
 
 ## 2. Grammar (implemented subset, complete)
 
 ```
-Program  ::= { Global | Fn | ";" }
+Program  ::= { Global | Fn | TypeDecl | ";" }
 Global   ::= IDENT ":=" Expr
-Fn       ::= "fn" IDENT "(" [ Param { "," Param } ] ")"
-             [ "->" Type ] [ "!io" ] Block
+TypeDecl ::= "struct" IDENT "{" Field { "," Field } [","] "}"
+           | "enum" IDENT "{" Variant { "," Variant } [","] "}"
+Field    ::= IDENT ":" Type
+Variant  ::= IDENT [ "(" Type ")" ]
+Fn       ::= [ "extern" ] "fn" IDENT "(" [ Param { "," Param } ] ")"
+             [ "->" Type ] [ "!io" ] [ Block ]
 Param    ::= IDENT ":" Type
-Type     ::= Scalar | "[]" Scalar
+Type     ::= Scalar | IDENT | "[]" ( Scalar | IDENT )
 Scalar   ::= "i64" | "i32" | "u8" | "bool"
 Block    ::= "{" { Stmt [";"] | ";" } "}"
-Stmt     ::= "ret" [ Expr ]                  (* bare only before } or ; *)
+Stmt     ::= "ret" [ Expr ]
            | "if" Expr Block [ "else" ( Block | IfStmt ) ]
-           | "for" IDENT "in" Expr ".." Expr Block     (* range *)
-           | "for" IDENT "in" Expr Block               (* slice *)
-           | "for" Expr Block                          (* while *)
+           | "for" IDENT "in" Expr ".." Expr Block
+           | "for" IDENT "in" Expr Block
+           | "for" Expr Block
            | "break" | "continue"
-           | IDENT ":=" Expr                           (* declare *)
-           | ( IDENT | Index ) ("="|"+="|"-="|"*=") Expr
-           | Expr                                      (* usually a call *)
+           | IDENT ":=" Expr
+           | ( IDENT | Index | Field ) ("="|"+="|"-="|"*=") Expr
+           | Expr
 Expr     ::= Or
 Or       ::= And { "||" And }
 And      ::= Cmp { "&&" Cmp }
@@ -128,14 +134,19 @@ Cmp      ::= Add { ("=="|"!="|"<"|"<="|">"|">=") Add }
 Add      ::= Mul { ("+"|"-") Mul }
 Mul      ::= Unary { ("*"|"/"|"%") Unary }
 Unary    ::= ("-"|"!") Unary | Postfix
-Postfix  ::= Atom { "[" Expr "]" }
+Postfix  ::= Atom { "[" Expr "]" | "." IDENT [ "(" [ Expr ] ")" ] }
 Atom     ::= INT | CHAR | STRING | "true" | "false" | IDENT
-           | IDENT "(" [ Expr { "," Expr } ] ")"       (* call/builtin *)
-           | "[" Expr { "," Expr } "]"                 (* array literal *)
+           | IDENT "(" [ Expr { "," Expr } ] ")"
+           | IDENT "{" IDENT ":" Expr { "," IDENT ":" Expr } "}"
+           | "match" Expr "{" Arm { [","] Arm } "}"
+           | "[" Expr { "," Expr } "]"
            | "(" Expr ")"
+Arm      ::= ( IDENT [ "(" ( IDENT | "_" ) ")" ] | "_" ) "=>"
+             ( Expr | Block )
 ```
 
-Consequences: no trailing commas anywhere; calls only on bare names (no
+
+Consequences: trailing commas only in type declarations/match arms; calls only on bare names (no
 function values); `else if` is sugar for a nested `if` in the else branch;
 `if`/`for` bodies always require braces; comparison does not chain
 (`1<2<3` parses as `(1<2)<3`, a type error); there is no `void` type name
@@ -151,10 +162,33 @@ a slice; `!io` comes after the return type: `fn f() -> i64 !io { }`.
 | `i32` | signed 32 | −2³¹..2³¹−1, sign-extended in register |
 | `u8` | unsigned byte, char/string element | 0..255, zero-extended |
 | `bool` | `true`/`false` | stored 0/1 |
-| `[]T` | slice, T ∈ {i64,i32,u8,bool} | (ptr,len) pair, always together |
+| `[]T` | slice, T scalar or declared struct/enum | (ptr,len) pair |
+| `Point` | declared struct | C layout, value copy |
+| `Shape` | declared enum | i64 tag + payload, value copy |
 | void | no value | return position only, written by omission |
 
-No nested slices: `[][]u8` → `nested slices are not in the subset`.
+No nested slices: `[][]u8` → `nested slices are not in the subset`;
+array literal of slices (`["ada","grace"]`) is the same clean error.
+
+**Structs/enums/match.** `struct Point { x:i64, y:i64 }` — C layout:
+declaration order, natural alignment (i64/slice/aggregate 8, i32 4,
+u8/bool 1), size padded to max alignment. Literal names every field
+once, any order: `Point{y:4, x:3}`; `p.x`, `p.x = 1`, `xs[i].x += 1`.
+Fields scalar/slice/struct/enum; no by-value self-containment
+(`struct Node { next:[]Node }` is the recursive form).
+`enum Shape { Circle(i64), Rect(Point), Empty }` — tag i64 at
+offset 0 in declaration order, payload at offset 8, size
+`round8(8 + max payload)`, align 8. Construct `Shape.Circle(3)` /
+`Shape.Empty`. `match` exhaustive or trailing `_`:
+`match s { Circle(r) => r*r, Rect(p) => p.x*p.y, Empty => 0 }`
+expression (arms one type), or block arms as statement.
+Missing/duplicate/unknown variant = compile error. Aggregates copy
+on decl/assign/arg/ret/element-store/for-in/match-binding; no
+aggregate print/equality. Calling convention: ≤16 bytes = 2
+registers; >16 = hidden pointer in, hidden sret pointer first out;
+counts in register budget. `extern fn` aggregate by value = error,
+pass `addr(p)`. Forward type references allowed.
+Example: `examples/structs.tok`.
 `[]bool` is legal (alloc/array/for-in/index) but not printable. A slice
 can never lose its length; there is no bare pointer, no null, no slice
 equality/comparison/arithmetic. Slice assignment copies the (ptr,len)
@@ -167,7 +201,7 @@ and array elements must match exactly. The sole exception: an untyped
 integer literal adapts to the required integer type **if it fits**:
 
 ```
-x := u8(200)     // decl: type u8 (but see optimiser quirk, §12)
+x := u8(200)     // decl: type u8; x += 100 wraps to 44, every mode
 y := x + 1       // literal 1 adapts to u8; y is u8
 z := x + i64(1)  // ERROR: +: u8 and i64 differ (...)
 ```
@@ -177,9 +211,8 @@ Adaptation contexts: binary op with a typed other side, assignment,
 bounds, `sub`/`alloc`/`arg`/`exit` numeric arguments (all `i64`).
 Literal ranges: `u8` 0..255, `i32` −2³¹..2³¹−1, `i64` −2⁶³..2⁶³−1; a
 direct out-of-range literal is rejected (`ret: 300 does not fit in u8`).
-Keep every literal in range for its context even inside compound
-expressions (`x + 300` with `x:u8` is not range-checked and misbehaves
-under optimisation; §12). A literal with no typed context defaults to
+Literals are range-checked in compound contexts too: `x + 300` for
+`x:u8`, `ret -1` from `u8` are compile errors; write `u8(300)`. A literal with no typed context defaults to
 `i64` (declaration, global, both sides of a binary op, first array
 element). A literal never adapts to `bool` or a slice
 (`integer literal is not bool` in the relevant `what:` prefix form).
@@ -188,10 +221,9 @@ Declaration type inference: literal→`i64`, char→`u8`, string→`[]u8`,
 bool→`bool`, array literal→`[]`+first-element type, index→element type,
 comparison/`&&`/`||`/`!`→`bool`, arithmetic/unary `-`→operand type,
 call→return type, `len`→`i64`, `alloc(T,n)`→`[]T`, `sub`→input slice
-type. There is no way to annotate: `x:i64 := 1` is a syntax error
-(`unexpected ':'`). To force a narrow type, initialise from a conversion,
-parameter, index, or call returning it — and read §12 before trusting
-`x := u8(200)` to wrap.
+type, struct literal→struct, `E.V`/`E.V(x)`→`E`, field→field type,
+match→arm type. No annotations: `x:i64 := 1` is a syntax error.
+`x := u8(200)` reliably wraps in both modes.
 
 ### 3.2 Conversions
 
@@ -213,9 +245,7 @@ fn main() !io {
 }
 ```
 
-Output: `-1294967296 44 -3 -1 1 97 true` then newline. Note the helper
-bodies use two statements so the optimiser does not inline-and-fold them
-into untyped literals (§12).
+Output: `-1294967296 44 -3 -1 1 97 true` then newline.
 
 ## 4. Expression semantics
 
@@ -264,11 +294,9 @@ group; they cost nothing at runtime.
 
 Trap text goes to stdout on x86-64, the UART on RISC-V; output printed
 before the trap is already out (each `print` is its own write). There is
-no recovery, no stack trace, no error value. One hardware caveat:
-`i64` minimum `/ -1` (and `% -1`) wraps on RISC-V but raises SIGFPE on
-x86-64 despite the wrap rule — never emit it; guard or widen logic
-manually. (`i32`/`u8` cannot hit this; they are computed in 64-bit
-registers and wrapped after.)
+no recovery, no stack trace, no error value. `i64` minimum `/ -1`
+wraps to `i64` minimum, `% -1` is 0, both targets (x86-64 codegen
+special-cases `idiv`).
 
 ```tok
 fn main() !io {
@@ -303,10 +331,8 @@ expr                       e.g. a call; value discarded
   (`x already declared in this scope`). A declaration's initialiser sees
   the *outer* binding of the same name, if any. Assignment to an
   undeclared name → `unknown variable x` (no implicit declaration).
-  Parameters are one scope: duplicate parameter names error, and —
-  implementation quirk — a parameter may not share a global's name
-  (`duplicate parameter g`); a local declaration may shadow a global or
-  parameter. Loop variables live in their own scope wrapping the body.
+  Parameters are one scope: duplicate names error; a parameter or
+  local may shadow a global. Loop variables live in their own scope wrapping the body.
 - Range loop: `lo`/`hi` are `i64` (literals adapt), each evaluated
   **once** before the loop; iterates `lo, lo+1, …, hi-1`; zero iterations
   if `lo >= hi` (no downward ranges — count up and index from the end, or
@@ -373,10 +399,10 @@ number).
   `f needs 7 argument registers; x86_64 subset allows 6`. So portable
   code: at most 6 registers — e.g. 3 slices, or 2 slices + 2 scalars, or
   6 scalars. Bundle extra state in globals or parallel slices instead of
-  widening signatures. (The check runs after optimisation: a dead or
-  inlined-away over-budget function may slip through optimised builds;
-  do not rely on it.) Return values: scalar in `a0`/`rax`, slice in
-  (`a0`,`a1`)/(`rax`,`rdx`).
+  widening signatures. Aggregates count 2 slots (≤16B) or 1 hidden
+  pointer (>16B), +1 sret for >16B return. Check runs before
+  optimisation for every function. Returns: scalar `a0`/`rax`,
+  slice/≤16B aggregate (`a0`,`a1`)/(`rax`,`rdx`), larger via sret.
 - `main` takes no arguments (`main takes no arguments`), returns void
   (omit), `i64`, or `i32` (`main must return void, i64 or i32`); the
   value's low byte is the process exit code; void main exits 0. Exactly
@@ -406,25 +432,19 @@ Top-level `name := expr`, same inference as locals. Initialised in source
 order before `main`, in an `!io` context (initialisers may print, read
 files, call any function). An initialiser may use **earlier** globals
 only. Globals are mutable and visible in every function; locals may
-shadow them, parameters may not reuse their names (§5). Duplicate global
-→ `duplicate global g`; global/function name clash →
-`g is both a global and a function`. Each global occupies a 16-byte BSS
-slot (scalar in the first 8 bytes; slice as ptr+len), zero before its
-initialiser runs. Two quirks to avoid: (1) a global initialiser calling a
-small pure function that reads a global can crash the Python compiler
-(optimiser inlining into the initialiser) — inline the expression
-yourself or make the call non-trivial; (2) `g := u8(200)` loses its `u8`
-wrap under optimisation, exactly like a local (§12) — initialise narrow
-globals from a non-literal or re-wrap at use sites. Globals are the
+shadow them. Duplicate/clashing names error. Each global is a BSS
+slot sized to its type (16B minimum, aggregate inline), zero before
+its initialiser. Narrow globals wrap like locals in every mode.
+Globals are the
 sanctioned shared state: compiler tables, buffers, counters, and the
 escape hatch for the argument-register limit all live here. Keep them at
 the top of the file, initialised in dependency order.
 
 ## 8. Memory: one arena, slices everywhere
 
-- `alloc(T, n)` → `[]T`, T ∈ {i64,i32,u8,bool} written literally as a
-  type name (`alloc is written alloc(T, n), T = i64/i32/u8/bool`
-  otherwise), `n:i64` (literal adapts). One global bump arena: 64 MiB of
+- `alloc(T, n)` → `[]T`, T scalar or declared struct/enum written
+  literally, `n:i64`. Aggregate elements zero-valued (enum: first
+  variant). One global bump arena: 64 MiB of
   BSS, 16-byte aligned, **never freed**, no per-object free, no GC, no
   borrow checker. Fresh arena memory is zero-filled (BSS), so first-use
   `alloc` results start zeroed. `alloc(T, 0)` is a valid empty slice.
@@ -477,6 +497,7 @@ Output: `99 2 hi!` then newline — `ys` aliases `xs`.
 | `eprint(x)` | same → void | yes | same formatting, stderr on x86-64; UART (same as print) on RISC-V |
 | `len(xs)` | []T → i64 | no | element count |
 | `alloc(T,n)` | type name, i64 → []T | no | arena slice, zero-filled (§8) |
+| `addr(x)` | slice/struct/enum/field/element → i64 | no | C-interop address, C-layout offsets |
 | `sub(xs,lo,hi)` | []T,i64,i64 → []T | no | bounds-checked aliasing view |
 | `i64(x)` `i32(x)` `u8(x)` | int → int | no | explicit conversion (§3.2) |
 | `readfile(path)` | []u8 → []u8 | yes | whole file into arena; **empty slice on any failure** |
@@ -555,8 +576,10 @@ in order).
   `__alloc`, `__trap_bounds`, `__init_globals`, `__g_<global>`,
   `.Lstr<N>`).
 - Representations, always: scalar in primary register (`a0`/`rax`),
-  slice (ptr,len) in (`a0`,`a1`)/(`rax`,`rdx`); `i32` sign-extended,
-  `u8` zero-extended, `bool` 0/1. Element sizes: i64 8, i32 4, u8/bool 1.
+  slice (ptr,len) in (`a0`,`a1`)/(`rax`,`rdx`); aggregate = pointer
+  to storage in primary, copied at boundaries; `i32` sign-extended,
+  `u8` zero-extended, `bool` 0/1. Sizes: i64 8, i32 4, u8/bool 1,
+  slice 16, aggregate C-layout size.
   Locals/params: one distinct frame slot per declaration in source order,
   never reused (slices 16 bytes); params spilled from argument registers
   on entry. `--no-opt` is exactly this naive mapping with push/pop
@@ -575,8 +598,7 @@ in order).
 - Both: 64 MiB arena + 16 MiB stack in BSS, so binaries are small on
   disk but reserve ~80 MiB of address space. Behaviour (output, traps,
   exit codes) is identical across targets and optimisation levels, with
-  the documented exceptions: host builtins (§9), `eprint` destination,
-  `i64`-min/`-1` on x86-64 (§4.1), and the §12 quirks.
+  the documented exceptions: host builtins (§9), `eprint` destination.
 
 ## 11. Optimiser
 
@@ -594,9 +616,9 @@ its output is slower on hot loops but byte-deterministic — §15).
   dead-function elimination (only what `main` and global initialisers
   reach is emitted — but everything is still type-checked first).
 - Inlining (Python only): pure, single-`ret`-expression, ≤14 AST nodes,
-  no calls except `len`/conversions; an argument used more than once is
-  inlined only if it is a variable/literal. Inlining is why a tiny
-  helper may not appear in the assembly — and why §12's fold quirks bite.
+  no calls except `len`/conversions, no aggregates, never a body
+  reading a global (call-site shadowing capture). An argument used
+  more than once is inlined only if variable/literal.
 - Strength reduction: `x * 2^k` (either side) → shift; `u8` `/`/`%` by
   `2^k` → shift/mask. No shift operators exist in the source; write the
   multiply/divide and let this fire.
@@ -618,44 +640,21 @@ its output is slower on hot loops but byte-deterministic — §15).
 
 ## 12. Known quirks — write around these
 
-These are implementation facts of the current compilers, verified
-against `tokc.py`. Correct-first-try code avoids depending on any of
-them; where a workaround exists it is given.
+Old optimiser quirks fixed (2026-12-13): narrow wrap identical
+opt/`--no-opt` both targets, nested-slice literal clean error,
+`if`-shadowing does not leak, `i64`-min/`-1` wraps on x86-64,
+register budget checked pre-optimisation. Guarded by
+`tests/run_differential.py`. Remaining:
 
-1. **Folded narrow declarations lose wrap.** `x := u8(200)` then
-   `x += 100` prints `300` optimised, `44` with `--no-opt`: the optimiser
-   folds `u8(200)` to an untyped literal, and codegen then treats `x` as
-   `i64`. Same for `i32(...)`, narrow globals, and tiny pure helpers
-   returning a folded narrow value that get inlined
-   (`fn f() -> u8 { ret u8(200) }`). Workarounds: derive narrow values
-   from a parameter, index, `alloc` element, or multi-statement function
-   (not inlined); or re-wrap at the use site (`print(u8(x + 100))`); or
-   just use `i64` and mask with `% 256` where wrap is the point. When
-   wrap matters, test optimised **and** `--no-opt` and require agreement.
-2. **Compound literals are not range-checked.** Only a *direct* literal
-   in an adaptation context is range-checked (§3.1). `x + 300` for
-   `x:u8`, or `ret -1` from a `u8` function, compiles; combined with
-   quirk 1 the result can be a non-wrapped value. Keep literals in range
-   for their type, always.
-3. **Parameter/global name clash** errors as `duplicate parameter`
-   (§5), despite shadowing being allowed for locals. Rename the parameter.
-4. **Global initialiser + inlined helper reading a global** can crash
-   `tokc.py` with a Python traceback (§7). Restructure the initialiser.
-5. **`i64` minimum `/ -1` / `% -1`** SIGFPEs on x86-64 (§4.1).
-6. **Adjacency parsing.** No terminators means `ret` followed by an
-   expression on the next line returns it; a statement starting with `-`,
-   `[`, or `(` continues the previous expression. End bare `ret` with
-   `;`, and put `;` after expression statements when the next line starts
-   with an operator-like token.
-7. **Argument-register check is post-optimisation** (§6): dead/inlined
-   over-budget functions may compile optimised and fail `--no-opt` or on
-   the other target. Stay within 6 registers unconditionally.
-8. Writing through a string literal or `arg()` slice compiles and faults
-   (§8). Copy first.
+1. **Adjacency parsing.** `ret` + next-line expression returns it;
+   a statement starting `-`/`[`/`(` continues the previous
+   expression. Use `;` when in doubt.
+2. Writing through a string literal or `arg()` slice compiles and
+   faults (§8). Copy first.
 
-## 13. Idioms (the struct/enum/string substitutes)
+## 13. Idioms (string/collection patterns)
 
-**Parallel arrays** replace structs; **(offset,len) into a byte pool**
+Prefer structs/enums (§3). **(offset,len) into a byte pool**
 replaces nested slices and string tables; a flat slice with computed
 indices replaces 2-D arrays (`grid[y*w+x]`).
 

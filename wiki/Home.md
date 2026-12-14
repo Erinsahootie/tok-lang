@@ -46,7 +46,7 @@ Two thorough books live in the repository under `book/`:
 ## Status, honestly
 
 The implemented subset is integer/bool/slice only, one file, one
-global arena that never frees. Floats, structs/enums, `match`,
+global arena that never frees. Floats,
 error values, raw pointers, C interop, shifts/bitwise operators,
 and named arenas are designed in the specification but **not yet
 implemented** — see [[FAQ]]. What is implemented is enough to

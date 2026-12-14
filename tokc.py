@@ -19,8 +19,8 @@ import re, subprocess, sys, os
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
-            "true","false","extern"}
-TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*="]
+            "true","false","extern","struct","enum","match"}
+TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","=>"]
 ONE = set("(){}[],:;+-*/%<>=!.")
 ESC = {"n":"\n","t":"\t","r":"\r","0":"\0","\\":"\\",'"':'"',"'":"'"}
 
@@ -100,7 +100,8 @@ class Parser:
     def next(s):
         t=s.toks[s.i]; s.i+=1; return t
     def accept(s,val):
-        if s.peek().val==val and s.peek().kind in ("sym","kw"):
+        if s.peek().val==val and (s.peek().kind in ("sym","kw")
+                                  or val=="_"):
             s.i+=1; return True
         return False
     def expect(s,val):
@@ -122,9 +123,27 @@ class Parser:
                 fns.append(("global",t.line,t.val,s.parse_expr()))
             elif t.kind=="kw" and t.val=="extern":
                 fns.append(s.parse_fn(extern=True))
+            elif t.kind=="kw" and t.val in ("struct","enum"):
+                fns.append(s.parse_type_decl())
             else:
                 fns.append(s.parse_fn())
         return fns
+
+    def parse_type_decl(s):
+        kw=s.next(); name=s.expect_id().val
+        s.expect("{"); members=[]
+        while not s.accept("}"):
+            if s.peek().kind=="eof":
+                raise Err(f"unterminated {kw.val} declaration",kw.line)
+            m=s.expect_id().val
+            if kw.val=="struct":
+                s.expect(":"); members.append((m,s.parse_type()))
+            elif s.accept("("):
+                members.append((m,s.parse_type())); s.expect(")")
+            else:
+                members.append((m,None))
+            if not s.accept(","): s.expect("}"); break
+        return (kw.val,kw.line,name,members)
 
     def parse_type(s):
         if s.accept("["):
@@ -134,9 +153,7 @@ class Parser:
                 raise Err("nested slices are not in the subset",s.peek().line)
             return "[]"+et
         t=s.expect_id()
-        if t.val not in ("i64","i32","u8","bool"):
-            raise Err(f"unknown type {t.val!r} (subset: i64 i32 u8 bool []T)",t.line)
-        return t.val
+        return t.val  # scalar or declared struct/enum; checker validates
 
     def parse_fn(s,extern=False):
         if extern: s.expect("extern")
@@ -209,7 +226,8 @@ class Parser:
         e=s.parse_expr()
         if s.peek_is("=","+=","-=","*="):
             op=s.next().val
-            if e[0]!="index": raise Err("can only assign to a variable or xs[i]",t.line)
+            if e[0] not in ("index","field"):
+                raise Err("can only assign to a variable, xs[i] or p.field",t.line)
             return ("assign",t.line,e,op,s.parse_expr())
         return ("expr",t.line,e)
 
@@ -245,10 +263,45 @@ class Parser:
         return s.parse_postfix()
     def parse_postfix(s):
         e=s.parse_atom()
-        while s.accept("["):
-            idx=s.parse_expr(); s.expect("]")
-            e=("index",e[1],e,idx)
+        while True:
+            if s.accept("["):
+                idx=s.parse_expr(); s.expect("]")
+                e=("index",e[1],e,idx); continue
+            if s.accept("."):
+                f=s.expect_id()
+                if s.accept("("):
+                    args=[]
+                    if not s.accept(")"):
+                        while True:
+                            args.append(s.parse_expr())
+                            if s.accept(")"): break
+                            s.expect(",")
+                    e=("dotcall",e[1],e,f.val,args)
+                else:
+                    e=("field",e[1],e,f.val)
+                continue
+            break
         return e
+
+    def parse_match(s,t):
+        scrut=s.parse_expr(); s.expect("{"); arms=[]
+        while not s.accept("}"):
+            if s.peek().kind=="eof": raise Err("unterminated match",t.line)
+            if s.accept(";") or s.accept(","): continue
+            if s.accept("_"):
+                variant=None; binding=None
+            else:
+                variant=s.expect_id().val; binding=None
+                if s.accept("("):
+                    if not s.accept("_"): binding=s.expect_id().val
+                    s.expect(")")
+            s.expect("=>")
+            if s.peek_is("{"):
+                arms.append((variant,binding,s.parse_block(),True))
+            else:
+                arms.append((variant,binding,s.parse_expr(),False))
+            s.accept(","); s.accept(";")
+        return ("match",t.line,scrut,arms)
     def parse_atom(s):
         t=s.next()
         if t.kind=="int": return ("int",t.line,t.val)
@@ -256,6 +309,7 @@ class Parser:
         if t.kind=="str": return ("str",t.line,t.val)
         if t.kind=="kw" and t.val=="true": return ("bool",t.line,True)
         if t.kind=="kw" and t.val=="false": return ("bool",t.line,False)
+        if t.kind=="kw" and t.val=="match": return s.parse_match(t)
         if t.kind=="sym" and t.val=="(":
             e=s.parse_expr(); s.expect(")"); return e
         if t.kind=="sym" and t.val=="[":
@@ -267,6 +321,18 @@ class Parser:
                     s.expect(",")
             return ("array",t.line,elems)
         if t.kind=="id":
+            # struct literal Name{field: expr, ...} (lookahead so a
+            # following block is never swallowed)
+            if s.peek_is("{") and s.peek(1).kind=="id" and \
+               s.peek(2).val==":":
+                s.next(); fields=[]
+                while True:
+                    fname=s.expect_id().val; s.expect(":")
+                    fields.append((fname,s.parse_expr()))
+                    if s.accept("}"): break
+                    s.expect(",")
+                    if s.accept("}"): break
+                return ("structlit",t.line,t.val,fields)
             if s.accept("("):
                 args=[]
                 if not s.accept(")"):
@@ -287,10 +353,90 @@ BUILTINS={"print","eprint","len","alloc","sub","readfile","writefile",
 def is_slice(t): return t.startswith("[]")
 def elem(t): return t[2:]
 
+SCALARS={"i64","i32","u8","bool"}
+def build_types(fns):
+    """Declared struct/enum types with C-compatible layout:
+    natural alignment, fields in declaration order, padded;
+    enum = i64 tag at 0, payload at 8, sized to max variant."""
+    types={}
+    for f in fns:
+        if f[0] not in ("struct","enum"): continue
+        if f[2] in types or f[2] in SCALARS or f[2] in BUILTINS:
+            raise Err(f"duplicate type {f[2]}",f[1])
+        if not f[3]:
+            raise Err(f"{f[0]} {f[2]} needs at least one "
+                      f"{'field' if f[0]=='struct' else 'variant'}",f[1])
+        seen=set()
+        for m,_ in f[3]:
+            if m in seen: raise Err(f"duplicate member {m} in {f[2]}",f[1])
+            seen.add(m)
+        types[f[2]]={"kind":f[0],"line":f[1],"members":f[3],
+                     "size":None,"align":None,"offsets":{},"tags":{}}
+    def known(t,line):
+        if t in SCALARS: return
+        if is_slice(t):
+            if is_slice(elem(t)):
+                raise Err("nested slices are not in the subset",line)
+            known(elem(t),line); return
+        if t not in types:
+            raise Err(f"unknown type {t!r} (i64 i32 u8 bool []T "
+                      f"or a declared struct/enum)",line)
+    for name,info in types.items():
+        for m,mt in info["members"]:
+            if mt is not None: known(mt,info["line"])
+    def size_align(t,stack,line):
+        if t=="i64": return 8,8
+        if t=="i32": return 4,4
+        if t in ("u8","bool"): return 1,1
+        if is_slice(t): return 16,8
+        info=types[t]
+        if info["size"] is not None:
+            return info["size"],info["align"]
+        if t in stack:
+            raise Err(f"{t} contains itself by value "
+                      f"(use a slice for recursion)",line)
+        stack=stack+(t,)
+        if info["kind"]=="struct":
+            off=0; align=1
+            for m,mt in info["members"]:
+                ms,ma=size_align(mt,stack,info["line"])
+                off=(off+ma-1)//ma*ma
+                info["offsets"][m]=off; off+=ms; align=max(align,ma)
+            size=(off+align-1)//align*align
+        else:
+            align=8; payload=0
+            for i,(m,mt) in enumerate(info["members"]):
+                info["tags"][m]=i
+                if mt is not None:
+                    ms,ma=size_align(mt,stack,info["line"])
+                    payload=max(payload,ms)
+            size=(8+payload+7)//8*8
+        info["size"],info["align"]=size,align
+        return size,align
+    for name,info in types.items():
+        size_align(name,(),info["line"])
+    return types
+
+def is_agg(t,types): return t in types
+def type_size(t,types):
+    if t in types: return types[t]["size"]
+    return {"i64":8,"i32":4,"u8":1,"bool":1}.get(t,16 if is_slice(t) else 8)
+def type_align(t,types):
+    if t in types: return types[t]["align"]
+    return {"i64":8,"i32":4,"u8":1,"bool":1}.get(t,8)
+def reg_slots(t,types):
+    """Argument registers for a value: scalar 1, slice 2,
+    aggregate <=16 bytes 2 (like a slice), >16 one hidden pointer."""
+    if is_slice(t): return 2
+    if is_agg(t,types): return 2 if types[t]["size"]<=16 else 1
+    return 1
+
 class Checker:
     def __init__(s,fns):
+        s.types=build_types(fns)
         s.fns={}; s.globals=[]; s.global_types={}
         for f in fns:
+            if f[0] in ("struct","enum"): continue
             if f[2] in BUILTINS: raise Err(f"{f[2]} is a builtin name",f[1])
             if f[2].startswith("__"):
                 raise Err(f"{f[2]}: names starting __ are reserved",f[1])
@@ -303,11 +449,20 @@ class Checker:
         for g in s.globals:
             if g[2] in s.fns:
                 raise Err(f"{g[2]} is both a global and a function",g[1])
+            if g[2] in s.types:
+                raise Err(f"{g[2]} is both a global and a type",g[1])
+        for name in s.fns:
+            if name in s.types:
+                raise Err(f"{name} is both a function and a type",
+                          s.fns[name][1])
         if "main" not in s.fns: raise Err("no main function")
         m=s.fns["main"]
         if m[3]: raise Err("main takes no arguments",m[1])
         if m[4] not in ("void","i64","i32"):
             raise Err("main must return void, i64 or i32",m[1])
+        for f in s.fns.values():
+            for pn,pt in f[3]: s._known(pt,f[1])
+            if f[4]!="void": s._known(f[4],f[1])
         for f in s.fns.values():
             if f[6] is None:  # extern fn
                 if f[2]=="main":
@@ -316,6 +471,11 @@ class Checker:
                     raise Err("extern fn cannot return a slice "
                               "(C struct-return ABI differs); "
                               "return i64 and use addr/a buffer",f[1])
+                if is_agg(f[4],s.types) or \
+                   any(is_agg(pt,s.types) for _,pt in f[3]):
+                    raise Err("extern fn cannot take or return a "
+                              "struct/enum by value; pass addr(p) "
+                              "as i64 (C pointer)",f[1])
 
     def run(s):
         # global initialisers run in order, before main; each may use
@@ -331,8 +491,10 @@ class Checker:
             if f[6] is None: continue  # extern fn: no body to check
             s.fn=f; s.scopes=[dict(s.global_types),{}]
             for name,ty in f[3]:
-                if name in s.scopes[0]: raise Err(f"duplicate parameter {name}",f[1])
-                s.scopes[0][name]=ty
+                # a parameter may shadow a global (locals may too);
+                # only another parameter is a duplicate
+                if name in s.scopes[1]: raise Err(f"duplicate parameter {name}",f[1])
+                s.scopes[1][name]=ty
             s.loop=0
             s.block(f[6])
             if f[4]!="void" and not s.always_returns(f[6]):
@@ -358,15 +520,39 @@ class Checker:
         t=s.expr(expr)
         if t=="int":
             if ty not in INTS: raise Err(f"{what}: integer literal is not {ty}",line)
-            if expr[0]=="int":
+            v=None
+            if expr[0]=="int": v=expr[2]
+            elif expr[0]=="un" and expr[2]=="-" and expr[3][0]=="int":
+                v=-expr[3][2]
+            if v is not None:
                 lo,hi=RANGES[ty]
-                if not lo<=expr[2]<=hi:
-                    raise Err(f"{what}: {expr[2]} does not fit in {ty}",line)
+                if not lo<=v<=hi:
+                    raise Err(f"{what}: {v} does not fit in {ty}",line)
             return ty
         if t!=ty:
             raise Err(f"{what}: expected {ty}, got {t} "
                       f"(no implicit conversion; write {ty}(x))",line)
         return ty
+
+    def _literal_fits(s,ty,expr,line):
+        v=None
+        if expr[0]=="int": v=expr[2]
+        elif expr[0]=="un" and expr[2]=="-" and expr[3][0]=="int":
+            v=-expr[3][2]
+        if v is not None:
+            lo,hi=RANGES[ty]
+            if not lo<=v<=hi:
+                raise Err(f"{v} does not fit in {ty} "
+                          f"(write {ty}({v}) to wrap explicitly)",line)
+
+    def _known(s,t,line):
+        if t in SCALARS: return
+        if is_slice(t):
+            if is_slice(elem(t)):
+                raise Err("nested slices are not in the subset",line)
+            s._known(elem(t),line); return
+        if t not in s.types:
+            raise Err(f"unknown type {t!r}",line)
 
     def stmt(s,st):
         tag,line=st[0],st[1]
@@ -420,8 +606,66 @@ class Checker:
             if not s.loop: raise Err(f"{tag} outside a loop",line)
             return
         if tag=="expr":
+            if st[2][0]=="match":
+                s.match(st[2],statement=True); return
             s.expr(st[2]); return
         raise Err(f"internal: bad statement {tag}",line)
+
+    def match(s,e,statement=False):
+        line,scrut,arms=e[1],e[2],e[3]
+        st=s.expr(scrut)
+        if st not in s.types or s.types[st]["kind"]!="enum":
+            raise Err(f"match needs an enum value, got {st}",line)
+        info=s.types[st]; variants=dict(info["members"])
+        seen=set(); wildcard=False; result=None
+        for ai,(variant,binding,body,is_block) in enumerate(arms):
+            if variant is None:
+                if ai!=len(arms)-1:
+                    raise Err("match _ arm must be last",line)
+                wildcard=True; payload=None
+            else:
+                if variant not in variants:
+                    raise Err(f"{st} has no variant {variant}",line)
+                if variant in seen:
+                    raise Err(f"duplicate match arm {variant}",line)
+                seen.add(variant); payload=variants[variant]
+                if binding is not None and payload is None:
+                    raise Err(f"variant {variant} has no payload "
+                              f"to bind",line)
+            s.scopes.append({})
+            if binding is not None:
+                s.scopes[-1][binding]=payload
+            if is_block:
+                if not statement:
+                    raise Err("match with block arms is a statement, "
+                              "not an expression",line)
+                s.scopes.append({})
+                for x in body: s.stmt(x)
+                s.scopes.pop()
+                bt="void"
+            else:
+                if statement:
+                    bt=s.expr(body)
+                else:
+                    bt=s.expr(body)
+                    if result is None:
+                        result="i64" if bt=="int" else bt
+                    elif bt=="int":
+                        if result not in INTS:
+                            raise Err("match arms have different types",line)
+                        s._literal_fits(result,body,line)
+                    elif result=="int":
+                        result=bt
+                    elif bt!=result:
+                        raise Err(f"match arms differ: {result} vs {bt}",
+                                  line)
+            s.scopes.pop()
+        missing=[v for v in variants if v not in seen]
+        if missing and not wildcard:
+            raise Err(f"match on {st} is not exhaustive: "
+                      f"missing {', '.join(missing)} "
+                      f"(or add a _ arm)",line)
+        return result if result is not None else "void"
 
     def expr(s,e):
         tag,line=e[0],e[1]
@@ -433,9 +677,69 @@ class Checker:
         if tag=="array":
             if not e[2]: raise Err("empty array literal has no element type",line)
             t=s.expr(e[2][0])
+            if is_slice(t):
+                raise Err("nested slices are not in the subset "
+                          "(array of slices)",line)
             if t=="int": t="i64"
             for x in e[2][1:]: s.fits(t,x,line,"array element")
             return "[]"+t
+        if tag=="field":
+            base,name=e[2],e[3]
+            if base[0]=="var" and base[2] in s.types:
+                info=s.types[base[2]]
+                if info["kind"]!="enum":
+                    raise Err(f"{base[2]} is a struct; write "
+                              f"{base[2]}{{...}} to construct it",line)
+                variants=dict(info["members"])
+                if name not in variants:
+                    raise Err(f"{base[2]} has no variant {name}",line)
+                if variants[name] is not None:
+                    raise Err(f"variant {name} needs a payload: "
+                              f"{base[2]}.{name}(value)",line)
+                return base[2]
+            bt=s.expr(base)
+            if bt not in s.types or s.types[bt]["kind"]!="struct":
+                raise Err(f"field access on {bt}, not a struct",line)
+            fields=dict(s.types[bt]["members"])
+            if name not in fields:
+                raise Err(f"{bt} has no field {name}",line)
+            return fields[name]
+        if tag=="dotcall":
+            base,name,args=e[2],e[3],e[4]
+            if base[0]!="var" or base[2] not in s.types or \
+               s.types[base[2]]["kind"]!="enum":
+                raise Err("only Enum.Variant(value) construction "
+                          "uses this form",line)
+            variants=dict(s.types[base[2]]["members"])
+            if name not in variants:
+                raise Err(f"{base[2]} has no variant {name}",line)
+            if variants[name] is None:
+                raise Err(f"variant {name} has no payload: "
+                          f"write {base[2]}.{name}",line)
+            if len(args)!=1:
+                raise Err(f"variant {name} takes one payload",line)
+            s.fits(variants[name],args[0],line,f"{name} payload")
+            return base[2]
+        if tag=="structlit":
+            name,fields=e[2],e[3]
+            if name not in s.types or s.types[name]["kind"]!="struct":
+                raise Err(f"{name} is not a struct type",line)
+            want=dict(s.types[name]["members"]); seen=set()
+            for fname,fexpr in fields:
+                if fname not in want:
+                    raise Err(f"{name} has no field {fname}",line)
+                if fname in seen:
+                    raise Err(f"duplicate field {fname} in {name} literal",
+                              line)
+                seen.add(fname)
+                s.fits(want[fname],fexpr,line,f"field {fname}")
+            missing=[f for f in want if f not in seen]
+            if missing:
+                raise Err(f"{name} literal is missing field(s) "
+                          f"{', '.join(missing)}",line)
+            return name
+        if tag=="match":
+            return s.match(e)
         if tag=="index":
             t=s.expr(e[2])
             if not is_slice(t): raise Err(f"indexing a {t}, not a slice",line)
@@ -456,8 +760,10 @@ class Checker:
                     raise Err(f"{op} needs bool operands",line)
                 return "bool"
             lt,rt=s.expr(e[3]),s.expr(e[4])
-            if lt=="int" and rt in INTS: lt=rt
-            if rt=="int" and lt in INTS: rt=lt
+            if lt=="int" and rt in INTS:
+                s._literal_fits(rt,e[3],line); lt=rt
+            if rt=="int" and lt in INTS:
+                s._literal_fits(lt,e[4],line); rt=lt
             if lt=="int" and rt=="int": lt=rt="i64"
             if lt!=rt:
                 raise Err(f"{op}: {lt} and {rt} differ "
@@ -477,9 +783,16 @@ class Checker:
                     raise Err(f"cannot convert {t} to {name}",line)
                 return name
             if name=="addr":
-                if len(args)!=1 or not is_slice(s.expr(args[0])):
-                    raise Err("addr(xs) takes one slice",line)
-                return "i64"
+                if len(args)!=1:
+                    raise Err("addr(x) takes one argument",line)
+                a=args[0]
+                if a[0] in ("field","index"):
+                    s.expr(a); return "i64"
+                t=s.expr(a)
+                if is_slice(t) or is_agg(t,s.types):
+                    return "i64"
+                raise Err("addr(x) needs a slice, struct/enum, "
+                          "field or element",line)
             if name=="len":
                 if len(args)!=1 or not is_slice(s.expr(args[0])):
                     raise Err("len(xs) takes one slice",line)
@@ -493,8 +806,11 @@ class Checker:
                 return t
             if name=="alloc":
                 # alloc(u8, n): first argument names the element type
-                if len(args)!=2 or args[0][0]!="var" or args[0][2] not in INTS|{"bool"}:
-                    raise Err("alloc is written alloc(T, n), T = i64/i32/u8/bool",line)
+                if len(args)!=2 or args[0][0]!="var" or \
+                   (args[0][2] not in INTS|{"bool"} and
+                    args[0][2] not in s.types):
+                    raise Err("alloc is written alloc(T, n), T = "
+                              "i64/i32/u8/bool or a struct/enum",line)
                 s.fits("i64",args[1],line,"alloc count")
                 return "[]"+args[0][2]
             if name=="arena_mark":
@@ -628,6 +944,7 @@ class X86(Target):
 class Gen:
     def __init__(s,fns,target,src_lines,opt=True):
         s.opt=opt; s.proven=[]
+        s.types=build_types(fns)
         s.fns={f[2]:f for f in fns if f[0]=="fn"}
         s.globals=[f for f in fns if f[0]=="global"]
         s.global_types={}
@@ -639,6 +956,102 @@ class Gen:
     def src_comment(s,line):
         if 1<=line<=len(s.lines):
             s.t.comment(f"tok line {line}: {s.lines[line-1].strip()[:90]}")
+
+    def esize(s,ty): return type_size(ty,s.types)
+    def is_agg(s,ty): return is_agg(ty,s.types)
+    def lea_slot(s,off):
+        """primary = address of a local slot / global"""
+        t=s.t
+        if isinstance(off,tuple):
+            if t.name=="riscv64": t.e(f"  la a0, __g_{off[1]}")
+            else: t.e(f"  lea rax, [rip+__g_{off[1]}]")
+        elif t.name=="riscv64": t.e(f"  addi a0, s0, {off}")
+        else: t.e(f"  lea rax, [rbp{off:+d}]")
+    def copy_mem(s,size):
+        """copy size bytes: dst primary, src pushed on stack.
+        Leaves primary = dst."""
+        t=s.t
+        if t.name=="riscv64":
+            t.pop("t1")
+            for off in range(0,size,8):
+                t.e(f"  ld t2, {off}(t1)"); t.e(f"  sd t2, {off}(a0)")
+            for off in range(size//8*8,size):
+                t.e(f"  lbu t2, {off}(t1)"); t.e(f"  sb t2, {off}(a0)")
+        else:
+            t.pop("rcx")
+            for off in range(0,size,8):
+                t.e(f"  mov rdx, [rcx+{off}]")
+                t.e(f"  mov [rax+{off}], rdx")
+            for off in range(size//8*8,size):
+                t.e(f"  mov dl, [rcx+{off}]")
+                t.e(f"  mov [rax+{off}], dl")
+    def store_at(s,ty):
+        """store primary (scalar/slice/agg ptr) at address pushed
+        on stack; leaves primary = value/ptr as before for agg."""
+        t=s.t; size=s.esize(ty)
+        if is_agg(ty,s.types):
+            # primary=src ptr, stack=dst
+            t.push()          # src
+            if t.name=="riscv64": t.e("  ld a0, 16(sp)")
+            else: t.e("  mov rax, [rsp+8]")
+            s.copy_mem(size)  # pops src, primary=dst
+            t.e("  addi sp, sp, 16" if t.name=="riscv64"
+                else "  add rsp, 8")  # drop pushed dst
+            return
+        if is_slice(ty):
+            if t.name=="riscv64":
+                t.pop("t0"); t.e("  sd a0, 0(t0)"); t.e("  sd a1, 8(t0)")
+            else:
+                t.pop("rcx"); t.e("  mov [rcx], rax")
+                t.e("  mov [rcx+8], rdx")
+            return
+        if t.name=="riscv64":
+            t.pop("t0")
+            t.e({8:"  sd a0, 0(t0)",4:"  sw a0, 0(t0)",
+                 1:"  sb a0, 0(t0)"}[size])
+        else:
+            t.pop("rcx")
+            if size==8: t.e("  mov [rcx], rax")
+            elif size==4: t.e("  mov [rcx], eax")
+            else: t.e("  mov [rcx], al")
+    def rotate_store(s,ty):
+        """primary=dst addr, stack=value (push, plus push2 if
+        slice). Stores value at dst."""
+        t=s.t
+        if is_slice(ty):
+            if t.name=="riscv64":
+                t.e("  ld t0, 16(sp)"); t.e("  ld t1, 0(sp)")
+                t.e("  sd a0, 16(sp)"); t.e("  mv a1, t1")
+                t.e("  mv a0, t0"); t.e("  addi sp, sp, 16")
+            else:
+                t.e("  mov rcx, [rsp+8]"); t.e("  mov rdx, [rsp]")
+                t.e("  mov [rsp+8], rax"); t.e("  mov rax, rcx")
+                t.e("  add rsp, 8")
+        else:
+            if t.name=="riscv64":
+                t.e("  ld t0, 0(sp)"); t.e("  sd a0, 0(sp)")
+                t.e("  mv a0, t0")
+            else:
+                t.e("  xchg rax, [rsp]")
+        s.store_at(ty)
+    def load_at(s,ty):
+        """primary = address; load scalar/slice, agg stays ptr"""
+        t=s.t
+        if is_agg(ty,s.types): return
+        if is_slice(ty):
+            if t.name=="riscv64":
+                t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
+            else:
+                t.e("  mov rdx, [rax+8]"); t.e("  mov rax, [rax]")
+            return
+        size=s.esize(ty)
+        if t.name=="riscv64":
+            t.e({8:"  ld a0, 0(a0)",4:"  lw a0, 0(a0)",
+                 1:"  lbu a0, 0(a0)"}[size])
+        else:
+            if size==8: t.e("  mov rax, [rax]")
+            elif size==4: t.e("  movsxd rax, dword ptr [rax]")
+            else: t.e("  movzx rax, byte ptr [rax]")
 
     # ---- frame layout: one distinct slot per declaration, no reuse.
     # Predictable over compact: slot numbers follow source order.
@@ -654,27 +1067,73 @@ class Gen:
             return alloc_slot()
         def alloc_slot(nbytes=8):
             s.next_off+=nbytes; return -s.next_off
+        def slot_for(ty):
+            if is_slice(ty): return alloc_slot(16)
+            if is_agg(ty,s.types):
+                return alloc_slot((s.esize(ty)+7)//8*8)
+            return scalar_slot()
+        def walk_expr(e,env):
+            if not isinstance(e,tuple): return
+            if e[0] in ("structlit","variant","dotcall","match"):
+                s.temp_slots[id(e)]=alloc_slot()
+            if e[0]=="call" and e[2] in s.fns and \
+               is_agg(s.fns[e[2]][4],s.types):
+                s.temp_slots[id(e)]=alloc_slot()
+            if e[0]=="match":
+                walk_expr(e[2],env)
+                scrut_ty=s.type_of(e[2],env)
+                variants=dict(s.types[scrut_ty]["members"]) \
+                    if scrut_ty in s.types else {}
+                for arm in e[3]:
+                    aenv=dict(env)
+                    if arm[1] is not None:
+                        pty=variants.get(arm[0],"i64")
+                        s.arm_slots[id(arm)]=slot_for(pty)
+                        aenv[arm[1]]=pty
+                    if arm[3]: walk(arm[2],aenv)
+                    else: walk_expr(arm[2],aenv)
+                return
+            def rec(x):
+                if isinstance(x,tuple):
+                    if x and isinstance(x[0],str) and len(x)==2 and \
+                       isinstance(x[1],tuple):
+                        walk_expr(x[1],env)   # structlit field pair
+                    else:
+                        walk_expr(x,env)
+                elif isinstance(x,list):
+                    for y in x: rec(y)
+            for x in e[2:]: rec(x)
         def walk(stmts,env):
             for st in stmts:
                 tag=st[0]
+                for x in st[2:]:
+                    if isinstance(x,tuple): walk_expr(x,env)
                 if tag=="decl":
                     ty=s.type_of(st[3],env)
                     if ty=="int": ty="i64"
-                    s.slots[id(st)]=alloc_slot(16) if is_slice(ty) else scalar_slot()
+                    s.slots[id(st)]=slot_for(ty)
                     env=dict(env); env[st[2]]=ty
                 elif tag=="forrange":
                     s.slots[id(st)]=(scalar_slot(),alloc_slot(),alloc_slot())
                     walk(st[-1],dict(env,**{st[2]:"i64"}))
                 elif tag=="forslice":
-                    s.slots[id(st)]=(alloc_slot(),alloc_slot(),alloc_slot(),scalar_slot())
                     et=elem(s.type_of(st[3],env))
+                    s.slots[id(st)]=(alloc_slot(),alloc_slot(),alloc_slot(),
+                                     slot_for(et))
                     walk(st[-1],dict(env,**{st[2]:et}))
                 elif tag=="if": walk(st[3],env); walk(st[4],env)
                 elif tag=="forcond": walk(st[3],env)
         # params first
+        s.temp_slots={}; s.arm_slots={}
+        # hidden sret pointer slot for >16-byte aggregate return
+        s.sret_slot=alloc_slot() if is_agg(fn[4],s.types) and \
+            s.esize(fn[4])>16 else None
         s.param_slots={}
         for name,ty in fn[3]:
-            s.param_slots[name]=alloc_slot(16) if is_slice(ty) else scalar_slot()
+            if is_slice(ty): s.param_slots[name]=alloc_slot(16)
+            elif is_agg(ty,s.types):
+                s.param_slots[name]=alloc_slot((s.esize(ty)+7)//8*8)
+            else: s.param_slots[name]=scalar_slot()
         walk(fn[6],{**s.global_types,**dict(fn[3])})
         # hidden temps for array literals / index stores: 4 spare slots
         s.temps=[alloc_slot() for _ in range(4)]
@@ -696,6 +1155,24 @@ class Gen:
         if tag=="array":
             t=s.type_of(e[2][0],env); return "[]"+("i64" if t=="int" else t)
         if tag=="index": return elem(s.type_of(e[2],env))
+        if tag=="field":
+            if e[2][0]=="var" and e[2][2] in s.types:
+                return e[2][2]
+            bt=s.type_of(e[2],env)
+            return dict(s.types[bt]["members"])[e[3]]
+        if tag=="dotcall": return e[2][2]
+        if tag=="structlit": return e[2]
+        if tag=="match":
+            for arm in e[3]:
+                if not arm[3]:
+                    aenv=dict(env)
+                    st=s.type_of(e[2],env)
+                    if arm[1] is not None and st in s.types:
+                        aenv[arm[1]]=dict(
+                            s.types[st]["members"]).get(arm[0],"i64")
+                    t=s.type_of(arm[2],aenv)
+                    if t!="int": return t
+            return "i64"
         if tag=="un": return "bool" if e[2]=="!" else s.type_of(e[3],env)
         if tag=="bin":
             if e[2] in ("&&","||","==","!=","<","<=",">",">="): return "bool"
@@ -749,7 +1226,9 @@ class Gen:
         t.e(".section .bss")
         t.e(".align 16")
         for g in s.globals:
-            t.e(f".align 8"); t.e(f"__g_{g[2]}: .skip 16")
+            gt=s.global_types[g[2]]
+            gsize=max(16,(s.esize(gt)+7)//8*8)
+            t.e(f".align 8"); t.e(f"__g_{g[2]}: .skip {gsize}")
         t.e("__arena: .skip 67108864")  # 64 MiB bump arena
         t.e("__arena_end:")
         t.e("__stack: .skip 16777216")  # 16 MiB stack
@@ -787,7 +1266,14 @@ class Gen:
         if t.name=="riscv64":
             for r in s.used_regs: t.e(f"  sd {r}, {s.save_slots[r]}(s0)")
         # spill params from arg registers to their slots
+        # (>16-byte aggregate return: hidden sret pointer first)
         reg_i=0
+        if s.sret_slot is not None:
+            src="a0" if t.name=="riscv64" else t.argregs[0]
+            reg_i=1
+            if t.name=="riscv64": t.e(f"  sd {src}, {s.sret_slot}(s0)")
+            else: t.e(f"  mov [rbp{s.sret_slot:+d}], {src}")
+        big_params=[]
         for pname,pty in params:
             off=s.param_slots[pname]
             src=f"a{reg_i}" if t.name=="riscv64" else t.argregs[reg_i]
@@ -798,11 +1284,18 @@ class Gen:
                 t.e(f"  sd {src}, {off}(s0)")
             else:
                 t.e(f"  mov [rbp{off:+d}], {src}")
-            if is_slice(pty):
+            if is_slice(pty) or (is_agg(pty,s.types)
+                                 and s.esize(pty)<=16):
                 src2=f"a{reg_i}" if t.name=="riscv64" else t.argregs[reg_i]
                 reg_i+=1
                 if t.name=="riscv64": t.e(f"  sd {src2}, {off+8}(s0)")
                 else: t.e(f"  mov [rbp{off+8:+d}], {src2}")
+            elif is_agg(pty,s.types):
+                # hidden pointer to caller's copy; copy into slot
+                big_params.append((off,pty))
+        for off,pty in big_params:
+            t.load_local(off); t.push()
+            s.lea_slot(off); s.copy_mem(s.esize(pty))
         s.ret_label=s.new_label("ret")
         s.block(body)
         if ret=="void": t.const(0)
@@ -842,8 +1335,11 @@ class Gen:
             if ty=="int": ty="i64"
             s.expr(st[3],ty)
             off=s.slots[id(st)]
-            t.store_local(off)
-            if is_slice(ty): t.store_local2(off)
+            if is_agg(ty,s.types):
+                t.push(); s.lea_slot(off); s.copy_mem(s.esize(ty))
+            else:
+                t.store_local(off)
+                if is_slice(ty): t.store_local2(off)
             s.scopes[-1][st[2]]=off; s.env[st[2]]=ty
             return
         if tag=="assign":
@@ -851,8 +1347,13 @@ class Gen:
             if target[0]=="var":
                 ty=s.env[target[2]]; off=s.lookup_slot(target[2])
                 if op=="=":
-                    s.expr(val,ty); t.store_local(off)
-                    if is_slice(ty): t.store_local2(off)
+                    s.expr(val,ty)
+                    if is_agg(ty,s.types):
+                        t.push(); s.lea_slot(off)
+                        s.copy_mem(s.esize(ty))
+                    else:
+                        t.store_local(off)
+                        if is_slice(ty): t.store_local2(off)
                 else:
                     def has_call(x):
                         return isinstance(x,tuple) and (
@@ -870,25 +1371,26 @@ class Gen:
                             t.e(f"  {m} {off[1]}, rax")
                             if ty=="u8": t.e(f"  and {off[1]}, 255")
                             elif ty=="i32":
-                                t.e(f"  movsxd {off[1]}, {off[1]}d"
-                                    if off[1] in ("rbx",) else
-                                    f"  mov {off[1]}, {off[1]}")
-                                # mov r64,r64 doesn't truncate; use movsxd via eax
-                                t.out.pop()
-                                t.e(f"  mov eax, {off[1]}d" if off[1]=="rbx"
-                                    else f"  mov eax, {off[1]}d")
+                                low={"rbx":"ebx","r12":"r12d","r13":"r13d",
+                                     "r14":"r14d","r15":"r15d"}[off[1]]
+                                t.e(f"  mov eax, {low}")
                                 t.e(f"  movsxd {off[1]}, eax")
                     else:
                         t.load_local(off); t.push()
                         s.expr(val,ty); s.binop(op[0],ty)
                         t.store_local(off)
+            elif target[0]=="field":
+                s.field_store(target,op,val)
             else:
                 s.index_store(target,op,val)
             return
         if tag=="ret":
             e=st[2]
             if s.opt and e is not None and e[0]=="call" and e[2] in s.fns \
-               and s.fns[e[2]][6] is not None:
+               and s.fns[e[2]][6] is not None \
+               and not is_agg(s.cur_ret(),s.types) \
+               and not any(is_agg(pt,s.types)
+                           for _,pt in s.fns[e[2]][3]):
                 # tail call: args to registers, tear frame down, jump.
                 # Stack depth stays constant however deep the recursion.
                 f=s.fns[e[2]]
@@ -901,7 +1403,19 @@ class Gen:
                 s.teardown(s._frame)
                 t.jmp(e[2] if e[2]!="main" else "tok_main")
                 return
-            if e is not None: s.expr(e,s.cur_ret())
+            if e is not None:
+                s.expr(e,s.cur_ret())
+                rt=s.cur_ret()
+                if is_agg(rt,s.types):
+                    if s.esize(rt)<=16:
+                        if t.name=="riscv64":
+                            t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
+                        else:
+                            t.e("  mov rdx, [rax+8]")
+                            t.e("  mov rax, [rax]")
+                    else:
+                        t.push(); t.load_local(s.sret_slot)
+                        s.copy_mem(s.esize(rt))
             t.jmp(s.ret_label); return
         if tag=="expr":
             s.expr(st[2]); return
@@ -960,7 +1474,14 @@ class Gen:
             t.label(ltop)
             t.load_local(idx_off); t.push(); t.load_local(len_off)
             s.binop("<","i64"); t.jmp_false(lend)
-            s.load_elem(ptr_off,idx_off,et); t.store_local(elem_off)
+            s.load_elem(ptr_off,idx_off,et)
+            if is_agg(et,s.types):
+                t.push(); s.lea_slot(elem_off)
+                s.copy_mem(s.esize(et))
+            elif is_slice(et):
+                t.store_local(elem_off); t.store_local2(elem_off)
+            else:
+                t.store_local(elem_off)
             s.scopes.append({st[2]:elem_off}); saved=dict(s.env); s.env[st[2]]=et
             s.loops.append((lend,lcont))
             for x in st[4]: s.stmt(x)
@@ -979,19 +1500,23 @@ class Gen:
         return getattr(s,"_ret","i64")
 
     def load_elem(s,ptr_off,idx_off,et):
-        """primary = base[idx] where base/idx are in local slots."""
-        t=s.t
+        """primary = base[idx] (agg: ptr to element)"""
+        t=s.t; size=s.esize(et)
         if t.name=="riscv64":
             t.e(f"  ld t0, {ptr_off}(s0)"); t.e(f"  ld t1, {idx_off}(s0)")
-            if ESIZE[et]==8: t.e("  slli t1, t1, 3")
-            elif ESIZE[et]==4: t.e("  slli t1, t1, 2")
-            t.e("  add t0, t0, t1")
-            t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",1:"  lbu a0, 0(t0)"}[ESIZE[et]])
+            if size==8: t.e("  slli t1, t1, 3")
+            elif size==4: t.e("  slli t1, t1, 2")
+            elif size!=1:
+                t.e(f"  li t2, {size}"); t.e("  mul t1, t1, t2")
+            t.e("  add a0, t0, t1")
         else:
-            t.e(f"  mov rcx, [rbp{ptr_off:+d}]"); t.e(f"  mov rax, [rbp{idx_off:+d}]")
-            if ESIZE[et]==8: t.e("  mov rax, [rcx+rax*8]")
-            elif ESIZE[et]==4: t.e("  movsxd rax, dword ptr [rcx+rax*4]")
-            else: t.e("  movzx rax, byte ptr [rcx+rax]")
+            t.e(f"  mov rcx, [rbp{ptr_off:+d}]")
+            t.e(f"  mov rax, [rbp{idx_off:+d}]")
+            if size==1: t.e("  lea rax, [rcx+rax]")
+            elif size in (4,8): t.e(f"  lea rax, [rcx+rax*{size}]")
+            else:
+                t.e(f"  imul rax, rax, {size}"); t.e("  add rax, rcx")
+        s.load_at(et)
 
     def index_addr(s,target):
         """Evaluate xs[i]; leave element address pushed on stack.
@@ -1012,16 +1537,22 @@ class Gen:
         if t.name=="riscv64":
             t.pop("t2"); t.pop("t0")         # t2=len t0=ptr, a0=idx
             if not skip_check: t.e("  bgeu a0, t2, __trap_bounds")
-            if ESIZE[et]==8: t.e("  slli a0, a0, 3")
-            elif ESIZE[et]==4: t.e("  slli a0, a0, 2")
+            if s.esize(et)==8: t.e("  slli a0, a0, 3")
+            elif s.esize(et)==4: t.e("  slli a0, a0, 2")
+            elif s.esize(et)!=1:
+                t.e(f"  li t1, {s.esize(et)}")
+                t.e("  mul a0, a0, t1")
             t.e("  add a0, t0, a0")
         else:
             t.pop("rcx"); t.pop("rdx")       # rcx=len rdx=ptr, rax=idx
             if not skip_check:
                 t.e("  cmp rax, rcx"); t.e("  jae __trap_bounds")
-            if ESIZE[et]==8: t.e("  lea rax, [rdx+rax*8]")
-            elif ESIZE[et]==4: t.e("  lea rax, [rdx+rax*4]")
-            else: t.e("  lea rax, [rdx+rax]")
+            if s.esize(et) in (4,8):
+                t.e(f"  lea rax, [rdx+rax*{s.esize(et)}]")
+            elif s.esize(et)==1: t.e("  lea rax, [rdx+rax]")
+            else:
+                t.e(f"  imul rax, rax, {s.esize(et)}")
+                t.e("  add rax, rdx")
         t.push()                     # address on stack
         return et
 
@@ -1029,16 +1560,18 @@ class Gen:
         t=s.t
         et=s.index_addr(target)      # addr pushed
         s.expr(val,et)               # value in primary
+        if op=="=" and (is_agg(et,s.types) or is_slice(et)):
+            s.store_at(et); return
         if op!="=":
             t.push()                 # value
             # load old: addr is below value
             if t.name=="riscv64":
                 t.e("  ld t0, 16(sp)")
-                t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",1:"  lbu a0, 0(t0)"}[ESIZE[et]])
+                t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",1:"  lbu a0, 0(t0)"}[s.esize(et)])
             else:
                 t.e("  mov rcx, [rsp+8]")
-                if ESIZE[et]==8: t.e("  mov rax, [rcx]")
-                elif ESIZE[et]==4: t.e("  movsxd rax, dword ptr [rcx]")
+                if s.esize(et)==8: t.e("  mov rax, [rcx]")
+                elif s.esize(et)==4: t.e("  movsxd rax, dword ptr [rcx]")
                 else: t.e("  movzx rax, byte ptr [rcx]")
             t.push()                 # old
             # stack: addr, value, old -> want old op value:
@@ -1052,12 +1585,80 @@ class Gen:
         # store primary to address on stack top
         if t.name=="riscv64":
             t.pop("t0")
-            t.e({8:"  sd a0, 0(t0)",4:"  sw a0, 0(t0)",1:"  sb a0, 0(t0)"}[ESIZE[et]])
+            t.e({8:"  sd a0, 0(t0)",4:"  sw a0, 0(t0)",1:"  sb a0, 0(t0)"}[s.esize(et)])
         else:
             t.pop("rcx")
-            if ESIZE[et]==8: t.e("  mov [rcx], rax")
-            elif ESIZE[et]==4: t.e("  mov [rcx], eax")
+            if s.esize(et)==8: t.e("  mov [rcx], rax")
+            elif s.esize(et)==4: t.e("  mov [rcx], eax")
             else: t.e("  mov [rcx], al")
+
+    def field_addr(s,target):
+        """primary = address of target field; returns field type"""
+        t=s.t; base,name=target[2],target[3]
+        bt=s.type_of(base,s.env)
+        off=s.types[bt]["offsets"][name]
+        s.expr(base)                 # agg ptr
+        if off:
+            t.e(f"  addi a0, a0, {off}" if t.name=="riscv64"
+                else f"  add rax, {off}")
+        return dict(s.types[bt]["members"])[name]
+
+    def field_store(s,target,op,val):
+        t=s.t
+        ft=s.field_addr(target); t.push()   # field addr
+        if op=="=":
+            s.expr(val,ft); s.store_at(ft); return
+        # compound scalar: load old, op, store
+        if t.name=="riscv64": t.e("  ld a0, 0(sp)")
+        else: t.e("  mov rax, [rsp]")
+        s.load_at(ft); t.push()
+        s.expr(val,ft); s.binop(op[0],ft)
+        # stack: addr, old(popped by binop) -> addr on top? binop
+        # popped old; addr is now top of stack
+        s.store_at(ft)
+
+    def gen_match(s,e):
+        t=s.t; line,scrut,arms=e[1],e[2],e[3]
+        st=s.type_of(scrut,s.env)
+        info=s.types[st]; variants=dict(info["members"])
+        s.expr(scrut)                # enum ptr
+        tmp=s.temp_slots[id(e)]; t.store_local(tmp)
+        lend=s.new_label("matchend")
+        for arm in arms:
+            variant,binding,body,is_block=arm
+            lnext=s.new_label("matchnext")
+            if variant is not None:
+                t.load_local(tmp)
+                if t.name=="riscv64":
+                    t.e("  ld a0, 0(a0)")
+                    t.e(f"  li t1, {info['tags'][variant]}")
+                    t.e(f"  bne a0, t1, {lnext}")
+                else:
+                    t.e("  mov rax, [rax]")
+                    t.e(f"  cmp rax, {info['tags'][variant]}")
+                    t.e(f"  jne {lnext}")
+            s.scopes.append({}); saved=dict(s.env)
+            if binding is not None:
+                pty=variants[variant]; off=s.arm_slots[id(arm)]
+                t.load_local(tmp)
+                if t.name=="riscv64": t.e("  addi a0, a0, 8")
+                else: t.e("  add rax, 8")
+                s.load_at(pty)
+                if is_agg(pty,s.types):
+                    t.push(); s.lea_slot(off)
+                    s.copy_mem(s.esize(pty))
+                elif is_slice(pty):
+                    t.store_local(off); t.store_local2(off)
+                else:
+                    t.store_local(off)
+                s.scopes[-1][binding]=off; s.env[binding]=pty
+            if is_block:
+                s.block(body)
+            else:
+                s.expr(body)
+            s.scopes.pop(); s.env=saved
+            t.jmp(lend); t.label(lnext)
+        t.label(lend)
 
     def binop_regs(s,op,ty):
         """primary = primary op (t1 / rcx). Used by compound index assign."""
@@ -1097,9 +1698,20 @@ class Gen:
             if not left_in_t1: t.pop("rcx")   # rcx=left, rax=right
             if op in ("/","%"):
                 t.e("  test rax, rax"); t.e("  jz __trap_div0")
+                # i64-min / -1 wraps (defined, as on RISC-V);
+                # idiv would raise #DE/SIGFPE, so special-case it
+                lok=s.new_label("divok")
+                t.e("  cmp rax, -1"); t.e(f"  jne {lok}")
+                t.e("  mov r8, -9223372036854775808")
+                t.e("  cmp rcx, r8"); t.e(f"  jne {lok}")
+                if op=="/": t.e("  mov rax, rcx")
+                else: t.e("  xor eax, eax")
+                lend=s.new_label("divend"); t.e(f"  jmp {lend}")
+                t.label(lok)
                 t.e("  mov r8, rax"); t.e("  mov rax, rcx"); t.e("  cqo")
                 t.e("  idiv r8")
                 if op=="%": t.e("  mov rax, rdx")
+                t.label(lend)
             elif op in ("+","-","*"):
                 # rax = rcx op rax
                 t.e("  xchg rax, rcx")
@@ -1128,23 +1740,87 @@ class Gen:
             return
         if tag=="var":
             off=s.lookup_slot(e[2]); ty=s.env[e[2]]
+            if is_agg(ty,s.types):
+                s.lea_slot(off); return
             t.load_local(off)
             if is_slice(ty): t.load_local2(off)
             return
+        if tag=="field":
+            if e[2][0]=="var" and e[2][2] in s.types:
+                # enum variant without payload
+                info=s.types[e[2][2]]
+                t.const(info["size"]); t.call("__alloc")
+                if t.name=="riscv64":
+                    t.e(f"  li t1, {info['tags'][e[3]]}")
+                    t.e("  sd t1, 0(a0)")
+                else:
+                    t.e(f"  mov qword ptr [rax], {info['tags'][e[3]]}")
+                return
+            ft=s.field_addr(e); s.load_at(ft); return
+        if tag=="dotcall":
+            info=s.types[e[2][2]]; variant=e[3]
+            pty=dict(info["members"])[variant]
+            t.const(info["size"]); t.call("__alloc")
+            tmp=s.temp_slots[id(e)]; t.store_local(tmp)
+            if t.name=="riscv64":
+                t.e(f"  li t1, {info['tags'][variant]}")
+                t.e("  sd t1, 0(a0)")
+            else:
+                t.e(f"  mov qword ptr [rax], {info['tags'][variant]}")
+            s.expr(e[4][0],pty); t.push()
+            if is_slice(pty): t.push2()
+            t.load_local(tmp)
+            if t.name=="riscv64": t.e("  addi a0, a0, 8")
+            else: t.e("  add rax, 8")
+            s.rotate_store(pty)
+            t.load_local(tmp); return
+        if tag=="structlit":
+            info=s.types[e[2]]
+            t.const(info["size"]); t.call("__alloc")
+            tmp=s.temp_slots[id(e)]; t.store_local(tmp)
+            fields=dict(info["members"])
+            for fname,fexpr in e[3]:
+                s.expr(fexpr,fields[fname]); t.push()
+                if is_slice(fields[fname]): t.push2()
+                t.load_local(tmp)
+                off=info["offsets"][fname]
+                if off:
+                    t.e(f"  addi a0, a0, {off}" if t.name=="riscv64"
+                        else f"  add rax, {off}")
+                s.rotate_store(fields[fname])
+            t.load_local(tmp); return
+        if tag=="match":
+            s.gen_match(e); return
         if tag=="array":
             et=elem(s.type_of(e,s.env)); n=len(e[2])
-            t.const(n*ESIZE[et]); t.call("__alloc")
+            t.const(n*s.esize(et)); t.call("__alloc")
             t.push()                        # ptr on stack (nesting-safe)
             for i,x in enumerate(e[2]):
                 s.expr(x,et)
+                if is_agg(et,s.types) or is_slice(et):
+                    t.push()
+                    if is_slice(et): t.push2()
+                    depth=16 if is_slice(et) else 0
+                    if t.name=="riscv64":
+                        # array ptr is below pushed value(s):
+                        # stack: arrptr, val[, len]
+                        t.e(f"  ld a0, {depth+16}(sp)")
+                    else:
+                        t.e(f"  mov rax, [rsp+{(8 if is_slice(et) else 0)+8}]")
+                    if i*s.esize(et):
+                        t.e(f"  addi a0, a0, {i*s.esize(et)}"
+                            if t.name=="riscv64"
+                            else f"  add rax, {i*s.esize(et)}")
+                    s.rotate_store(et)
+                    continue
                 if t.name=="riscv64":
                     t.e("  ld t0, 0(sp)")
                     t.e({8:f"  sd a0, {i*8}(t0)",4:f"  sw a0, {i*4}(t0)",
-                         1:f"  sb a0, {i}(t0)"}[ESIZE[et]])
+                         1:f"  sb a0, {i}(t0)"}[s.esize(et)])
                 else:
                     t.e("  mov rcx, [rsp]")
-                    if ESIZE[et]==8: t.e(f"  mov [rcx+{i*8}], rax")
-                    elif ESIZE[et]==4: t.e(f"  mov [rcx+{i*4}], eax")
+                    if s.esize(et)==8: t.e(f"  mov [rcx+{i*8}], rax")
+                    elif s.esize(et)==4: t.e(f"  mov [rcx+{i*4}], eax")
                     else: t.e(f"  mov [rcx+{i}], al")
             if t.name=="riscv64": t.pop("a0")
             else: t.pop("rax")
@@ -1153,7 +1829,8 @@ class Gen:
             return
         if tag=="index":
             if s.opt and e[2][0]=="var" and \
-               isinstance(s.lookup_slot(e[2][2]),int):
+               isinstance(s.lookup_slot(e[2][2]),int) and \
+               elem(s.env[e[2][2]]) in INTS|{"bool"}:
                 et=elem(s.env[e[2][2]]); off=s.lookup_slot(e[2][2])
                 s.expr(e[3],"i64")          # idx in primary
                 proven=e[3][0]=="var" and (e[2][2],e[3][2]) in s.proven
@@ -1162,30 +1839,23 @@ class Gen:
                         t.e(f"  ld t2, {off+8}(s0)")
                         t.e("  bgeu a0, t2, __trap_bounds")
                     t.e(f"  ld t0, {off}(s0)")
-                    if ESIZE[et]==8: t.e("  slli a0, a0, 3")
-                    elif ESIZE[et]==4: t.e("  slli a0, a0, 2")
+                    if s.esize(et)==8: t.e("  slli a0, a0, 3")
+                    elif s.esize(et)==4: t.e("  slli a0, a0, 2")
                     t.e("  add t0, t0, a0")
                     t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",
-                         1:"  lbu a0, 0(t0)"}[ESIZE[et]])
+                         1:"  lbu a0, 0(t0)"}[s.esize(et)])
                 else:
                     if not proven:
                         t.e(f"  cmp rax, [rbp{off+8:+d}]")
                         t.e("  jae __trap_bounds")
                     t.e(f"  mov rcx, [rbp{off:+d}]")
-                    if ESIZE[et]==8: t.e("  mov rax, [rcx+rax*8]")
-                    elif ESIZE[et]==4: t.e("  movsxd rax, dword ptr [rcx+rax*4]")
+                    if s.esize(et)==8: t.e("  mov rax, [rcx+rax*8]")
+                    elif s.esize(et)==4: t.e("  movsxd rax, dword ptr [rcx+rax*4]")
                     else: t.e("  movzx rax, byte ptr [rcx+rax]")
                 return
             et=s.index_addr(e)              # addr pushed
-            if t.name=="riscv64":
-                t.pop("t0")
-                t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",
-                     1:"  lbu a0, 0(t0)"}[ESIZE[et]])
-            else:
-                t.pop("rcx")
-                if ESIZE[et]==8: t.e("  mov rax, [rcx]")
-                elif ESIZE[et]==4: t.e("  movsxd rax, dword ptr [rcx]")
-                else: t.e("  movzx rax, byte ptr [rcx]")
+            t.pop("a0" if t.name=="riscv64" else "rax")
+            s.load_at(et)
             return
         if tag=="un":
             s.expr(e[3])
@@ -1248,7 +1918,14 @@ class Gen:
                 else: t.e("  mov rax, rdx")
                 return
             if name=="addr":
-                s.expr(args[0])  # primary is already the address
+                a=args[0]
+                if a[0]=="field":
+                    s.field_addr(a); return
+                if a[0]=="index":
+                    s.index_addr(a)
+                    t.pop("a0" if t.name=="riscv64" else "rax")
+                    return
+                s.expr(a)  # slice/agg primary is already the address
                 return
             if name=="sub":
                 et=elem(s.type_of(args[0],s.env))
@@ -1261,8 +1938,11 @@ class Gen:
                     t.e("  bgtu a0, t2, __trap_bounds")
                     t.e("  bltu a0, t1, __trap_bounds")
                     t.e("  sub a1, a0, t1")
-                    if ESIZE[et]==8: t.e("  slli t1, t1, 3")
-                    elif ESIZE[et]==4: t.e("  slli t1, t1, 2")
+                    if s.esize(et)==8: t.e("  slli t1, t1, 3")
+                    elif s.esize(et)==4: t.e("  slli t1, t1, 2")
+                    elif s.esize(et)!=1:
+                        t.e(f"  li t3, {s.esize(et)}")
+                        t.e("  mul t1, t1, t3")
                     t.e("  add a0, t0, t1")
                 else:
                     t.pop("rcx"); t.pop("r8"); t.pop("r9")  # lo,len,ptr
@@ -1270,18 +1950,21 @@ class Gen:
                     t.e("  cmp rax, r8"); t.e("  ja __trap_bounds")
                     t.e("  cmp rax, rcx"); t.e("  jb __trap_bounds")
                     t.e("  mov rdx, rax"); t.e("  sub rdx, rcx")
-                    if ESIZE[et]==8: t.e("  lea rax, [r9+rcx*8]")
-                    elif ESIZE[et]==4: t.e("  lea rax, [r9+rcx*4]")
-                    else: t.e("  lea rax, [r9+rcx]")
+                    if s.esize(et) in (4,8):
+                        t.e(f"  lea rax, [r9+rcx*{s.esize(et)}]")
+                    elif s.esize(et)==1: t.e("  lea rax, [r9+rcx]")
+                    else:
+                        t.e(f"  imul rcx, rcx, {s.esize(et)}")
+                        t.e("  lea rax, [r9+rcx]")
                 return
             if name=="alloc":
                 et=args[0][2]
                 s.expr(args[1],"i64")       # count
                 t.push()                    # save count
                 if t.name=="riscv64":
-                    t.e(f"  li t0, {ESIZE[et]}"); t.e("  mul a0, a0, t0")
+                    t.e(f"  li t0, {s.esize(et)}"); t.e("  mul a0, a0, t0")
                 else:
-                    t.e(f"  imul rax, rax, {ESIZE[et]}")
+                    t.e(f"  imul rax, rax, {s.esize(et)}")
                 t.call("__alloc")           # ptr in primary
                 if t.name=="riscv64": t.pop("a1")
                 else: t.pop("rdx")
@@ -1380,18 +2063,55 @@ class Gen:
                     t.e("  andi a0, a0, 1" if t.name=="riscv64"
                         else "  and rax, 1")
                 return
-            # evaluate args left-to-right, push each, pop into arg regs
+            # evaluate args left-to-right, push each register
+            # word, pop into arg regs. Aggregate <=16 bytes: two
+            # words like a slice. >16: hidden pointer to a fresh
+            # copy. >16 return: hidden sret pointer first.
+            nregs=0
+            if is_agg(f[4],s.types) and s.esize(f[4])>16:
+                t.const(s.esize(f[4])); t.call("__alloc")
+                tmp=s.temp_slots[id(e)]; t.store_local(tmp)
+                t.push(); nregs+=1
             for a,(pn,pt) in zip(args,f[3]):
-                s.expr(a,pt); t.push()
-                if is_slice(pt): t.push2()
-            regs=[]
-            for pn,pt in f[3]:
-                regs.append(pt)
-                if is_slice(pt): regs.append("len")
-            for i in range(len(regs)-1,-1,-1):
+                s.expr(a,pt)
+                if is_agg(pt,s.types):
+                    if s.esize(pt)<=16:
+                        if t.name=="riscv64":
+                            t.e("  ld t1, 8(a0)"); t.e("  ld a0, 0(a0)")
+                            t.e("  mv a1, t1")
+                        else:
+                            t.e("  mov rdx, [rax+8]")
+                            t.e("  mov rax, [rax]")
+                        t.push(); t.push2(); nregs+=2
+                    else:
+                        t.push()      # src ptr
+                        t.const(s.esize(pt)); t.call("__alloc")
+                        s.copy_mem(s.esize(pt))  # primary=copy
+                        t.push(); nregs+=1
+                else:
+                    t.push(); nregs+=1
+                    if is_slice(pt): t.push2(); nregs+=1
+            for i in range(nregs-1,-1,-1):
                 if t.name=="riscv64": t.pop(f"a{i}")
                 else: t.pop(t.argregs[i])
             t.call(name if name!="main" else "tok_main")
+            if is_agg(f[4],s.types):
+                if s.esize(f[4])<=16:
+                    # materialise pair into arena storage
+                    t.push(); t.push2()
+                    t.const(16); t.call("__alloc")
+                    if t.name=="riscv64":
+                        t.e("  ld t1, 16(sp)"); t.e("  sd t1, 0(a0)")
+                        t.e("  ld t1, 0(sp)"); t.e("  sd t1, 8(a0)")
+                        t.e("  addi sp, sp, 32")
+                    else:
+                        t.e("  mov rcx, [rsp+8]")
+                        t.e("  mov [rax], rcx")
+                        t.e("  mov rcx, [rsp]")
+                        t.e("  mov [rax+8], rcx")
+                        t.e("  add rsp, 16")
+                else:
+                    t.load_local(s.temp_slots[id(e)])
             return
         raise Err(f"internal: bad expr {tag}",line)
 
@@ -1648,18 +2368,24 @@ def compile_source(src,target_name,opt=True):
     lines=src.splitlines()
     fns=Parser(lex(src),lines).parse_program()
     Checker(fns).run()
-    if opt: fns=optimise(fns)
-    # argument-register budget differs per target; check honestly
+    # argument-register budget differs per target; check BEFORE
+    # optimisation so inlining/dead-function elimination cannot
+    # make an over-budget function compile in one mode only
     tgt=RiscV() if target_name=="riscv64" else X86()
     for f in fns:
         if f[0]!="fn": continue
-        n=sum(2 if is_slice(ty) else 1 for _,ty in f[3])
+        types=build_types(fns)
+        n=sum(reg_slots(ty,types) for _,ty in f[3])
+        if f[6] is not None and is_agg(f[4],types) and \
+           types[f[4]]["size"]>16:
+            n+=1  # hidden sret pointer
         # Tok functions: registers only. extern fn: the C ABI
         # spills extra arguments to the stack (up to 16 slots).
         limit=16 if f[6] is None else len(tgt.argregs)
         if n>limit:
             raise Err(f"{f[2]} needs {n} argument registers; "
                       f"{target_name} subset allows {limit}",f[1])
+    if opt: fns=optimise(fns)
     return Gen(fns,tgt,lines,opt=opt).generate()
 
 def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
@@ -1703,6 +2429,12 @@ def main(argv):
         asm=compile_source(src,target,opt=opt)
     except Err as ex:
         print(f"tokc: {src_path}: {ex}",file=sys.stderr); return 1
+    except RecursionError:
+        print(f"tokc: {src_path}: expression nested too deeply",
+              file=sys.stderr); return 1
+    except Exception as ex:  # never a traceback for user input
+        print(f"tokc: {src_path}: internal error: {ex}",
+              file=sys.stderr); return 1
     base=out or os.path.splitext(src_path)[0]
     if base.endswith(".elf") or base.endswith(".s"):
         base=os.path.splitext(base)[0]
@@ -1744,6 +2476,7 @@ def _uses(e,name):
 
 def optimise(fns):
     by_name={f[2]:f for f in fns if f[0]=="fn"}
+    global_names={f[2] for f in fns if f[0]=="global"}
     # inline candidates: pure, one ret expression, small, no calls
     inline={}
     for f in fns:
@@ -1757,7 +2490,26 @@ def optimise(fns):
             return isinstance(e,tuple) and (
                 (e[0]=="call" and e[2] not in INTS and e[2]!="len") or
                 any(has_call(x) for x in e[2:]))
-        if not has_call(body): inline[f[2]]=f
+        # never inline a body that reads a global: at the call
+        # site that name may be shadowed by a local, and the
+        # substituted body would capture the local (wrong value)
+        params={p for p,_ in f[3]}
+        def reads_global(e):
+            if isinstance(e,list): return any(reads_global(x) for x in e)
+            return isinstance(e,tuple) and (
+                (e[0]=="var" and e[2] in global_names
+                 and e[2] not in params) or
+                any(reads_global(x) for x in e[2:]))
+        def has_agg(e):
+            if isinstance(e,list): return any(has_agg(x) for x in e)
+            return isinstance(e,tuple) and (
+                e[0] in ("structlit","dotcall","field","match") or
+                any(has_agg(x) for x in e[2:]))
+        types=build_types(fns)
+        if not has_call(body) and not reads_global(body) and \
+           not has_agg(body) and not is_agg(f[4],types) and \
+           not any(is_agg(pt,types) for _,pt in f[3]):
+            inline[f[2]]=f
 
     def expr(e):
         tag=e[0]
@@ -1774,16 +2526,27 @@ def optimise(fns):
                 return ("int",e[1],len(e[3][0][2].encode()))
             if e[2]=="len" and e[3][0][0]=="array":
                 return ("int",e[1],len(e[3][0][2]))
-            if e[2] in INTS and e[3][0][0]=="int":
-                v=e[3][0][2]
-                if e[2]=="u8": v&=255
-                elif e[2]=="i32": v=_wrap64(v<<32)>>32
-                return ("int",e[1],v)
+            if e[2]=="i64" and e[3][0][0]=="int":
+                return ("int",e[1],_wrap64(e[3][0][2]))
+            # u8(x)/i32(x) of a literal is NOT folded to a bare
+            # int: the literal is untyped, so the declaration /
+            # return / element would silently become i64 and
+            # narrow wrapping would be lost optimised-only
             return e
         if tag=="array":
             return (e[0],e[1],[expr(x) for x in e[2]])
         if tag=="index":
             return (e[0],e[1],expr(e[2]),expr(e[3]))
+        if tag=="field":
+            return (e[0],e[1],expr(e[2]),e[3])
+        if tag=="dotcall":
+            return (e[0],e[1],e[2],e[3],[expr(x) for x in e[4]])
+        if tag=="structlit":
+            return (e[0],e[1],e[2],[(n,expr(x)) for n,x in e[3]])
+        if tag=="match":
+            return (e[0],e[1],expr(e[2]),
+                    [(v,b,stmts(body) if is_block else expr(body),
+                      is_block) for v,b,body,is_block in e[3]])
         if tag=="un":
             x=expr(e[3])
             if x[0]=="int" and e[2]=="-": return ("int",e[1],_wrap64(-x[2]))
@@ -1803,7 +2566,9 @@ def optimise(fns):
             if op=="-" and r[0]=="int" and r[2]==0: return l
             if op=="*" and r[0]=="int" and r[2]==1: return l
             if op=="*" and l[0]=="int" and l[2]==1: return r
-            if op=="*" and r[0]=="int" and r[2]==0 and l[0] in ("var","int"):
+            if op=="*" and r[0]=="int" and r[2]==0 and l[0]=="int":
+                # not for a narrow variable: a bare int literal
+                # would lose the u8/i32 type of the result
                 return ("int",e[1],0)
             if op=="/" and r[0]=="int" and r[2]==1: return l
             if l[0]=="int" and r[0]=="int":
@@ -1836,8 +2601,9 @@ def optimise(fns):
             elif tag=="expr": st=(tag,st[1],expr(st[2]))
             elif tag=="if":
                 c=expr(st[2])
-                if c[0]=="bool":
-                    out.extend(stmts(st[3] if c[2] else st[4])); continue
+                # do NOT splice a constant branch into the parent
+                # block: its declarations are scoped to the branch
+                # and splicing would let a shadow leak out
                 st=(tag,st[1],c,stmts(st[3]),stmts(st[4]))
             elif tag=="forrange":
                 st=(tag,st[1],st[2],expr(st[3]),expr(st[4]),stmts(st[5]))
@@ -1852,7 +2618,7 @@ def optimise(fns):
         return out
 
     fns=[(f[0],f[1],f[2],expr(f[3])) if f[0]=="global" else
-         f if f[6] is None else
+         f if f[0] in ("struct","enum") or f[6] is None else
          (f[0],f[1],f[2],f[3],f[4],f[5],stmts(f[6])) for f in fns]
     # dead-function elimination: keep only what main reaches
     reach={"main"}; work=["main"]
@@ -1871,7 +2637,7 @@ def optimise(fns):
     while work:
         f=by[work.pop()]; acc=set(); calls_in(f[6],acc)
         for c in acc-reach: reach.add(c); work.append(c)
-    return [f for f in fns if f[0]=="global" or f[2] in reach]
+    return [f for f in fns if f[0]!="fn" or f[2] in reach]
 
 def peephole(lines,target_name):
     """Remove push/pop pairs, self-moves, jumps to the next label."""

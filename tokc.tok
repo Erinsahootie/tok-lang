@@ -5,8 +5,8 @@
 // (see README). No special-casing its own source: it compiles the
 // same subset it is written in, plus the examples.
 //
-// Data structures are parallel arrays in the arena (no structs in
-// Tok yet): tokens, AST nodes, functions, globals, locals each get
+// Data structures are parallel arrays in the arena: tokens, AST
+// nodes, functions, globals, locals, declared types each get
 // one array per field. Names are (offset,length) into the source;
 // string literal bytes live in a decoded pool.
 
@@ -39,6 +39,9 @@ TK_CONT := 17
 TK_TRUE := 18
 TK_FALSE := 19
 TK_EXTERN := 20
+TK_STRUCT := 21
+TK_ENUM := 22
+TK_MATCH := 23
 TK_ARROW := 30
 TK_DOTDOT := 31
 TK_DECL := 32
@@ -51,6 +54,7 @@ TK_OR := 38
 TK_PLUSEQ := 39
 TK_MINUSEQ := 40
 TK_MULEQ := 41
+TK_FATARROW := 42
 
 tkind := alloc(i64, 131072)
 tval := alloc(i64, 131072)
@@ -82,6 +86,11 @@ ND_INDEX := 26
 ND_UN := 27
 ND_BIN := 28
 ND_CALL := 29
+ND_FIELD := 30
+ND_DOTCALL := 31
+ND_STRUCTLIT := 32
+ND_MATCH := 33
+ND_ARM := 34
 
 ntag := alloc(i64, 131072)
 nline := alloc(i64, 131072)
@@ -98,10 +107,13 @@ noff := alloc(i64, 131072)
 nnlen := alloc(i64, 131072)
 nslot := alloc(i64, 131072)
 nty := alloc(i64, 131072)
+fl_off := alloc(i64, 131072)
+fl_len := alloc(i64, 131072)
 nnodes := 0
 
 // type codes: void 0, i64 1, i32 2, u8 3, bool 4, int-literal 5,
-// slice of T is 100 + code(T)
+// slice of T is 100 + code(T), declared struct/enum is 200 + index
+// (so a slice of a struct is 300 + index)
 TY_VOID := 0
 TY_I64 := 1
 TY_I32 := 2
@@ -130,6 +142,26 @@ pty := alloc(i64, 8192)
 pslot := alloc(i64, 8192)
 nparams := 0
 
+// declared type table (structs/enums) + member pool.
+// tkind: -1 placeholder (forward reference), 0 struct, 1 enum.
+// Member type -1 = enum variant without payload.
+tname_off := alloc(i64, 1024)
+tname_len := alloc(i64, 1024)
+tkind2 := alloc(i64, 1024)
+tline2 := alloc(i64, 1024)
+tmem0 := alloc(i64, 1024)
+tnmem := alloc(i64, 1024)
+tsize := alloc(i64, 1024)
+talign := alloc(i64, 1024)
+tdone := alloc(i64, 1024)
+ntypes := 0
+mname_off := alloc(i64, 8192)
+mname_len := alloc(i64, 8192)
+mty := alloc(i64, 8192)
+moff := alloc(i64, 8192)
+mtag := alloc(i64, 8192)
+nmembers := 0
+
 // global table
 gname_off := alloc(i64, 1024)
 gname_len := alloc(i64, 1024)
@@ -151,11 +183,15 @@ cur_fn := 0 - 1
 cur_ret := 0
 cur_io := false
 checking_global := false
+match_stmt_ok := false
+match_seen := alloc(i64, 1024)
 loop_depth := 0
 
 // codegen state
 label_n := 0
 ret_label := 0
+cur_sret_slot := 0
+cur_ret_ty := 0
 frame_size := 0
 next_off := 0
 break_labels := alloc(i64, 1024)
@@ -288,11 +324,44 @@ fn find_global(off:i64, n:i64) -> i64 {
   ret 0 - 1
 }
 fn is_int_ty(ty:i64) -> bool { ret ty >= 1 && ty <= 3 }
-fn is_slice_ty(ty:i64) -> bool { ret ty >= 100 }
+fn is_agg_ty(ty:i64) -> bool { ret ty >= 200 && ty < 300 }
+fn is_slice_ty(ty:i64) -> bool {
+  ret (ty >= 100 && ty < 200) || ty >= 300
+}
 fn esize(ty:i64) -> i64 {
   if ty == TY_I64 { ret 8 }
   if ty == TY_I32 { ret 4 }
+  if is_slice_ty(ty) { ret 16 }
+  if is_agg_ty(ty) { ret tsize[ty - 200] }
   ret 1
+}
+fn ealign(ty:i64) -> i64 {
+  if ty == TY_I64 { ret 8 }
+  if ty == TY_I32 { ret 4 }
+  if is_slice_ty(ty) { ret 8 }
+  if is_agg_ty(ty) { ret talign[ty - 200] }
+  ret 1
+}
+fn reg_slots(ty:i64) -> i64 {
+  if is_slice_ty(ty) { ret 2 }
+  if is_agg_ty(ty) {
+    if esize(ty) <= 16 { ret 2 }
+    ret 1
+  }
+  ret 1
+}
+fn find_type(off:i64, n:i64) -> i64 {
+  for i in 0..ntypes {
+    if name_eq(off, n, tname_off[i], tname_len[i]) { ret i }
+  }
+  ret 0 - 1
+}
+fn find_member(ti:i64, off:i64, n:i64) -> i64 {
+  for i in 0..tnmem[ti] {
+    m := tmem0[ti] + i
+    if name_eq(off, n, mname_off[m], mname_len[m]) { ret m }
+  }
+  ret 0 - 1
 }
 
 // ------------------------------------------------------------- lexer
@@ -331,6 +400,9 @@ fn keyword_kind(off:i64, n:i64) -> i64 {
   if src_eq(off, n, "true") { ret TK_TRUE }
   if src_eq(off, n, "false") { ret TK_FALSE }
   if src_eq(off, n, "extern") { ret TK_EXTERN }
+  if src_eq(off, n, "struct") { ret TK_STRUCT }
+  if src_eq(off, n, "enum") { ret TK_ENUM }
+  if src_eq(off, n, "match") { ret TK_MATCH }
   ret TK_ID
 }
 fn lex() !io {
@@ -431,6 +503,7 @@ fn lex() !io {
       if c == '+' && c2 == '=' { kind = TK_PLUSEQ }
       if c == '-' && c2 == '=' { kind = TK_MINUSEQ }
       if c == '*' && c2 == '=' { kind = TK_MULEQ }
+      if c == '=' && c2 == '>' { kind = TK_FATARROW }
       if kind >= 0 {
         add_tok(kind, 0, i, 2, line)
         i += 2
@@ -455,6 +528,14 @@ fn sym(c:u8) -> i64 { ret 100 + i64(c) }
 fn pk() -> i64 { ret tkind[pos] }
 fn pk1() -> i64 {
   if pos + 1 < ntoks { ret tkind[pos + 1] }
+  ret TK_EOF
+}
+fn pk2() -> i64 {
+  if pos + 2 < ntoks { ret tkind[pos + 2] }
+  ret TK_EOF
+}
+fn pk3() -> i64 {
+  if pos + 3 < ntoks { ret tkind[pos + 3] }
   ret TK_EOF
 }
 fn adv() -> i64 { pos += 1; ret pos - 1 }
@@ -496,7 +577,7 @@ fn parse_type() -> i64 !io {
   if accept(sym('[')) {
     expect(sym(']'), "expected ] in slice type")
     et := parse_type()
-    if et >= 100 { die(tline[pos], "nested slices are not in the subset") }
+    if is_slice_ty(et) { die(tline[pos], "nested slices are not in the subset") }
     ret 100 + et
   }
   if pk() != TK_ID { die(tline[pos], "expected a type") }
@@ -505,8 +586,22 @@ fn parse_type() -> i64 !io {
   if src_eq(toff[t], tlen[t], "i32") { ret TY_I32 }
   if src_eq(toff[t], tlen[t], "u8") { ret TY_U8 }
   if src_eq(toff[t], tlen[t], "bool") { ret TY_BOOL }
-  die(tline[t], "unknown type (subset: i64 i32 u8 bool []T)")
-  ret TY_I64
+  // declared struct/enum, possibly a forward reference: a
+  // placeholder entry the declaration later fills in (the
+  // checker rejects placeholders never declared)
+  ti := find_type(toff[t], tlen[t])
+  if ti < 0 {
+    if ntypes >= 1024 { die(tline[t], "too many types") }
+    ti = ntypes
+    ntypes += 1
+    tname_off[ti] = toff[t]
+    tname_len[ti] = tlen[t]
+    tkind2[ti] = 0 - 1
+    tline2[ti] = tline[t]
+    tnmem[ti] = 0
+    tdone[ti] = 0
+  }
+  ret 200 + ti
 }
 fn check_new_name(off:i64, n:i64, line:i64) !io {
   if is_builtin(off, n) { die(line, "name is a builtin name") }
@@ -515,10 +610,68 @@ fn check_new_name(off:i64, n:i64, line:i64) !io {
   }
   if find_fn(off, n) >= 0 { die(line, "duplicate function or global") }
   if find_global(off, n) >= 0 { die(line, "duplicate function or global") }
+  ti := find_type(off, n)
+  if ti >= 0 && tkind2[ti] >= 0 {
+    die(line, "name is already a struct/enum type")
+  }
+}
+fn parse_type_decl(kind:i64) !io {
+  line := tline[pos]
+  adv()
+  if pk() != TK_ID { die(tline[pos], "expected type name") }
+  t := adv()
+  if is_builtin(toff[t], tlen[t]) { die(line, "name is a builtin name") }
+  if find_fn(toff[t], tlen[t]) >= 0 ||
+     find_global(toff[t], tlen[t]) >= 0 {
+    die(line, "type name clashes with a function or global")
+  }
+  ti := find_type(toff[t], tlen[t])
+  if ti >= 0 && tkind2[ti] >= 0 { die(line, "duplicate type") }
+  if ti < 0 {
+    if ntypes >= 1024 { die(line, "too many types") }
+    ti = ntypes
+    ntypes += 1
+    tname_off[ti] = toff[t]
+    tname_len[ti] = tlen[t]
+  }
+  tkind2[ti] = kind
+  tline2[ti] = line
+  tmem0[ti] = nmembers
+  tnmem[ti] = 0
+  tdone[ti] = 0
+  expect(sym('{'), "expected { in type declaration")
+  if !accept(sym('}')) {
+    for true {
+      if pk() != TK_ID { die(tline[pos], "expected field/variant name") }
+      mt := adv()
+      mtyv := 0 - 1
+      if kind == 0 {
+        expect(sym(':'), "expected : after field name")
+        mtyv = parse_type()
+      } else if accept(sym('(')) {
+        mtyv = parse_type()
+        expect(sym(')'), "expected ) after variant payload type")
+      }
+      if nmembers >= 8192 { die(line, "too many fields/variants") }
+      mname_off[nmembers] = toff[mt]
+      mname_len[nmembers] = tlen[mt]
+      mty[nmembers] = mtyv
+      moff[nmembers] = 0
+      mtag[nmembers] = tnmem[ti]
+      nmembers += 1
+      tnmem[ti] += 1
+      if accept(sym('}')) { break }
+      expect(sym(','), "expected , or } in type declaration")
+      if accept(sym('}')) { break }
+    }
+  }
+  accept(sym(';'))
 }
 fn parse_program() !io {
   for pk() != TK_EOF {
     if accept(sym(';')) { continue }
+    if pk() == TK_STRUCT { parse_type_decl(0); continue }
+    if pk() == TK_ENUM { parse_type_decl(1); continue }
     if pk() == TK_ID && pk1() == TK_DECL {
       t := adv()
       adv()
@@ -687,8 +840,8 @@ fn parse_stmt() -> i64 !io {
   if pk() == sym('=') || pk() == TK_PLUSEQ ||
      pk() == TK_MINUSEQ || pk() == TK_MULEQ {
     op := adv()
-    if ntag[e] != ND_INDEX {
-      die(line, "can only assign to a variable or xs[i]")
+    if ntag[e] != ND_INDEX && ntag[e] != ND_FIELD {
+      die(line, "can only assign to a variable, xs[i] or p.field")
     }
     ndx := new_node(ND_ASSIGN, line)
     na[ndx] = tkind[op]
@@ -777,16 +930,120 @@ fn parse_unary() -> i64 !io {
 }
 fn parse_postfix() -> i64 !io {
   e := parse_atom()
-  for accept(sym('[')) {
-    ndx := new_node(ND_INDEX, nline[e])
-    add_child(ndx, e)
-    add_child(ndx, parse_expr())
-    expect(sym(']'), "expected ] after index")
-    e = ndx
+  for true {
+    if accept(sym('[')) {
+      ndx := new_node(ND_INDEX, nline[e])
+      add_child(ndx, e)
+      add_child(ndx, parse_expr())
+      expect(sym(']'), "expected ] after index")
+      e = ndx
+      continue
+    }
+    if accept(sym('.')) {
+      if pk() != TK_ID { die(tline[pos], "expected field name after .") }
+      ft := adv()
+      if accept(sym('(')) {
+        // Shape.Circle(5): enum variant construction
+        if ntag[e] != ND_VAR {
+          die(nline[e], "variant construction is Enum.Variant(value)")
+        }
+        ndx := new_node(ND_DOTCALL, nline[e])
+        na[ndx] = noff[e]
+        nb[ndx] = nnlen[e]
+        noff[ndx] = toff[ft]
+        nnlen[ndx] = tlen[ft]
+        if !accept(sym(')')) {
+          for true {
+            add_child(ndx, parse_expr())
+            if accept(sym(')')) { break }
+            expect(sym(','), "expected , or ) in variant payload")
+          }
+        }
+        e = ndx
+      } else {
+        ndx := new_node(ND_FIELD, nline[e])
+        noff[ndx] = toff[ft]
+        nnlen[ndx] = tlen[ft]
+        add_child(ndx, e)
+        e = ndx
+      }
+      continue
+    }
+    break
   }
   ret e
 }
+fn parse_match() -> i64 !io {
+  line := tline[pos]
+  adv()
+  ndx := new_node(ND_MATCH, line)
+  add_child(ndx, parse_expr())
+  expect(sym('{'), "expected { after match value")
+  if !accept(sym('}')) {
+    for true {
+      arm := new_node(ND_ARM, tline[pos])
+      na[arm] = 0
+      nb[arm] = 0
+      nc[arm] = 0
+      if pk() == TK_ID && src_eq(toff[pos], tlen[pos], "_") {
+        adv()
+        nnlen[arm] = 0
+      } else {
+        if pk() != TK_ID { die(tline[pos], "expected variant name in match") }
+        vt := adv()
+        noff[arm] = toff[vt]
+        nnlen[arm] = tlen[vt]
+        if accept(sym('(')) {
+          if pk() != TK_ID {
+            die(tline[pos], "expected binding name in match arm")
+          }
+          bt := adv()
+          if !src_eq(toff[bt], tlen[bt], "_") {
+            na[arm] = toff[bt]
+            nb[arm] = tlen[bt]
+          }
+          expect(sym(')'), "expected ) after match binding")
+        }
+      }
+      expect(TK_FATARROW, "expected => in match arm")
+      if pk() == sym('{') {
+        nc[arm] = 1
+        add_child(arm, parse_block())
+      } else {
+        add_child(arm, parse_expr())
+      }
+      add_child(ndx, arm)
+      accept(sym(','))
+      accept(sym(';'))
+      if accept(sym('}')) { break }
+    }
+  }
+  ret ndx
+}
 fn parse_atom() -> i64 !io {
+  if pk() == TK_MATCH { ret parse_match() }
+  if pk() == TK_ID && pk1() == sym('{') && pk2() == TK_ID &&
+     pk3() == sym(':') {
+    // Point{x:1, y:2} struct literal (lookahead so a following
+    // block is never swallowed)
+    t := adv()
+    adv()
+    ndx := new_node(ND_STRUCTLIT, tline[t])
+    noff[ndx] = toff[t]
+    nnlen[ndx] = tlen[t]
+    for true {
+      ft := adv()
+      expect(sym(':'), "expected : in struct literal")
+      fe := parse_expr()
+      fl_off[fe] = toff[ft]
+      fl_len[fe] = tlen[ft]
+      add_child(ndx, fe)
+      if accept(sym('}')) { break }
+      expect(sym(','), "expected , or } in struct literal")
+      if accept(sym('}')) { break }
+    }
+    ret ndx
+  }
   t := adv()
   kind := tkind[t]
   if kind == TK_INT {
@@ -887,7 +1144,137 @@ fn always_returns(blk:i64) -> bool {
   }
   ret false
 }
+fn layout_type(ti:i64) !io {
+  if tdone[ti] == 2 { ret }
+  if tdone[ti] == 1 {
+    die(tline2[ti], "type contains itself by value (use a slice)")
+  }
+  tdone[ti] = 1
+  if tnmem[ti] == 0 { die(tline2[ti], "struct/enum needs a member") }
+  for i in 0..tnmem[ti] {
+    m := tmem0[ti] + i
+    for j in 0..i {
+      m2 := tmem0[ti] + j
+      if name_eq(mname_off[m], mname_len[m],
+                 mname_off[m2], mname_len[m2]) {
+        die(tline2[ti], "duplicate field/variant")
+      }
+    }
+    if mty[m] >= 0 {
+      if is_agg_ty(mty[m]) { layout_type(mty[m] - 200) }
+      if is_slice_ty(mty[m]) && is_agg_ty(mty[m] - 100) {
+        if tkind2[mty[m] - 300] < 0 {
+          die(tline2[ti], "unknown type in field/variant")
+        }
+      }
+    }
+  }
+  if tkind2[ti] == 0 {
+    off := 0
+    al := 1
+    for i in 0..tnmem[ti] {
+      m := tmem0[ti] + i
+      a := ealign(mty[m])
+      if a > al { al = a }
+      off = (off + a - 1) / a * a
+      moff[m] = off
+      off += esize(mty[m])
+    }
+    talign[ti] = al
+    tsize[ti] = (off + al - 1) / al * al
+  } else {
+    mx := 0
+    for i in 0..tnmem[ti] {
+      m := tmem0[ti] + i
+      moff[m] = 8
+      if mty[m] >= 0 && esize(mty[m]) > mx { mx = esize(mty[m]) }
+    }
+    talign[ti] = 8
+    tsize[ti] = (8 + mx + 7) / 8 * 8
+  }
+  tdone[ti] = 2
+}
+fn build_types() !io {
+  for ti in 0..ntypes {
+    if tkind2[ti] < 0 { die(tline2[ti], "unknown type") }
+  }
+  for ti in 0..ntypes { layout_type(ti) }
+}
+fn check_match(e:i64, statement:bool) -> i64 !io {
+  line := nline[e]
+  scrut := nchild[e]
+  st := check_expr(scrut)
+  if !is_agg_ty(st) || tkind2[st - 200] != 1 {
+    die(line, "match needs an enum value")
+  }
+  ti := st - 200
+  result := 0 - 1
+  seen := match_seen
+  nseen := 0
+  wildcard := false
+  arm := nnext[scrut]
+  ai := 0
+  for arm >= 0 {
+    payload := 0 - 1
+    if nnlen[arm] == 0 {
+      if nnext[arm] >= 0 { die(line, "match _ arm must be last") }
+      wildcard = true
+    } else {
+      m := find_member(ti, noff[arm], nnlen[arm])
+      if m < 0 { die(line, "enum has no such variant") }
+      for i in 0..nseen {
+        if seen[i] == m { die(line, "duplicate match arm") }
+      }
+      seen[nseen] = m
+      nseen += 1
+      payload = mty[m]
+      na[arm] = na[arm]
+      nc[arm] = nc[arm]
+      // stash member index in ne for codegen
+      ne[arm] = m
+      if nb[arm] > 0 && payload < 0 {
+        die(line, "variant has no payload to bind")
+      }
+    }
+    push_scope()
+    if nb[arm] > 0 { push_local(na[arm], nb[arm], payload, 0) }
+    if nc[arm] != 0 {
+      if !statement {
+        die(line, "match with block arms is a statement")
+      }
+      check_block(nchild[arm])
+      nty[arm] = TY_VOID
+    } else {
+      bt := check_expr(nchild[arm])
+      nty[arm] = bt
+      if !statement {
+        if result < 0 {
+          result = bt
+          if bt == TY_INT { result = TY_I64 }
+        } else if bt == TY_INT {
+          if !is_int_ty(result) {
+            die(line, "match arms have different types")
+          }
+          literal_fits(result, nchild[arm])
+        } else if result == TY_INT {
+          result = bt
+        } else if bt != result {
+          die(line, "match arms have different types")
+        }
+      }
+    }
+    pop_scope()
+    arm = nnext[arm]
+    ai += 1
+  }
+  if !wildcard && nseen != tnmem[ti] {
+    die(line, "match is not exhaustive (add the missing variants or _)")
+  }
+  if result < 0 { ret TY_VOID }
+  ret result
+}
 fn check_program() !io {
+  build_types()
   main_i := 0 - 1
   for i in 0..nfns {
     if src_eq(fname_off[i], fname_len[i], "main") { main_i = i }
@@ -906,6 +1293,33 @@ fn check_program() !io {
       if is_slice_ty(fret[f]) {
         die(fline[f], "extern fn cannot return a slice")
       }
+      if is_agg_ty(fret[f]) {
+        die(fline[f], "extern fn cannot take/return struct/enum by value; pass addr(p)")
+      }
+      for i in 0..fnparams[f] {
+        if is_agg_ty(pty[fparam0[f] + i]) {
+          die(fline[f], "extern fn cannot take/return struct/enum by value; pass addr(p)")
+        }
+      }
+    }
+  }
+  // argument-register budget, checked for EVERY function before
+  // optimisation: dead/inlined over-budget functions must not
+  // compile in one mode only (extern spills to stack, max 16)
+  for f in 0..nfns {
+    regs := 0
+    for i in 0..fnparams[f] {
+      regs += reg_slots(pty[fparam0[f] + i])
+    }
+    if fextern[f] == 0 && is_agg_ty(fret[f]) && esize(fret[f]) > 16 {
+      regs += 1
+    }
+    limit := 16
+    if fextern[f] == 0 {
+      if target == 1 { limit = 6 } else { limit = 8 }
+    }
+    if regs > limit {
+      die(fline[f], "too many argument registers for this target")
     }
   }
   checking_global = true
@@ -958,8 +1372,15 @@ fn fits(want:i64, e:i64, what:[]u8) !io {
       eprint(": integer literal has the wrong type\n")
       exit(1)
     }
-    if ntag[e] == ND_INT {
-      v := nval[e]
+    v := 0
+    have_v := false
+    if ntag[e] == ND_INT { v = nval[e]; have_v = true }
+    if ntag[e] == ND_UN && na[e] == sym('-') &&
+       ntag[nchild[e]] == ND_INT {
+      v = 0 - nval[nchild[e]]
+      have_v = true
+    }
+    if have_v {
       if want == TY_U8 && (v < 0 || v > 255) {
         die(nline[e], "literal does not fit in u8")
       }
@@ -1063,7 +1484,9 @@ fn check_stmt(st:i64) !io {
     ret
   }
   if tag == ND_EXPR {
+    match_stmt_ok = true
     check_expr(nchild[st])
+    match_stmt_ok = false
     ret
   }
   die(line, "internal: bad statement")
@@ -1087,6 +1510,24 @@ fn need_io(name:[]u8, line:i64) !io {
     eprint(name)
     eprint(" needs !io on the function signature\n")
     exit(1)
+  }
+}
+fn literal_fits(want:i64, e:i64) !io {
+  v := 0
+  have_v := false
+  if ntag[e] == ND_INT { v = nval[e]; have_v = true }
+  if ntag[e] == ND_UN && na[e] == sym('-') &&
+     ntag[nchild[e]] == ND_INT {
+    v = 0 - nval[nchild[e]]
+    have_v = true
+  }
+  if have_v {
+    if want == TY_U8 && (v < 0 || v > 255) {
+      die(nline[e], "literal does not fit in u8 (write u8(x) to wrap)")
+    }
+    if want == TY_I32 && (v < 0 - 2147483648 || v > 2147483647) {
+      die(nline[e], "literal does not fit in i32 (write i32(x) to wrap)")
+    }
   }
 }
 fn check_expr(e:i64) -> i64 !io {
@@ -1113,6 +1554,9 @@ fn check_expr(e:i64) -> i64 !io {
       die(line, "empty array literal has no element type")
     }
     et := check_expr(nchild[e])
+    if is_slice_ty(et) {
+      die(line, "nested slices are not in the subset (array of slices)")
+    }
     if et == TY_INT { et = TY_I64 }
     a := nnext[nchild[e]]
     for a >= 0 { fits(et, a, "array element"); a = nnext[a] }
@@ -1145,8 +1589,14 @@ fn check_expr(e:i64) -> i64 !io {
       }
       ty = TY_BOOL
     } else {
-      if lt == TY_INT && is_int_ty(rt) { lt = rt }
-      if rt == TY_INT && is_int_ty(lt) { rt = lt }
+      if lt == TY_INT && is_int_ty(rt) {
+        literal_fits(rt, nchild[e])
+        lt = rt
+      }
+      if rt == TY_INT && is_int_ty(lt) {
+        literal_fits(lt, nnext[nchild[e]])
+        rt = lt
+      }
       if lt == TY_INT && rt == TY_INT { lt = TY_I64; rt = TY_I64 }
       if lt != rt {
         die(line, "operand types differ (no implicit conversion)")
@@ -1162,6 +1612,77 @@ fn check_expr(e:i64) -> i64 !io {
         ty = TY_BOOL
       }
     }
+  }
+  else if tag == ND_FIELD {
+    base := nchild[e]
+    if ntag[base] == ND_VAR {
+      ti := find_type(noff[base], nnlen[base])
+      li := find_local(noff[base], nnlen[base])
+      gi := find_global(noff[base], nnlen[base])
+      if ti >= 0 && li < 0 && gi < 0 {
+        if tkind2[ti] != 1 { die(line, "not an enum type") }
+        m := find_member(ti, noff[e], nnlen[e])
+        if m < 0 { die(line, "enum has no such variant") }
+        if mty[m] >= 0 {
+          die(line, "variant needs a payload: Enum.Variant(value)")
+        }
+        ne[e] = m
+        ty = 200 + ti
+        nty[e] = ty
+        ret ty
+      }
+    }
+    bt := check_expr(base)
+    if !is_agg_ty(bt) || tkind2[bt - 200] != 0 {
+      die(line, "field access needs a struct value")
+    }
+    m := find_member(bt - 200, noff[e], nnlen[e])
+    if m < 0 { die(line, "struct has no such field") }
+    ne[e] = m
+    ty = mty[m]
+  }
+  else if tag == ND_DOTCALL {
+    ti := find_type(na[e], nb[e])
+    if ti < 0 || tkind2[ti] != 1 { die(line, "not an enum type") }
+    m := find_member(ti, noff[e], nnlen[e])
+    if m < 0 { die(line, "enum has no such variant") }
+    if mty[m] < 0 {
+      die(line, "variant has no payload: write Enum.Variant")
+    }
+    if arg_count(e) != 1 { die(line, "variant takes one payload") }
+    fits(mty[m], nchild[e], "variant payload")
+    ne[e] = m
+    ty = 200 + ti
+  }
+  else if tag == ND_STRUCTLIT {
+    ti := find_type(noff[e], nnlen[e])
+    if ti < 0 || tkind2[ti] != 0 { die(line, "not a struct type") }
+    nseen := 0
+    a := nchild[e]
+    for a >= 0 {
+      m := find_member(ti, fl_off[a], fl_len[a])
+      if m < 0 { die(line, "struct has no such field") }
+      b := nchild[e]
+      for b >= 0 && b != a {
+        if fl_len[b] == fl_len[a] &&
+           name_eq(fl_off[b], fl_len[b], fl_off[a], fl_len[a]) {
+          die(line, "duplicate field in struct literal")
+        }
+        b = nnext[b]
+      }
+      fits(mty[m], a, "struct field")
+      nseen += 1
+      a = nnext[a]
+    }
+    if nseen != tnmem[ti] {
+      die(line, "struct literal is missing field(s)")
+    }
+    ty = 200 + ti
+  }
+  else if tag == ND_MATCH {
+    statement := match_stmt_ok
+    match_stmt_ok = false
+    ty = check_match(e, statement)
   }
   else if tag == ND_CALL { ty = check_call(e) }
   else { die(line, "internal: bad expression") }
@@ -1185,8 +1706,12 @@ fn check_call(e:i64) -> i64 !io {
     ret TY_U8
   }
   if src_eq(off, n, "addr") {
-    if argc != 1 || !is_slice_ty(check_expr(arg_at(e, 0))) {
-      die(line, "addr(xs) takes one slice")
+    if argc != 1 { die(line, "addr(x) takes one argument") }
+    a := arg_at(e, 0)
+    t := check_expr(a)
+    if !is_slice_ty(t) && !is_agg_ty(t) &&
+       ntag[a] != ND_FIELD && ntag[a] != ND_INDEX {
+      die(line, "addr(x) needs a slice, struct/enum, field or element")
     }
     ret TY_I64
   }
@@ -1213,7 +1738,13 @@ fn check_call(e:i64) -> i64 !io {
     if src_eq(noff[a0], nnlen[a0], "i32") { et = TY_I32 }
     if src_eq(noff[a0], nnlen[a0], "u8") { et = TY_U8 }
     if src_eq(noff[a0], nnlen[a0], "bool") { et = TY_BOOL }
-    if et == 0 { die(line, "alloc element type must be i64/i32/u8/bool") }
+    if et == 0 {
+      ti := find_type(noff[a0], nnlen[a0])
+      if ti >= 0 && tkind2[ti] >= 0 { et = 200 + ti }
+    }
+    if et == 0 {
+      die(line, "alloc element type must be i64/i32/u8/bool or struct/enum")
+    }
     na[e] = et
     fits(TY_I64, arg_at(e, 1), "alloc count")
     ret 100 + et
@@ -1347,7 +1878,7 @@ fn fold_expr(e:i64) {
       copy_node(e, r); ret
     }
     if op == sym('*') && ntag[r] == ND_INT && nval[r] == 0 &&
-       (ntag[l] == ND_VAR || ntag[l] == ND_INT) {
+       ntag[l] == ND_INT {
       make_int(e, 0); ret
     }
     if op == sym('/') && ntag[r] == ND_INT && nval[r] == 1 {
@@ -1389,16 +1920,12 @@ fn fold_expr(e:i64) {
       if ntag[x] == ND_STR { make_int(e, nnlen[x]) }
       if ntag[x] == ND_ARRAY { make_int(e, arg_count(x)) }
     }
-    if (src_eq(noff[e], nnlen[e], "i64") ||
-        src_eq(noff[e], nnlen[e], "i32") ||
-        src_eq(noff[e], nnlen[e], "u8")) && arg_count(e) == 1 {
+    // only i64(x) folds: u8(x)/i32(x) of a literal must keep
+    // its type, or the result becomes an untyped literal and
+    // narrow wrapping is lost (as in the Python optimiser)
+    if src_eq(noff[e], nnlen[e], "i64") && arg_count(e) == 1 {
       x := arg_at(e, 0)
-      if ntag[x] == ND_INT {
-        v := nval[x]
-        if src_eq(noff[e], nnlen[e], "u8") { v = i64(u8(v)) }
-        if src_eq(noff[e], nnlen[e], "i32") { v = i64(i32(v)) }
-        make_int(e, v)
-      }
+      if ntag[x] == ND_INT { make_int(e, nval[x]) }
     }
     ret
   }
@@ -1691,6 +2218,36 @@ fn alloc_slot(nbytes:i64) -> i64 {
   next_off += nbytes
   ret 0 - next_off
 }
+fn slot_for(ty:i64) -> i64 {
+  if is_slice_ty(ty) { ret alloc_slot(16) }
+  if is_agg_ty(ty) { ret alloc_slot((esize(ty) + 7) / 8 * 8) }
+  ret alloc_slot(8)
+}
+fn layout_expr(e:i64) {
+  if e < 0 { ret }
+  tag := ntag[e]
+  if tag == ND_STRUCTLIT || tag == ND_DOTCALL || tag == ND_MATCH {
+    nslot[e] = alloc_slot(8)
+  }
+  if tag == ND_CALL && na[e] >= 0 && is_agg_ty(fret[na[e]]) {
+    nslot[e] = alloc_slot(8)
+  }
+  if tag == ND_MATCH {
+    layout_expr(nchild[e])
+    arm := nnext[nchild[e]]
+    for arm >= 0 {
+      if nb[arm] > 0 {
+        nslot[arm] = slot_for(mty[ne[arm]])
+      }
+      if nc[arm] != 0 { layout_block(nchild[arm]) }
+      else { layout_expr(nchild[arm]) }
+      arm = nnext[arm]
+    }
+    ret
+  }
+  a := nchild[e]
+  for a >= 0 { layout_expr(a); a = nnext[a] }
+}
 fn layout_block(blk:i64) {
   st := nchild[blk]
   for st >= 0 { layout_stmt(st); st = nnext[st] }
@@ -1698,35 +2255,168 @@ fn layout_block(blk:i64) {
 fn layout_stmt(st:i64) {
   tag := ntag[st]
   if tag == ND_DECL {
-    if is_slice_ty(nty[st]) { nslot[st] = alloc_slot(16) }
-    else { nslot[st] = alloc_slot(8) }
+    layout_expr(nchild[st])
+    nslot[st] = slot_for(nty[st])
     ret
   }
   if tag == ND_IF {
+    layout_expr(nchild[st])
     layout_block(nnext[nchild[st]])
     layout_block(nnext[nnext[nchild[st]]])
     ret
   }
   if tag == ND_FORRANGE {
+    layout_expr(nchild[st])
+    layout_expr(nnext[nchild[st]])
     nslot[st] = alloc_slot(8)
     na[st] = alloc_slot(8)
     layout_block(nnext[nnext[nchild[st]]])
     ret
   }
   if tag == ND_FORSLICE {
+    layout_expr(nchild[st])
     nslot[st] = alloc_slot(8)
     na[st] = alloc_slot(8)
     nb[st] = alloc_slot(8)
-    nc[st] = alloc_slot(8)
+    nc[st] = slot_for(nty[nchild[st]] - 100)
     layout_block(nnext[nchild[st]])
     ret
   }
   if tag == ND_FORCOND {
+    layout_expr(nchild[st])
     layout_block(nnext[nchild[st]])
     ret
   }
+  a := nchild[st]
+  for a >= 0 { layout_expr(a); a = nnext[a] }
 }
 
+fn lea_slot(off:i64) {
+  if is_x86() {
+    o("  lea rax, [rbp")
+    if off >= 0 { oc('+') }
+    on(off)
+    o("]\n")
+  } else {
+    o("  addi a0, s0, "); on(off); o("\n")
+  }
+}
+fn lea_global(g:i64) {
+  if is_x86() {
+    o("  lea rax, [rip+__g_")
+    o_src(gname_off[g], gname_len[g])
+    o("]\n")
+  } else {
+    o("  la a0, __g_")
+    o_src(gname_off[g], gname_len[g])
+    o("\n")
+  }
+}
+fn add_p(v:i64) {
+  if v == 0 { ret }
+  if is_x86() { o("  add rax, "); on(v); o("\n") }
+  else { o("  addi a0, a0, "); on(v); o("\n") }
+}
+// copy size bytes: dst primary, src pushed; leaves primary = dst
+fn copy_mem(size:i64) {
+  if is_x86() {
+    o("  pop rcx\n")
+    off := 0
+    for off + 8 <= size {
+      o("  mov rdx, [rcx+"); on(off); o("]\n")
+      o("  mov [rax+"); on(off); o("], rdx\n")
+      off += 8
+    }
+    for off < size {
+      o("  mov dl, [rcx+"); on(off); o("]\n")
+      o("  mov [rax+"); on(off); o("], dl\n")
+      off += 1
+    }
+  } else {
+    pop_reg("t1")
+    off := 0
+    for off + 8 <= size {
+      o("  ld t2, "); on(off); o("(t1)\n")
+      o("  sd t2, "); on(off); o("(a0)\n")
+      off += 8
+    }
+    for off < size {
+      o("  lbu t2, "); on(off); o("(t1)\n")
+      o("  sb t2, "); on(off); o("(a0)\n")
+      off += 1
+    }
+  }
+}
+// store primary value at address pushed on stack
+fn store_at(ty:i64) {
+  if is_agg_ty(ty) {
+    push_p()
+    if is_x86() { o("  mov rax, [rsp+8]\n") }
+    else { o("  ld a0, 16(sp)\n") }
+    copy_mem(esize(ty))
+    if is_x86() { o("  add rsp, 8\n") }
+    else { o("  addi sp, sp, 16\n") }
+    ret
+  }
+  if is_slice_ty(ty) {
+    if is_x86() {
+      o("  pop rcx\n  mov [rcx], rax\n  mov [rcx+8], rdx\n")
+    } else {
+      pop_reg("t0")
+      o("  sd a0, 0(t0)\n  sd a1, 8(t0)\n")
+    }
+    ret
+  }
+  if is_x86() {
+    o("  pop rcx\n")
+    if esize(ty) == 8 { o("  mov [rcx], rax\n") }
+    else if esize(ty) == 4 { o("  mov [rcx], eax\n") }
+    else { o("  mov [rcx], al\n") }
+  } else {
+    pop_reg("t0")
+    if esize(ty) == 8 { o("  sd a0, 0(t0)\n") }
+    else if esize(ty) == 4 { o("  sw a0, 0(t0)\n") }
+    else { o("  sb a0, 0(t0)\n") }
+  }
+}
+// primary = dst addr, stack = value (push, plus push2 if slice)
+fn rotate_store(ty:i64) {
+  if is_slice_ty(ty) {
+    if is_x86() {
+      o("  mov rcx, [rsp+8]\n  mov rdx, [rsp]\n")
+      o("  mov [rsp+8], rax\n  mov rax, rcx\n  add rsp, 8\n")
+    } else {
+      o("  ld t0, 16(sp)\n  ld t1, 0(sp)\n")
+      o("  sd a0, 16(sp)\n  mv a1, t1\n  mv a0, t0\n")
+      o("  addi sp, sp, 16\n")
+    }
+  } else {
+    if is_x86() { o("  xchg rax, [rsp]\n") }
+    else { o("  ld t0, 0(sp)\n  sd a0, 0(sp)\n  mv a0, t0\n") }
+  }
+  store_at(ty)
+}
+// primary = address; load value of ty (agg stays a pointer)
+fn load_at(ty:i64) {
+  if is_agg_ty(ty) { ret }
+  if is_slice_ty(ty) {
+    if is_x86() {
+      o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
+    } else {
+      o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
+    }
+    ret
+  }
+  if is_x86() {
+    if esize(ty) == 8 { o("  mov rax, [rax]\n") }
+    else if esize(ty) == 4 { o("  movsxd rax, dword ptr [rax]\n") }
+    else { o("  movzx rax, byte ptr [rax]\n") }
+  } else {
+    if esize(ty) == 8 { o("  ld a0, 0(a0)\n") }
+    else if esize(ty) == 4 { o("  lw a0, 0(a0)\n") }
+    else { o("  lbu a0, 0(a0)\n") }
+  }
+}
 fn gen_block(blk:i64) !io {
   push_scope()
   st := nchild[blk]
@@ -1738,6 +2428,26 @@ fn gen_stmts(blk:i64) !io {
   for st >= 0 { gen_stmt(st); st = nnext[st] }
 }
 fn load_elem_slots(ptr_off:i64, idx_off:i64, et:i64) {
+  if is_agg_ty(et) || is_slice_ty(et) || esize(et) != 8 &&
+     esize(et) != 4 && esize(et) != 1 {
+    if is_x86() {
+      o("  mov rcx, [rbp")
+      if ptr_off >= 0 { oc('+') }
+      on(ptr_off)
+      o("]\n  mov rax, [rbp")
+      if idx_off >= 0 { oc('+') }
+      on(idx_off)
+      o("]\n  imul rax, rax, "); on(esize(et))
+      o("\n  add rax, rcx\n")
+    } else {
+      o("  ld t0, "); on(ptr_off); o("(s0)\n")
+      o("  ld a0, "); on(idx_off); o("(s0)\n")
+      o("  li t1, "); on(esize(et)); o("\n  mul a0, a0, t1\n")
+      o("  add a0, t0, a0\n")
+    }
+    load_at(et)
+    ret
+  }
   if is_x86() {
     o("  mov rcx, [rbp")
     if ptr_off >= 0 { oc('+') }
@@ -1765,8 +2475,14 @@ fn gen_stmt(st:i64) !io {
   tag := ntag[st]
   if tag == ND_DECL {
     gen_expr(nchild[st])
-    store_slot(nslot[st])
-    if is_slice_ty(nty[st]) { store_slot2(nslot[st]) }
+    if is_agg_ty(nty[st]) {
+      push_p()
+      lea_slot(nslot[st])
+      copy_mem(esize(nty[st]))
+    } else {
+      store_slot(nslot[st])
+      if is_slice_ty(nty[st]) { store_slot2(nslot[st]) }
+    }
     push_local(noff[st], nnlen[st], nty[st], nslot[st])
     ret
   }
@@ -1777,7 +2493,12 @@ fn gen_stmt(st:i64) !io {
       li := find_local(noff[tgt], nnlen[tgt])
       if na[st] == sym('=') {
         gen_expr(val)
-        if li >= 0 {
+        if is_agg_ty(nty[tgt]) {
+          push_p()
+          if li >= 0 { lea_slot(lslot[li]) }
+          else { lea_global(find_global(noff[tgt], nnlen[tgt])) }
+          copy_mem(esize(nty[tgt]))
+        } else if li >= 0 {
           store_slot(lslot[li])
           if is_slice_ty(lty[li]) { store_slot2(lslot[li]) }
         } else {
@@ -1795,13 +2516,18 @@ fn gen_stmt(st:i64) !io {
       }
       ret
     }
+    if ntag[tgt] == ND_FIELD {
+      gen_field_store(st)
+      ret
+    }
     gen_index_store(st)
     ret
   }
   if tag == ND_RET {
     e := nchild[st]
     if opt && e >= 0 && ntag[e] == ND_CALL && na[e] >= 0 &&
-       !is_builtin(noff[e], nnlen[e]) && fextern[na[e]] == 0 {
+       !is_builtin(noff[e], nnlen[e]) && fextern[na[e]] == 0 &&
+       !is_agg_ty(cur_ret_ty) {
       // tail call: args to registers, tear frame down, jump
       gen_call_args(e)
       gen_epilogue()
@@ -1810,7 +2536,22 @@ fn gen_stmt(st:i64) !io {
       o("\n")
       ret
     }
-    if e >= 0 { gen_expr(e) }
+    if e >= 0 {
+      gen_expr(e)
+      if is_agg_ty(cur_ret_ty) {
+        if esize(cur_ret_ty) <= 16 {
+          if is_x86() {
+            o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
+          } else {
+            o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
+          }
+        } else {
+          push_p()
+          load_slot(cur_sret_slot)
+          copy_mem(esize(cur_ret_ty))
+        }
+      }
+    }
     emit_jmp(ret_label)
     ret
   }
@@ -1926,7 +2667,14 @@ fn gen_stmt(st:i64) !io {
     emit_binop(sym('<'), TY_I64)
     emit_jmp_false(lend)
     load_elem_slots(nslot[st], nb[st], et)
-    store_slot(nc[st])
+    if is_agg_ty(et) {
+      push_p()
+      lea_slot(nc[st])
+      copy_mem(esize(et))
+    } else {
+      store_slot(nc[st])
+      if is_slice_ty(et) { store_slot2(nc[st]) }
+    }
     push_scope()
     push_local(noff[st], nnlen[st], et, nc[st])
     break_labels[loop_top] = lend
@@ -1959,12 +2707,91 @@ fn compound_op(kind:i64) -> i64 {
   if kind == TK_MINUSEQ { ret sym('-') }
   ret sym('*')
 }
+// field address in primary; returns field type via nty[e]
+fn gen_field_addr(e:i64) !io {
+  gen_expr(nchild[e])
+  add_p(moff[ne[e]])
+}
+fn gen_field_store(st:i64) !io {
+  tgt := nchild[st]
+  val := nnext[tgt]
+  ty := nty[tgt]
+  gen_field_addr(tgt)
+  push_p()
+  gen_expr(val)
+  if na[st] != sym('=') {
+    push_p()
+    if is_x86() {
+      o("  mov rcx, [rsp+8]\n")
+      if esize(ty) == 8 { o("  mov rax, [rcx]\n") }
+      else if esize(ty) == 4 { o("  movsxd rax, dword ptr [rcx]\n") }
+      else { o("  movzx rax, byte ptr [rcx]\n") }
+    } else {
+      o("  ld t0, 16(sp)\n")
+      if esize(ty) == 8 { o("  ld a0, 0(t0)\n") }
+      else if esize(ty) == 4 { o("  lw a0, 0(t0)\n") }
+      else { o("  lbu a0, 0(t0)\n") }
+    }
+    pop_reg(treg())
+    emit_binop_left_primary(compound_op(na[st]), ty)
+  }
+  store_at(ty)
+}
+fn gen_match(e:i64) !io {
+  scrut := nchild[e]
+  gen_expr(scrut)
+  store_slot(nslot[e])
+  lend := new_label()
+  arm := nnext[scrut]
+  for arm >= 0 {
+    lnext := new_label()
+    if nnlen[arm] > 0 {
+      load_slot(nslot[e])
+      if is_x86() {
+        o("  mov rax, [rax]\n  cmp rax, ")
+        on(mtag[ne[arm]])
+        o("\n  jne .L"); on(lnext); o("\n")
+      } else {
+        o("  ld a0, 0(a0)\n  li t1, ")
+        on(mtag[ne[arm]])
+        o("\n  bne a0, t1, .L"); on(lnext); o("\n")
+      }
+    }
+    push_scope()
+    if nb[arm] > 0 {
+      ptyv := mty[ne[arm]]
+      load_slot(nslot[e])
+      add_p(8)
+      load_at(ptyv)
+      if is_agg_ty(ptyv) {
+        push_p()
+        lea_slot(nslot[arm])
+        copy_mem(esize(ptyv))
+      } else {
+        store_slot(nslot[arm])
+        if is_slice_ty(ptyv) { store_slot2(nslot[arm]) }
+      }
+      push_local(na[arm], nb[arm], ptyv, nslot[arm])
+    }
+    if nc[arm] != 0 { gen_block(nchild[arm]) }
+    else { gen_expr(nchild[arm]) }
+    pop_scope()
+    emit_jmp(lend)
+    emit_label(lnext)
+    arm = nnext[arm]
+  }
+  emit_label(lend)
+}
 fn gen_index_store(st:i64) !io {
   tgt := nchild[st]
   val := nnext[tgt]
   et := nty[tgt]
   gen_index_addr(tgt)
   gen_expr(val)
+  if na[st] == sym('=') && (is_agg_ty(et) || is_slice_ty(et)) {
+    store_at(et)
+    ret
+  }
   if na[st] != sym('=') {
     push_p()
     if is_x86() {
@@ -2000,8 +2827,23 @@ fn emit_binop(op:i64, ty:i64) {
     o("  pop rcx\n")
     if op == sym('/') || op == sym('%') {
       o("  test rax, rax\n  jz __trap_div0\n")
+      // i64-min / -1 wraps (defined, as on RISC-V); idiv
+      // would raise #DE/SIGFPE, so special-case it
+      lok := new_label()
+      lend := new_label()
+      o("  cmp rax, -1\n  jne .L")
+      on(lok)
+      o("\n  mov r8, -9223372036854775808\n  cmp rcx, r8\n  jne .L")
+      on(lok)
+      if op == sym('/') { o("\n  mov rax, rcx\n") }
+      else { o("\n  xor eax, eax\n") }
+      o("  jmp .L")
+      on(lend)
+      o("\n")
+      emit_label(lok)
       o("  mov r8, rax\n  mov rax, rcx\n  cqo\n  idiv r8\n")
       if op == sym('%') { o("  mov rax, rdx\n") }
+      emit_label(lend)
     } else if op == sym('+') || op == sym('-') || op == sym('*') {
       o("  xchg rax, rcx\n")
       if op == sym('+') { o("  add rax, rcx\n") }
@@ -2098,13 +2940,19 @@ fn gen_index_addr(e:i64) !io {
     if !skip { o("  cmp rax, rcx\n  jae __trap_bounds\n") }
     if esize(et) == 8 { o("  lea rax, [rdx+rax*8]\n") }
     else if esize(et) == 4 { o("  lea rax, [rdx+rax*4]\n") }
-    else { o("  lea rax, [rdx+rax]\n") }
+    else if esize(et) == 1 { o("  lea rax, [rdx+rax]\n") }
+    else {
+      o("  imul rax, rax, "); on(esize(et)); o("\n  add rax, rdx\n")
+    }
   } else {
     pop_reg("t2")
     pop_reg("t0")
     if !skip { o("  bgeu a0, t2, __trap_bounds\n") }
     if esize(et) == 8 { o("  slli a0, a0, 3\n") }
-    if esize(et) == 4 { o("  slli a0, a0, 2\n") }
+    else if esize(et) == 4 { o("  slli a0, a0, 2\n") }
+    else if esize(et) != 1 {
+      o("  li t1, "); on(esize(et)); o("\n  mul a0, a0, t1\n")
+    }
     o("  add a0, t0, a0\n")
   }
   push_p()
@@ -2150,13 +2998,78 @@ fn gen_expr(e:i64) !io {
   if tag == ND_VAR {
     li := find_local(noff[e], nnlen[e])
     if li >= 0 {
-      load_slot(lslot[li])
-      if is_slice_ty(lty[li]) { load_slot2(lslot[li]) }
+      if is_agg_ty(lty[li]) { lea_slot(lslot[li]) }
+      else {
+        load_slot(lslot[li])
+        if is_slice_ty(lty[li]) { load_slot2(lslot[li]) }
+      }
     } else {
       gi := find_global(noff[e], nnlen[e])
-      load_global(gi)
-      if is_slice_ty(gty[gi]) { load_global2(gi) }
+      if is_agg_ty(gty[gi]) { lea_global(gi) }
+      else {
+        load_global(gi)
+        if is_slice_ty(gty[gi]) { load_global2(gi) }
+      }
     }
+    ret
+  }
+  if tag == ND_FIELD {
+    base := nchild[e]
+    if ntag[base] == ND_VAR &&
+       find_local(noff[base], nnlen[base]) < 0 &&
+       find_global(noff[base], nnlen[base]) < 0 {
+      // enum variant without payload
+      const_p(esize(nty[e]))
+      call_lit("__alloc")
+      if is_x86() {
+        o("  mov qword ptr [rax], "); on(mtag[ne[e]]); o("\n")
+      } else {
+        o("  li t1, "); on(mtag[ne[e]]); o("\n  sd t1, 0(a0)\n")
+      }
+      ret
+    }
+    gen_field_addr(e)
+    load_at(nty[e])
+    ret
+  }
+  if tag == ND_DOTCALL {
+    const_p(esize(nty[e]))
+    call_lit("__alloc")
+    store_slot(nslot[e])
+    if is_x86() {
+      o("  mov qword ptr [rax], "); on(mtag[ne[e]]); o("\n")
+    } else {
+      o("  li t1, "); on(mtag[ne[e]]); o("\n  sd t1, 0(a0)\n")
+    }
+    gen_expr(nchild[e])
+    push_p()
+    if is_slice_ty(mty[ne[e]]) { push_s() }
+    load_slot(nslot[e])
+    add_p(8)
+    rotate_store(mty[ne[e]])
+    load_slot(nslot[e])
+    ret
+  }
+  if tag == ND_STRUCTLIT {
+    const_p(esize(nty[e]))
+    call_lit("__alloc")
+    store_slot(nslot[e])
+    a := nchild[e]
+    for a >= 0 {
+      m := find_member(nty[e] - 200, fl_off[a], fl_len[a])
+      gen_expr(a)
+      push_p()
+      if is_slice_ty(mty[m]) { push_s() }
+      load_slot(nslot[e])
+      add_p(moff[m])
+      rotate_store(mty[m])
+      a = nnext[a]
+    }
+    load_slot(nslot[e])
+    ret
+  }
+  if tag == ND_MATCH {
+    gen_match(e)
     ret
   }
   if tag == ND_ARRAY {
@@ -2169,6 +3082,22 @@ fn gen_expr(e:i64) !io {
     a := nchild[e]
     for a >= 0 {
       gen_expr(a)
+      if is_agg_ty(et) || is_slice_ty(et) {
+        push_p()
+        if is_slice_ty(et) { push_s() }
+        if is_x86() {
+          if is_slice_ty(et) { o("  mov rax, [rsp+16]\n") }
+          else { o("  mov rax, [rsp+8]\n") }
+        } else {
+          if is_slice_ty(et) { o("  ld a0, 32(sp)\n") }
+          else { o("  ld a0, 16(sp)\n") }
+        }
+        add_p(i * esize(et))
+        rotate_store(et)
+        i += 1
+        a = nnext[a]
+        continue
+      }
       if is_x86() {
         o("  mov rcx, [rsp]\n")
         if esize(et) == 8 {
@@ -2198,7 +3127,7 @@ fn gen_expr(e:i64) !io {
     et := nty[e]
     li := 0 - 1
     if ntag[base] == ND_VAR { li = find_local(noff[base], nnlen[base]) }
-    if opt && li >= 0 {
+    if opt && li >= 0 && !is_agg_ty(et) && !is_slice_ty(et) {
       gen_expr(idx)
       if !proven_bounds(base, idx) {
         if is_x86() {
@@ -2233,17 +3162,8 @@ fn gen_expr(e:i64) !io {
       ret
     }
     gen_index_addr(e)
-    if is_x86() {
-      o("  pop rcx\n")
-      if esize(et) == 8 { o("  mov rax, [rcx]\n") }
-      else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx]\n") }
-      else { o("  movzx rax, byte ptr [rcx]\n") }
-    } else {
-      pop_reg("t0")
-      if esize(et) == 8 { o("  ld a0, 0(t0)\n") }
-      else if esize(et) == 4 { o("  lw a0, 0(t0)\n") }
-      else { o("  lbu a0, 0(t0)\n") }
-    }
+    pop_reg(preg())
+    load_at(et)
     ret
   }
   if tag == ND_UN {
@@ -2343,15 +3263,43 @@ fn gen_bin(e:i64) !io {
 fn gen_call_args(e:i64) !io {
   f := na[e]
   regs := 0
+  if is_agg_ty(fret[f]) && esize(fret[f]) > 16 {
+    const_p(esize(fret[f]))
+    call_lit("__alloc")
+    store_slot(nslot[e])
+    push_p()
+    regs += 1
+  }
   a := nchild[e]
   i := 0
   for a >= 0 {
+    pt := pty[fparam0[f] + i]
     gen_expr(a)
-    push_p()
-    regs += 1
-    if is_slice_ty(pty[fparam0[f] + i]) {
-      push_s()
+    if is_agg_ty(pt) {
+      if esize(pt) <= 16 {
+        if is_x86() {
+          o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
+        } else {
+          o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
+        }
+        push_p()
+        push_s()
+        regs += 2
+      } else {
+        push_p()
+        const_p(esize(pt))
+        call_lit("__alloc")
+        copy_mem(esize(pt))
+        push_p()
+        regs += 1
+      }
+    } else {
+      push_p()
       regs += 1
+      if is_slice_ty(pt) {
+        push_s()
+        regs += 1
+      }
     }
     i += 1
     a = nnext[a]
@@ -2378,7 +3326,14 @@ fn gen_call(e:i64) !io {
     ret
   }
   if src_eq(off, n, "addr") {
-    gen_expr(arg_at(e, 0))
+    a := arg_at(e, 0)
+    if ntag[a] == ND_FIELD { gen_field_addr(a); ret }
+    if ntag[a] == ND_INDEX {
+      gen_index_addr(a)
+      pop_reg(preg())
+      ret
+    }
+    gen_expr(a)
     ret
   }
   if src_eq(off, n, "sub") {
@@ -2397,7 +3352,11 @@ fn gen_call(e:i64) !io {
       o("  mov rdx, rax\n  sub rdx, rcx\n")
       if esize(et) == 8 { o("  lea rax, [r9+rcx*8]\n") }
       else if esize(et) == 4 { o("  lea rax, [r9+rcx*4]\n") }
-      else { o("  lea rax, [r9+rcx]\n") }
+      else if esize(et) == 1 { o("  lea rax, [r9+rcx]\n") }
+      else {
+        o("  imul rcx, rcx, "); on(esize(et))
+        o("\n  lea rax, [r9+rcx]\n")
+      }
     } else {
       pop_reg("t1")
       pop_reg("t2")
@@ -2407,7 +3366,10 @@ fn gen_call(e:i64) !io {
       o("  bltu a0, t1, __trap_bounds\n")
       o("  sub a1, a0, t1\n")
       if esize(et) == 8 { o("  slli t1, t1, 3\n") }
-      if esize(et) == 4 { o("  slli t1, t1, 2\n") }
+      else if esize(et) == 4 { o("  slli t1, t1, 2\n") }
+      else if esize(et) != 1 {
+        o("  li t3, "); on(esize(et)); o("\n  mul t1, t1, t3\n")
+      }
       o("  add a0, t0, t1\n")
     }
     ret
@@ -2586,6 +3548,23 @@ fn gen_call(e:i64) !io {
   o("  call ")
   fn_label(f)
   o("\n")
+  if is_agg_ty(fret[f]) {
+    if esize(fret[f]) <= 16 {
+      push_p()
+      push_s()
+      const_p(16)
+      call_lit("__alloc")
+      if is_x86() {
+        o("  mov rcx, [rsp+8]\n  mov [rax], rcx\n")
+        o("  mov rcx, [rsp]\n  mov [rax+8], rcx\n  add rsp, 16\n")
+      } else {
+        o("  ld t1, 16(sp)\n  sd t1, 0(a0)\n")
+        o("  ld t1, 0(sp)\n  sd t1, 8(a0)\n  addi sp, sp, 32\n")
+      }
+    } else {
+      load_slot(nslot[e])
+    }
+  }
 }
 fn gen_prologue() {
   if is_x86() {
@@ -2627,16 +3606,17 @@ fn spill_reg(off:i64, r:[]u8) {
 }
 fn gen_fn(f:i64) !io {
   next_off = 16  // s0-8/s0-16 hold saved ra/s0 on riscv
+  cur_ret_ty = fret[f]
+  cur_sret_slot = 0
+  if is_agg_ty(fret[f]) && esize(fret[f]) > 16 {
+    cur_sret_slot = alloc_slot(8)
+  }
   regs := 0
+  if cur_sret_slot != 0 { regs += 1 }
   for i in 0..fnparams[f] {
     p := fparam0[f] + i
-    if is_slice_ty(pty[p]) {
-      pslot[p] = alloc_slot(16)
-      regs += 2
-    } else {
-      pslot[p] = alloc_slot(8)
-      regs += 1
-    }
+    pslot[p] = slot_for(pty[p])
+    regs += reg_slots(pty[p])
   }
   if regs > max_argregs() {
     die(fline[f], "too many argument registers for this target")
@@ -2648,13 +3628,29 @@ fn gen_fn(f:i64) !io {
   o(":\n")
   gen_prologue()
   reg_i := 0
+  if cur_sret_slot != 0 {
+    spill_reg(cur_sret_slot, argreg(0))
+    reg_i += 1
+  }
   for i in 0..fnparams[f] {
     p := fparam0[f] + i
     spill_reg(pslot[p], argreg(reg_i))
     reg_i += 1
-    if is_slice_ty(pty[p]) {
+    if is_slice_ty(pty[p]) ||
+       (is_agg_ty(pty[p]) && esize(pty[p]) <= 16) {
       spill_reg(pslot[p] + 8, argreg(reg_i))
       reg_i += 1
+    }
+  }
+  // >16-byte aggregate params arrive as a hidden pointer to a
+  // caller copy; copy into the local slot (value semantics)
+  for i in 0..fnparams[f] {
+    p := fparam0[f] + i
+    if is_agg_ty(pty[p]) && esize(pty[p]) > 16 {
+      load_slot(pslot[p])
+      push_p()
+      lea_slot(pslot[p])
+      copy_mem(esize(pty[p]))
     }
   }
   ltop = 0
@@ -2673,7 +3669,9 @@ fn gen_fn(f:i64) !io {
   o("  ret\n")
 }
 fn gen_init_globals() !io {
-  frame_size = 0
+  next_off = 16
+  for g in 0..nglobals { layout_expr(ginit[g]) }
+  frame_size = (next_off + 15) / 16 * 16
   o("__init_globals:\n")
   gen_prologue()
   ltop = 0
@@ -2682,8 +3680,14 @@ fn gen_init_globals() !io {
   for g in 0..nglobals {
     o_line_comment(nline[ginit[g]])
     gen_expr(ginit[g])
-    store_global(g)
-    if is_slice_ty(gty[g]) { store_global2(g) }
+    if is_agg_ty(gty[g]) {
+      push_p()
+      lea_global(g)
+      copy_mem(esize(gty[g]))
+    } else {
+      store_global(g)
+      if is_slice_ty(gty[g]) { store_global2(g) }
+    }
   }
   pop_scope()
   const_p(0)
@@ -2748,7 +3752,13 @@ fn gen_program() !io {
   for g in 0..nglobals {
     o(".align 8\n__g_")
     o_src(gname_off[g], gname_len[g])
-    o(": .skip 16\n")
+    o(": .skip ")
+    gsz := 16
+    if is_agg_ty(gty[g]) && esize(gty[g]) > 16 {
+      gsz = (esize(gty[g]) + 7) / 8 * 8
+    }
+    on(gsz)
+    o("\n")
   }
   o("__arena: .skip 67108864\n__arena_end:\n")
   o("__stack: .skip 16777216\n__stack_top:\n")

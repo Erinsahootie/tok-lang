@@ -74,7 +74,9 @@ fn main() !io {
 }
 ```
 
-- Types: `i64 i32 u8 bool []T` (slice = pointer + length, always).
+- Types: `i64 i32 u8 bool []T` (slice = pointer + length, always),
+  plus structs/enums with exhaustive `match` (C layout, value
+  copies — `examples/structs.tok`).
   No implicit conversions — write `u8(x)`.
 - One loop: `for i in 0..n`, `for x in xs`, `for cond`. No `++`.
 - Overflow wraps (defined); bounds and divide-by-zero trap with a
@@ -86,7 +88,8 @@ fn main() !io {
 - `print(x)` prints integers, bools, and strings; no format string.
 
 Examples in `examples/`: `hello`, `fib` (recursion + slices),
-`fizzbuzz`, `primes`, `strings` (arena + mutation), `bench`
+`fizzbuzz`, `primes`, `strings` (arena + mutation), `structs`
+(structs/enums/match), `bench`
 (the optimisation benchmark). All run identically on both targets.
 
 Globals are top-level `name := expr`, initialised in order before
@@ -126,19 +129,18 @@ sha256sum B.s C.s   # identical: the fixpoint
 ```
 
 Measured: A compiles `tokc.tok` in ~0.02 s, B in ~0.02 s.
-`tokc.tok` is 2 806 lines / 76 971 chars / 18 424 lexical tokens;
-`tokc.py` is 1 743 lines / 77 346 chars / 20 047 tokens — the Tok
+`tokc.tok` is about 4 000 lines; `tokc.py` about 2 700 — the Tok
 version is more lines (one statement per line, runtime emitted
-line by line) but fewer tokens and slightly fewer characters,
-while also carrying both backends and the checker. The RISC-V
+line by line), while also carrying both backends and the checker. The RISC-V
 build of the compiler runs in risky but has no filesystem there,
 so it prints usage and exits 2; self-hosting runs natively.
 
 ## Tests
 
 ```sh
-python3 tests/run_tests.py      # 135 passed, 0 failed
-python3 tests/run_selfhost.py   # 41 passed, 0 failed
+python3 tests/run_tests.py      # 234 passed, 0 failed
+python3 tests/run_selfhost.py   # 67 passed, 0 failed
+python3 tests/run_differential.py  # opt/no-opt agreement + malformed sweep
 ```
 
 Every run-case executes on both targets, optimised and not;
@@ -148,17 +150,16 @@ check bounds/div-zero behaviour at runtime.
 
 ## Honest limits
 
-The implemented subset is integer/bool/slice only, one file, one
-global arena (mark/reset reclaim, no per-object free), at most
-8 (RISC-V) / 6 (x86-64)
-argument registers, no nested slices. Floats, structs/enums,
-`match`, error values, raw pointers, shifts/bitwise ops, and
-named arenas are specified in SPEC.md but not yet implemented.
-`extern fn` C interop has landed (SPEC §9), in both compilers,
-with the bootstrap fixpoint intact. The self-hosted compiler is
-assembly-only (no `--elf`) and skips
-inlining/register-allocation/peephole. Next steps, in order:
-structs + `match`, error values.
+The implemented subset is integer/bool/slice/struct/enum, one
+file, one global arena (mark/reset reclaim, no per-object free),
+at most 8 (RISC-V) / 6 (x86-64) argument registers, no nested
+slices. Floats, error values, raw pointers, shifts/bitwise ops,
+and named arenas are specified in SPEC.md but not yet
+implemented. `extern fn` C interop and structs/enums/`match`
+have landed (SPEC §8–9), in both compilers, with the bootstrap
+fixpoint intact. The self-hosted compiler is assembly-only (no
+`--elf`) and skips inlining/register-allocation/peephole. Next
+step: error values.
 
 ## IDEs
 
