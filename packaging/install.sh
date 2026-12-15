@@ -11,10 +11,12 @@ mkdir -p "$dest/bin" "$dest/share" "$dest/share/man/man1"
 install -m 0755 "$here/bin/tokc" "$here/bin/tokc-native" \
   "$here/bin/tokpack" "$here/bin/tokindex" "$here/bin/tokdigest" \
   "$here/bin/tokpatch" "$here/bin/tokproof" "$here/bin/tokbrief" \
+  "$here/bin/tokdiag" \
   "$here/bin/tok-ide" "$here/bin/tok-mcp" "$dest/bin/"
 cp -R "$here/share/tok" "$here/share/doc" "$dest/share/"
 install -m 0644 "$here/share/man/man1/tokc.1" "$dest/share/man/man1/"
-echo "installed tok family to $dest/bin (tokc tokpack tokindex tokdigest tokpatch tokproof tokbrief tok-ide tok-mcp)"
+ver=$(cat "$here/share/tok/VERSION" 2>/dev/null || echo unknown)
+echo "installed tok $ver family to $dest/bin (tokc tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tok-ide tok-mcp)"
 echo "examples: $dest/share/doc/tok/examples"
 echo "web IDE:  $dest/share/tok/web-ide/index.html"
 case ":$PATH:" in

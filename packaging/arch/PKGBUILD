@@ -1,6 +1,7 @@
 # Maintainer: Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>
 pkgname=tok
-pkgver=0.1.0
+# Keep in sync with ../../VERSION (tests/run_version.py checks).
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Tok - compiler, AI tools, MCP server and IDEs (language designed for AI authors)"
 arch=('x86_64')
@@ -11,7 +12,7 @@ makedepends=('clang')
 optdepends=('clang: assemble+link executables with tokc --elf'
             'lld: link RISC-V executables with tokc --elf')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/Erinsahootie/tok-lang/releases/download/v$pkgver/tok-$pkgver.tar.gz")
-# Filled from the release SHA256SUMS; SKIP until the v0.1.0 release
+# Filled from the release SHA256SUMS; SKIP until the release
 # assets exist (build-packages.sh prints the source tarball hash).
 sha256sums=('SKIP')
 
@@ -23,6 +24,7 @@ build() {
   python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o tokpatch
   python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o tokproof
   python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o tokbrief
+  python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o tokdiag
   python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
     --link X11 -o tok-ide
 }
@@ -35,6 +37,7 @@ check() {
   ./tokpatch.elf --selftest
   ./tokproof.elf --selftest
   ./tokbrief.elf --selftest
+  ./tokdiag.elf --selftest
   ./tok-ide.elf --selftest
 }
 
@@ -47,8 +50,10 @@ package() {
   install -Dm755 tokpatch.elf "$pkgdir/usr/bin/tokpatch"
   install -Dm755 tokproof.elf "$pkgdir/usr/bin/tokproof"
   install -Dm755 tokbrief.elf "$pkgdir/usr/bin/tokbrief"
+  install -Dm755 tokdiag.elf "$pkgdir/usr/bin/tokdiag"
   install -Dm755 tok-ide.elf "$pkgdir/usr/bin/tok-ide"
   install -Dm755 packaging/tok-mcp.sh "$pkgdir/usr/bin/tok-mcp"
+  install -Dm644 VERSION "$pkgdir/usr/share/tok/VERSION"
   install -Dm644 tokc.py "$pkgdir/usr/share/tok/tokc.py"
   install -Dm644 tokc.tok "$pkgdir/usr/share/tok/tokc.tok"
   install -Dm644 book/Tok-for-AI.md "$pkgdir/usr/share/tok/book/Tok-for-AI.md"
@@ -56,7 +61,8 @@ package() {
     "$pkgdir/usr/share/tok/mcp/tok_mcp_server.py"
   install -Dm644 tok-web-ide/index.html \
     "$pkgdir/usr/share/tok/web-ide/index.html"
-  install -Dm644 packaging/tokc.1 "$pkgdir/usr/share/man/man1/tokc.1"
+  mkdir -p "$pkgdir/usr/share/man/man1"
+  sed "s/@VERSION@/$pkgver/g" packaging/tokc.1 > "$pkgdir/usr/share/man/man1/tokc.1"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   mkdir -p "$pkgdir/usr/share/doc/$pkgname/examples" \
            "$pkgdir/usr/share/doc/$pkgname/book" \
@@ -65,10 +71,12 @@ package() {
   cp book/*.md "$pkgdir/usr/share/doc/$pkgname/book/"
   cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
     tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
+    tok-tools/diag.tok \
     "$pkgdir/usr/share/tok/tools/"
   cp tok-native-ide/ide.tok "$pkgdir/usr/share/tok/"
   cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
     tok-tools/tokindex.md tok-tools/tokdigest.md \
     tok-tools/tokpatch.md tok-tools/tokproof.md \
-    tok-tools/tokbrief.md "$pkgdir/usr/share/doc/$pkgname/"
+    tok-tools/tokbrief.md \
+    tok-tools/tokdiag.md "$pkgdir/usr/share/doc/$pkgname/"
 }

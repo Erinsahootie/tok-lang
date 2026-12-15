@@ -1,11 +1,14 @@
 #!/bin/sh
 # Build every Tok release package into dist/ - ONE `tok` package
 # with the whole family: tokc compiler, tokpack/tokindex/tokdigest/
-# tokpatch/tokproof/tokbrief, tok-mcp MCP server (9 tools),
+# tokpatch/tokproof/tokbrief/tokdiag, tok-mcp MCP server
+# (10 tools),
 # native tok-ide (X11), web IDE static files,
 # examples, spec, books, man page.
 #
-#   packaging/build-packages.sh [version]     # default 0.1.0
+#   packaging/build-packages.sh [version]     # default: ../VERSION
+# The family version lives in VERSION (single source of truth);
+# an explicit argument must match it, so packages cannot drift.
 #
 # Produces:
 #   tok_<ver>-1_amd64.deb                 Debian/Ubuntu
@@ -27,13 +30,20 @@
 # Tok sources with tokc.py + clang; tok-ide links libX11.
 set -eu
 cd "$(dirname "$0")/.."
-version=${1:-0.1.0}
+version=$(tr -d " \t\r\n" < VERSION)
+if [ $# -ge 1 ] && [ "$1" != "$version" ]; then
+  echo "version argument $1 does not match VERSION ($version)" >&2
+  exit 1
+fi
+echo "building tok $version (from VERSION)"
 dist=dist
 work=$(mktemp -d)
 stage=packaging/.stage
 cleanup() { rm -rf "$work" "$stage"; }
 trap cleanup EXIT
 mkdir -p "$dist"
+# drop artifacts from older versions so dist/ is one release
+find "$dist" -maxdepth 1 -type f ! -name "*$version*" -delete
 
 tools_src=${TOK_TOOLS_SRC:-}
 [ -n "$tools_src" ] || { [ -d tok-tools ] && tools_src=tok-tools || tools_src=../tok-tools; }
@@ -69,10 +79,16 @@ compile "$tools_src/digest.tok" tokdigest
 compile "$tools_src/patch.tok" tokpatch
 compile "$tools_src/proof.tok" tokproof
 compile "$tools_src/brief.tok" tokbrief
+compile "$tools_src/diag.tok" tokdiag
 compile "$ide_src/ide.tok" tok-ide --link X11
-for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tok-ide; do
+for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tok-ide; do
   "$work/bin/$b" --selftest >/dev/null || {
     echo "selftest failed: $b" >&2; exit 1; }
+done
+for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tok-ide; do
+  got=$("$work/bin/$b" --version)
+  [ "$got" = "$b $version" ] || {
+    echo "version mismatch: $b reports '$got', VERSION is $version" >&2; exit 1; }
 done
 echo "native binaries built + selftests passed"
 
@@ -88,15 +104,18 @@ stage_tree() {
   install -m 0755 "$work/bin/tokpack" "$work/bin/tokindex" \
                   "$work/bin/tokdigest" "$work/bin/tokpatch" \
                   "$work/bin/tokproof" "$work/bin/tokbrief" \
+                  "$work/bin/tokdiag" \
                   "$work/bin/tok-ide" "$root/bin/"
   install -m 0755 packaging/tok-mcp.sh "$root/bin/tok-mcp"
   # MCP server expects TOK_LANG_DIR/tokc.py + book/Tok-for-AI.md
+  install -m 0644 VERSION "$root/share/tok/VERSION"
   install -m 0644 tokc.py "$root/share/tok/tokc.py"
   install -m 0644 tokc.tok "$root/share/tok/tokc.tok"
   install -m 0644 book/Tok-for-AI.md "$root/share/tok/book/"
   cp "$tools_src"/pack.tok "$tools_src"/index.tok \
      "$tools_src"/digest.tok "$tools_src"/patch.tok \
      "$tools_src"/proof.tok "$tools_src"/brief.tok \
+     "$tools_src"/diag.tok \
      "$root/share/tok/tools/"
   cp "$ide_src/ide.tok" "$root/share/tok/"
   install -m 0644 "$tools_src/mcp/tok_mcp_server.py" \
@@ -104,13 +123,16 @@ stage_tree() {
   install -m 0644 "$web_src/index.html" "$web_src/README.md" \
                   "$root/share/tok/web-ide/"
   cp examples/*.tok "$root/share/doc/tok/examples/"
+  cp -R examples/modules "$root/share/doc/tok/examples/"
   cp book/*.md "$root/share/doc/tok/book/"
   cp README.md SPEC.md CHANGELOG.md LICENSE "$root/share/doc/tok/"
   cp "$tools_src"/tokpack.md "$tools_src"/tokindex.md \
      "$tools_src"/tokdigest.md "$tools_src"/tokpatch.md \
      "$tools_src"/tokproof.md "$tools_src"/tokbrief.md \
+     "$tools_src"/tokdiag.md \
      "$root/share/doc/tok/"
-  install -m 0644 packaging/tokc.1 "$root/share/man/man1/tokc.1"
+  sed "s/@VERSION@/$version/g" packaging/tokc.1 \
+    > "$root/share/man/man1/tokc.1"
   # normalise modes: workspace group perms must not leak into pkgs
   find "$root" -type d -exec chmod 0755 {} +
   find "$root" -type f -exec chmod 0644 {} +
@@ -120,14 +142,18 @@ rm -rf "$stage"
 stage_tree "$stage/usr"
 
 # --- distro packages ---
+sed -e "s/@VERSION@/$version/g" \
+    -e "s|changelog: ./packaging/changelog.yml|changelog: $work/changelog.yml|" \
+    packaging/nfpm.yaml > "$work/nfpm.yaml"
+sed "s/@VERSION@/$version/g" packaging/changelog.yml > "$work/changelog.yml"
 for packager in deb rpm archlinux; do
-  "$nfpm" package -f packaging/nfpm.yaml -p "$packager" -t "$dist/"
+  "$nfpm" package -f "$work/nfpm.yaml" -p "$packager" -t "$dist/"
 done
 
 # --- source tarball: family sources, no build artifacts ---
 src="tok-$version"
 mkdir -p "$work/$src"
-cp -R tokc.py tokc.tok examples tests book wiki packaging \
+cp -R VERSION tokc.py tokc.tok examples tests book wiki packaging \
       README.md SPEC.md CHANGELOG.md CONTRIBUTING.md LICENSE \
       AGENTS.md llms.txt .github "$work/$src/"
 for pair in "$tools_src:tok-tools" "$ide_src:tok-native-ide" \
@@ -140,6 +166,7 @@ done
 rm -f "$work/$src/tok-tools/tokpack" "$work/$src/tok-tools/tokindex" \
       "$work/$src/tok-tools/tokdigest" "$work/$src/tok-tools/tokpatch" \
       "$work/$src/tok-tools/tokproof" "$work/$src/tok-tools/tokbrief" \
+      "$work/$src/tok-tools/tokdiag" \
       "$work/$src/tok-native-ide/tok-ide" \
       "$work/$src/tok-native-ide/screenshot.png"
 find "$work/$src" -name '__pycache__' -type d -prune -exec rm -rf {} +
@@ -166,7 +193,8 @@ Tok $version - x86-64 Linux binary tarball (whole family)
   bin/tokpatch   anchored patcher (all-or-nothing, refuses on drift)
   bin/tokproof   proof receipts (run a command, get a tiny receipt)
   bin/tokbrief   repo brief generator (llms.txt/AGENTS.md in budget)
-  bin/tok-mcp    MCP server exposing the tools to other AIs (9 tools)
+  bin/tokdiag    diagnostics (log -> tiny structured JSON)
+  bin/tok-mcp    MCP server exposing the tools to other AIs (10 tools)
   bin/tok-ide    native IDE written in Tok (X11/XWayland)
   share/tok/web-ide/index.html   web IDE, open in a browser
 

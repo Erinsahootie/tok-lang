@@ -5508,7 +5508,7 @@ fn gen_runtime_x86_windows() {
 
 // ------------------------------------------------------------- main
 fn usage() !io {
-  eprint("usage: tokc prog.tok [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [-o out.s]\n")
+  eprint("usage: tokc prog.tok [--version] [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [-o out.s]\n")
   eprint("assembly only; assemble/link with clang+ld/lld (see README)\n")
   eprint("arm64-macos is tokc.py only for now\n")
   exit(2)
@@ -5739,7 +5739,8 @@ fn main() !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if lit_eq(a, "--target") {
+    if lit_eq(a, "--version") { print("tokc 0.2.0\n"); exit(0) }
+    else if lit_eq(a, "--target") {
       i += 1
       if i >= nargs() { usage() }
       t := arg(i)

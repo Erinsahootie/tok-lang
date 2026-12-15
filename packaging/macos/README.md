@@ -1,25 +1,25 @@
-# Tok for macOS — packaging DRAFT
+# Tok for macOS — packaging
 
-> **DRAFT — nothing here is built, released, or proven on a Mac
-> yet.** The `dist/` 0.1.0 packages predate Windows/macOS target
-> support and were **not** rebuilt for it. There is no macOS
-> tarball and no Homebrew formula published yet. The
-> `x86_64-macos` target (both compilers) and `arm64-macos` target
-> (`tokc.py` only — `tokc.tok` does not emit arm64 yet) are
-> cross-assembled + linked in the Linux sandbox (clang +
-> ld64.lld + a generated `libSystem.tbd` stub; arm64 ad-hoc signed
-> by lld), but neither has **run on a real Mac**. First step
-> before any of this ships: run cross-built `hello` binaries on
-> real Intel and Apple Silicon Macs.
+> The release workflow builds `tok-<ver>-macos-x86_64.tar.gz`
+> (macos-15-intel runner) and `tok-<ver>-macos-arm64.tar.gz`
+> (macos-14) with `../build-macos.sh` and smoke-RUNS them there
+> (tokc/tools --version + --selftest, directory walking,
+> compile+run hello) - those runner runs are the real-Mac proof.
+> All seven tools included; tok-ide excluded (X11). Binaries are
+> ad-hoc signed (`codesign -s -`), NOT Developer ID signed or
+> notarised: Gatekeeper quarantine applies to downloads. Still
+> draft: Homebrew formula. arm64 caveat: `tokc.tok` does not
+> emit arm64 yet, so use `tokc.py` for `--target arm64-macos`;
+> variadic `extern fn` unsupported on arm64-macos.
 
 ## Proposed tarball layout
 
-One tarball per architecture (version is a placeholder):
-`tok-0.1.0-macos-x86_64.tar.gz` and
-`tok-0.1.0-macos-arm64.tar.gz`, each containing:
+One tarball per architecture (version from `../../VERSION`):
+`tok-0.2.0-macos-x86_64.tar.gz` and
+`tok-0.2.0-macos-arm64.tar.gz`, each containing:
 
 ```
-tok-0.1.0-macos-<arch>/
+tok-0.2.0-macos-<arch>/
   bin/tokc                 wrapper script (execs python3 tokc.py)
   lib/tok/tokc.py          compiler (needs Python 3)
   share/doc/tok/examples/  hello.tok, fib.tok, ...
@@ -62,14 +62,14 @@ python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello
 # 2. stage the tarball layout above per architecture
 
 # 3. tar + checksum
-tar czf tok-0.1.0-macos-arm64.tar.gz tok-0.1.0-macos-arm64
-sha256sum tok-0.1.0-macos-*.tar.gz   # -> Homebrew formula + SHA256SUMS
+tar czf tok-0.2.0-macos-arm64.tar.gz tok-0.2.0-macos-arm64
+sha256sum tok-0.2.0-macos-*.tar.gz   # -> Homebrew formula + SHA256SUMS
 ```
 
 ## Homebrew
 
 `tok.rb` is a **draft** formula: placeholder URL and placeholder
-`sha256` (TODO), version `0.1.0`. It installs `tokc.py` plus a
+`sha256` (TODO), version `0.2.0`. It installs `tokc.py` plus a
 `tokc` wrapper and the docs/examples, and depends on Python 3.
 Before publishing (own tap first; homebrew-core has notability
 rules this would not meet yet):

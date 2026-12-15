@@ -13,6 +13,11 @@ real Mac.
 The name is *tok*, as in token — the unit the language is designed
 to spend carefully.
 
+Current version: **0.2.0** — semantic versioning by stage/round
+(patch = fixes, minor = feature stage, major = breaking), one
+version across the family in each repo's `VERSION` file;
+`tokc --version` reports it. History in `CHANGELOG.md`.
+
 ```tok
 fn sum(xs:[]i64) -> i64 {
   s := 0

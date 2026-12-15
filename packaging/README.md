@@ -1,8 +1,8 @@
 # Tok packaging
 
 One `tok` package, whole family: `tokc` compiler,
-`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`,
-`tok-mcp` MCP server (9 tools), native `tok-ide` (X11),
+`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`/`tokdiag`,
+`tok-mcp` MCP server (10 tools), native `tok-ide` (X11),
 web IDE static files
 (`/usr/share/tok/web-ide`), examples, spec, both books, man page.
 
@@ -13,7 +13,7 @@ Needs sibling checkouts `../tok-tools`, `../tok-native-ide`,
 them), Python 3, clang, libX11 headers/runtime for the IDE link.
 
 ```sh
-packaging/build-packages.sh          # version defaults to 0.1.0
+packaging/build-packages.sh          # version read from ../VERSION
 ls dist/
 ```
 
@@ -21,11 +21,11 @@ Produces in `dist/`:
 
 | Artifact | For |
 |---|---|
-| `tok_0.1.0-1_amd64.deb` | Debian / Ubuntu |
-| `tok-0.1.0-1.x86_64.rpm` | Fedora / RHEL, openSUSE / SUSE |
-| `tok-0.1.0-1-x86_64.pkg.tar.zst` | Arch Linux |
-| `tok-0.1.0.tar.gz` | source (whole family) |
-| `tok-0.1.0-x86_64-linux.tar.gz` | binary tarball + `install.sh` |
+| `tok_0.2.0-1_amd64.deb` | Debian / Ubuntu |
+| `tok-0.2.0-1.x86_64.rpm` | Fedora / RHEL, openSUSE / SUSE |
+| `tok-0.2.0-1-x86_64.pkg.tar.zst` | Arch Linux |
+| `tok-0.2.0.tar.gz` | source (whole family) |
+| `tok-0.2.0-x86_64-linux.tar.gz` | binary tarball + `install.sh` |
 | `SHA256SUMS` | checksums for all of the above |
 
 deb/rpm/arch come from one nfpm config (`nfpm.yaml`); the build
@@ -45,11 +45,11 @@ the release SHA256SUMS once assets exist).
 See `RELEASE_NOTES.md` for exact per-distro commands. Short form:
 
 ```sh
-sudo apt install ./tok_0.1.0-1_amd64.deb          # Debian/Ubuntu
-sudo dnf install ./tok-0.1.0-1.x86_64.rpm         # Fedora/RHEL
-sudo zypper install --allow-unsigned-rpm ./tok-0.1.0-1.x86_64.rpm
-sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst   # Arch
-tar xzf tok-0.1.0-x86_64-linux.tar.gz && cd tok-0.1.0-x86_64-linux \
+sudo apt install ./tok_0.2.0-1_amd64.deb          # Debian/Ubuntu
+sudo dnf install ./tok-0.2.0-1.x86_64.rpm         # Fedora/RHEL
+sudo zypper install --allow-unsigned-rpm ./tok-0.2.0-1.x86_64.rpm
+sudo pacman -U ./tok-0.2.0-1-x86_64.pkg.tar.zst   # Arch
+tar xzf tok-0.2.0-x86_64-linux.tar.gz && cd tok-0.2.0-x86_64-linux \
   && sudo ./install.sh                            # anywhere x86-64
 ```
 
@@ -65,19 +65,19 @@ Python 3 does; tools/IDE compile from Tok sources).
 
 `windows/` and `macos/` hold **drafts**: proposed zip/tarball
 layouts, a draft winget manifest, and a draft Homebrew formula,
-all with placeholder versions/URLs/checksums. Nothing there is
-built or released. The `dist/` 0.1.0 packages predate
-Windows/macOS target support and were not rebuilt for it; the
-Windows/macOS compiler targets are cross-assembled+linked in the
-Linux sandbox but have not yet run on real Windows/a real Mac
-(`arm64-macos` is `tokc.py`-only). See `windows/README.md` and
-`macos/README.md` before touching them.
+all with placeholder URLs/checksums (version matches `VERSION`).
+Nothing there is built or released; the Windows/macOS compiler
+targets are cross-assembled+linked in the Linux sandbox but
+have not yet run on real Windows/a real Mac (`arm64-macos` is
+`tokc.py`-only). See `windows/README.md` and `macos/README.md`
+before touching them.
 
 ## Releasing
 
-`.github/workflows/release.yml`: push a `v*` tag to tok-lang and
-Actions checks out the four family repos, builds all packages,
-verifies real installs on Ubuntu/Fedora/openSUSE/Arch containers,
-then creates the GitHub Release with assets + SHA256SUMS using
-`RELEASE_NOTES.md`. `workflow_dispatch` builds and verifies
-without releasing. Packages are unsigned for now.
+`.github/workflows/release.yml`: the version comes from
+`VERSION` (a pushed `v*` tag must match it). Actions checks out
+the four family repos, builds all packages, verifies real
+installs on Ubuntu/Fedora/openSUSE/Arch containers, then creates
+the GitHub Release with assets + SHA256SUMS using
+`RELEASE_NOTES.md`. `workflow_dispatch` does the same and creates
+the `v<VERSION>` tag itself. Packages are unsigned for now.

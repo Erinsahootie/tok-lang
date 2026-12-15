@@ -27,6 +27,8 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
+VERSION = "0.2.0"  # keep in sync with VERSION (tests/run_version.py)
+
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
             "true","false","extern","struct","enum","match"}
@@ -4014,6 +4016,8 @@ def main(argv):
     i=1
     while i<len(argv):
         a=argv[i]
+        if a=="--version":
+            print(f"tokc {VERSION}"); return 0
         if a=="--target":
             if i+1>=len(argv):
                 print("tokc: --target needs a value",file=sys.stderr)

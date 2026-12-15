@@ -13,6 +13,7 @@ override_dh_auto_build:
 	python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o /tmp/tokpatch
 	python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o /tmp/tokproof
 	python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o /tmp/tokbrief
+	python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o /tmp/tokdiag
 	python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
 		--link X11 -o /tmp/tok-ide
 
@@ -24,8 +25,10 @@ override_dh_auto_install:
 	install -D -m 0755 /tmp/tokpatch.elf debian/tok/usr/bin/tokpatch
 	install -D -m 0755 /tmp/tokproof.elf debian/tok/usr/bin/tokproof
 	install -D -m 0755 /tmp/tokbrief.elf debian/tok/usr/bin/tokbrief
+	install -D -m 0755 /tmp/tokdiag.elf debian/tok/usr/bin/tokdiag
 	install -D -m 0755 /tmp/tok-ide.elf debian/tok/usr/bin/tok-ide
 	install -D -m 0755 packaging/tok-mcp.sh debian/tok/usr/bin/tok-mcp
+	install -D -m 0644 VERSION debian/tok/usr/share/tok/VERSION
 	install -D -m 0644 tokc.py debian/tok/usr/share/tok/tokc.py
 	install -D -m 0644 tokc.tok debian/tok/usr/share/tok/tokc.tok
 	install -D -m 0644 book/Tok-for-AI.md \
@@ -34,8 +37,9 @@ override_dh_auto_install:
 		debian/tok/usr/share/tok/mcp/tok_mcp_server.py
 	install -D -m 0644 tok-web-ide/index.html \
 		debian/tok/usr/share/tok/web-ide/index.html
-	install -D -m 0644 packaging/tokc.1 \
-		debian/tok/usr/share/man/man1/tokc.1
+	mkdir -p debian/tok/usr/share/man/man1
+	sed "s/@VERSION@/$$(cat VERSION)/g" packaging/tokc.1 \
+		> debian/tok/usr/share/man/man1/tokc.1
 	mkdir -p debian/tok/usr/share/doc/tok/examples \
 		debian/tok/usr/share/doc/tok/book \
 		debian/tok/usr/share/tok/tools
@@ -43,10 +47,12 @@ override_dh_auto_install:
 	cp book/*.md debian/tok/usr/share/doc/tok/book/
 	cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
 		tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
+		tok-tools/diag.tok \
 		debian/tok/usr/share/tok/tools/
 	cp tok-native-ide/ide.tok debian/tok/usr/share/tok/
 	cp README.md SPEC.md CHANGELOG.md LICENSE \
 		tok-tools/tokpack.md tok-tools/tokindex.md \
 		tok-tools/tokdigest.md tok-tools/tokpatch.md \
 		tok-tools/tokproof.md tok-tools/tokbrief.md \
+		tok-tools/tokdiag.md \
 		debian/tok/usr/share/doc/tok/

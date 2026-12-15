@@ -1,21 +1,21 @@
-# Tok for Windows — packaging DRAFT
+# Tok for Windows — packaging
 
-> **DRAFT — nothing here is built, released, or proven on Windows
-> yet.** The `dist/` 0.1.0 packages predate Windows/macOS target
-> support and were **not** rebuilt for it. There is no Windows zip,
-> no winget submission, and no code signing yet. The
-> `x86_64-windows` compiler target itself is implemented in both
-> `tokc.py` and `tokc.tok` and cross-assembled + linked in the
-> Linux sandbox (clang + lld-link), but it has **not yet run on
-> real Windows** (no Wine in the sandbox). First step before any
-> of this ships: run a cross-built `hello.exe` on real Windows.
+> The release workflow builds `tok-<ver>-windows-x86_64.zip`
+> with `../build-windows.sh` on windows-latest and smoke-RUNS it
+> there (tokc/tools --version + --selftest, directory walking,
+> compile+run hello.exe) - that runner run is the real-Windows
+> proof. Native `tokc.exe` + six tools (tokproof excluded:
+> fork/execvp process model; tok-ide excluded: X11), linked
+> kernel32-only via `posix-shim.c` (msvcrt.dll does not export
+> opendir/readdir/lstat/...). Still draft: winget submission
+> and code signing (unsigned = SmartScreen warnings).
 
 ## Proposed zip layout
 
-`tok-0.1.0-windows-x86_64.zip` (version is a placeholder):
+`tok-0.2.0-windows-x86_64.zip` (version from `../../VERSION`):
 
 ```
-tok-0.1.0-windows-x86_64/
+tok-0.2.0-windows-x86_64/
   tokc.py                  compiler (needs Python 3 on PATH)
   tokc.cmd                 wrapper: python "%~dp0tokc.py" %*
   examples/                hello.tok, fib.tok, ...
@@ -49,18 +49,18 @@ python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello
 #    -> hello.exe (PE32+, Win32 console/file I/O, no CRT, custom entry)
 #    copy hello.exe to a real Windows machine and run it there.
 
-# 2. stage the zip layout above into tok-0.1.0-windows-x86_64/
+# 2. stage the zip layout above into tok-0.2.0-windows-x86_64/
 #    (tokc.py, tokc.cmd wrapper, examples/, book/, wiki/, docs)
 
 # 3. zip + checksum
-zip -r tok-0.1.0-windows-x86_64.zip tok-0.1.0-windows-x86_64
-sha256sum tok-0.1.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
+zip -r tok-0.2.0-windows-x86_64.zip tok-0.2.0-windows-x86_64
+sha256sum tok-0.2.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
 ```
 
 ## winget
 
 `winget/Erinsahootie.Tok.yaml` is a **draft** singleton manifest:
-placeholder version `0.1.0`, placeholder download URL, and a
+version `0.2.0` (from `VERSION`), placeholder download URL, and a
 placeholder `InstallerSha256` clearly marked TODO. Before any
 submission to microsoft/winget-pkgs:
 

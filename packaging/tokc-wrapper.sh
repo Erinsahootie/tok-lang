@@ -16,8 +16,9 @@ fi
 target=riscv64; elf=0; opt=1; out=""; src=""; libs=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --version) exec "$native" --version ;;
     --target) target=$2; shift 2 ;;
-    --elf) elf=1; shift ;;
+    --elf|--exe) elf=1; shift ;;
     --no-opt) opt=0; shift ;;
     --link) libs="$libs -l$2"; shift 2 ;;
     -o) out=$2; shift 2 ;;

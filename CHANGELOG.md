@@ -1,5 +1,48 @@
 # Changelog
 
+Tok uses semantic versioning, bumped by stage/round: **patch**
+(0.2.x) for fixes, **minor** (0.x.0) for a feature stage,
+**major** (x.0.0) for breaking changes. The whole family
+(tok-lang, tok-tools, tok-native-ide, tok-web-ide) shares one
+version, recorded in each repo's `VERSION` file — the single
+source of truth packaging and `--version` output are checked
+against (`tests/run_version.py`).
+
+## 0.2.0 — 2026-12-15
+
+Feature stage: platforms, language growth, optimiser parity,
+seventh tool, IDE stage.
+
+- Targets: x86-64 Windows (PE32+ `.exe`, Win32 I/O, no CRT) and
+  x86-64 macOS (Mach-O, libSystem) in both compilers;
+  arm64 macOS in `tokc.py` only. All three are cross-assembled
+  and linked in the Linux sandbox and have **not yet run on real
+  Windows/a real Mac**. RISC-V and x86-64 Linux remain the
+  proven-by-running targets. Honest matrix in README/wiki/SPEC.
+- Modules: leading `use "file.tok"`, one namespace, include-once,
+  cycles are errors.
+- Error values: `!T` (`Ok(T)`/`Err(i64)`), context-typed
+  `ok(v)`/`err(code)`, `expr?` propagation, exhaustive
+  `match Ok/Err`, `tryreadfile`/`trywritefile`.
+- Floats: f64 literals/arithmetic/comparisons/printing, explicit
+  conversions, IEEE div-zero (inf/NaN, never a trap), extern ABI
+  per platform.
+- Self-hosted optimiser: inlining, peephole and register
+  allocation in `tokc.tok` (bench 0.383s -> 0.124s, parity with
+  `tokc.py`). Benchmarks vs clang -O2 in `bench/`: Tok wins
+  tokens on every program, clang still wins every race.
+- tokdiag: seventh AI tool (log -> tiny structured JSON);
+  MCP server now exposes 10 tools.
+- Native IDE stage: undo/redo ring, selection, X clipboard,
+  F12 go-to-definition (current file), tokpack-style packed AI
+  context; selftest 113 PASS. XWayland clipboard bridging to
+  real Wayland apps still needs on-box proof.
+- Versioning: `VERSION` file per repo, `--version` on tokc
+  (both compilers), every tool and tok-ide; packaging reads
+  `VERSION`; packages rebuilt at 0.2.0 with all of the above.
+- Packaging drafts for Windows (winget) and macOS (Homebrew);
+  placeholder URLs/checksums, nothing built or released there.
+
 ## 0.1.0 — 2026-12-15
 
 First packaged release. Easy-install packages for Debian/Ubuntu

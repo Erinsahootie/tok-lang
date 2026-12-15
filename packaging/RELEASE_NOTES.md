@@ -1,9 +1,22 @@
-# Tok v0.1.0 — first packaged release
+# Tok v0.2.0 — platforms, language growth, seventh tool
 
-> Note (added after 0.1.0, draft): Windows/macOS compiler targets
-> now exist as cross-built code, but the 0.1.0 packages below
-> predate them and were not rebuilt; see the drafts in
-> `packaging/windows/` and `packaging/macos/`.
+> New in this release pipeline: a Windows x86-64 zip and macOS
+> x86-64/arm64 tarballs, built and smoke-RUN on GitHub's Windows
+> and macOS runners as part of the release (tokc --version, tool
+> selftests, directory walking, compile+run hello). The Linux
+> packages below are the full family package; the Windows zip
+> omits tokproof (POSIX process model) and tok-ide (X11), the
+> macOS tarballs omit tok-ide. All binaries unsigned/ad-hoc
+> signed only - SmartScreen/Gatekeeper warnings apply, verify
+> against SHA256SUMS.
+
+What's new in 0.2.0: Windows x86-64 and macOS x86-64 targets
+(both compilers) and arm64 macOS (`tokc.py` only), modules
+(`use`), error values (`!T`/`ok`/`err`/`?`), f64 floats,
+self-hosted optimiser parity (inlining/peephole/regalloc),
+tokdiag as seventh tool (MCP now 10 tools), native IDE
+undo/selection/clipboard/F12, and family versioning from
+`VERSION` (`tokc --version`). Full history: `CHANGELOG.md`.
 
 Tok is a small programming language designed for an AI to write:
 fewest tokens, one way to do each thing, no undefined behaviour,
@@ -18,19 +31,21 @@ fixpoint byte-identical.
 
 Every package below installs all of it:
 
-- **`tokc`** — the compiler (structs, enums, exhaustive `match`,
-  `extern fn` C interop, arena mark/reset, defined wrapping
-  overflow, bounds/div-zero traps)
+- **`tokc`** — the compiler (modules, error values, f64 floats,
+  structs, enums, exhaustive `match`, `extern fn` C interop,
+  arena mark/reset, defined wrapping overflow, bounds/div-zero
+  traps; RISC-V + x86-64 Linux proven, Windows/macOS cross-built)
 - **`tokpack` / `tokindex` / `tokdigest`** — AI context tools
   written in Tok (pack a repo under a token budget, blast radius
   of a symbol, digest a log without dropping a distinct error)
-- **`tokpatch` / `tokproof` / `tokbrief`** — AI work tools
-  written in Tok (anchored all-or-nothing patches that refuse on
-  drift, proof receipts tying a test run to its exact tree, repo
-  briefs — llms.txt/AGENTS.md — inside a token budget)
+- **`tokpatch` / `tokproof` / `tokbrief` / `tokdiag`** — AI work
+  tools written in Tok (anchored all-or-nothing patches that
+  refuse on drift, proof receipts tying a test run to its exact
+  tree, repo briefs inside a token budget, logs to tiny JSON)
 - **`tok-mcp`** — MCP server exposing the tools and compiler to
-  other AIs (9 tools: tokpack, tokindex, tokdigest, tokpatch,
-  tokproof, tokbrief, tok_compile, tok_run, tok_reference)
+  other AIs (10 tools: tokpack, tokindex, tokdigest, tokpatch,
+  tokproof, tokbrief, tokdiag, tok_compile, tok_run,
+  tok_reference)
 - **`tok-ide`** — native IDE written in Tok (X11/XWayland)
 - **Web IDE** — static files at `/usr/share/tok/web-ide/index.html`
 - Examples, SPEC.md, both books (Programming in Tok; Tok for AI),
@@ -41,36 +56,69 @@ Every package below installs all of it:
 Debian / Ubuntu:
 
 ```sh
-sudo apt install ./tok_0.1.0-1_amd64.deb
+sudo apt install ./tok_0.2.0-1_amd64.deb
 ```
 
 Fedora / RHEL:
 
 ```sh
-sudo dnf install ./tok-0.1.0-1.x86_64.rpm
+sudo dnf install ./tok-0.2.0-1.x86_64.rpm
 ```
 
 openSUSE / SUSE:
 
 ```sh
-sudo zypper install --allow-unsigned-rpm ./tok-0.1.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./tok-0.2.0-1.x86_64.rpm
 ```
 
 Arch Linux:
 
 ```sh
-sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./tok-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 Any x86-64 Linux (binary tarball, native self-hosted tokc):
 
 ```sh
-tar xzf tok-0.1.0-x86_64-linux.tar.gz
-cd tok-0.1.0-x86_64-linux && sudo ./install.sh   # or PREFIX=$HOME/.local
+tar xzf tok-0.2.0-x86_64-linux.tar.gz
+cd tok-0.2.0-x86_64-linux && sudo ./install.sh   # or PREFIX=$HOME/.local
 ```
 
-Source: `tok-0.1.0.tar.gz` (whole family; `packaging/build-packages.sh`
+Source: `tok-0.2.0.tar.gz` (whole family; `packaging/build-packages.sh`
 rebuilds every package from it).
+
+Windows x86-64 (zip, unsigned - SmartScreen may warn; "More info"
+-> "Run anyway" if you trust it, and check `SHA256SUMS`):
+
+```powershell
+Expand-Archive tok-0.2.0-windows-x86_64.zip
+cd tok-0.2.0-windows-x86_64
+.\tokc.exe --version
+.\tokpack.exe examples --budget 2000 --query hello
+```
+
+The zip has native `tokc.exe` + tokpack/tokindex/tokdigest/
+tokpatch/tokbrief/tokdiag `.exe`s, `tokc.py`, web IDE, examples
+and books. Not in it: `tokproof` (POSIX process model; Windows
+port pending) and `tok-ide` (X11). Assembling Tok output needs
+clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
+
+macOS (tarball per arch, ad-hoc signed, NOT notarised -
+Gatekeeper quarantines downloads: right-click -> Open once, or
+`xattr -dr com.apple.quarantine tok-0.2.0-macos-<arch>`):
+
+```sh
+tar xzf tok-0.2.0-macos-arm64.tar.gz   # or -x86_64 for Intel
+cd tok-0.2.0-macos-arm64
+./bin/tokc --version
+./bin/tokc examples/hello.tok --target arm64-macos -o hello.s
+clang hello.s -o hello && ./hello
+```
+
+All seven tools are in the macOS tarballs; `tok-ide` (X11) is
+not. The arm64 `tokc` binary cannot itself emit arm64 yet
+(`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
+`--target arm64-macos`).
 
 Verify downloads against `SHA256SUMS`:
 `sha256sum -c SHA256SUMS`
@@ -93,7 +141,7 @@ tok-ide                # native IDE (needs a display)
 `sudo apt remove tok` / `sudo dnf remove tok` /
 `sudo zypper remove tok` / `sudo pacman -R tok`.
 Binary tarball: remove `tokc tokc-native tokpack tokindex
-tokdigest tokpatch tokproof tokbrief tok-ide tok-mcp` from
+tokdigest tokpatch tokproof tokbrief tokdiag tok-ide tok-mcp` from
 `$PREFIX/bin` and
 `$PREFIX/share/tok`, `$PREFIX/share/doc/tok`.
 

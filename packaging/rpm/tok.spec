@@ -1,6 +1,6 @@
 # tok.spec - one spec for Fedora/RHEL and openSUSE/SUSE.
 # Build from the family source tarball:
-#   rpmbuild -ta tok-0.1.0.tar.gz
+#   rpmbuild -ta tok-<version>.tar.gz  (version from VERSION)
 # (spec lives at packaging/rpm/tok.spec inside the tarball; or copy
 # it to ~/rpmbuild/SPECS and the tarball to ~/rpmbuild/SOURCES,
 # then rpmbuild -ba ~/rpmbuild/SPECS/tok.spec)
@@ -12,7 +12,8 @@
 #   package is libX11-devel there too. zypper honours Recommends
 #   unless --no-recommends. %license supported by both (rpm>=4.11).
 Name:           tok
-Version:        0.1.0
+# Keep in sync with VERSION (tests/run_version.py checks).
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Tok - compiler, AI tools, MCP server and IDEs
 License:        MIT
@@ -33,8 +34,8 @@ fewest tokens, one way to do each thing, no undefined behaviour,
 effects in the signature, and assembly you can predict and verify.
 This package installs the whole Tok family: the tokc compiler
 (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest/
-tokpatch/tokproof/tokbrief (AI tools written in Tok), the
-tok-mcp MCP server (9 tools), the native Tok IDE (X11) and
+tokpatch/tokproof/tokbrief/tokdiag (AI tools in Tok), the
+tok-mcp MCP server (10 tools), the native Tok IDE (X11) and
 the web IDE as static files, plus
 examples, the language spec and both books (for humans and AI).
 
@@ -48,6 +49,7 @@ python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o tokdigest
 python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o tokpatch
 python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o tokproof
 python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o tokbrief
+python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o tokdiag
 python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
     --link X11 -o tok-ide
 
@@ -59,8 +61,11 @@ install -D -m 0755 tokdigest.elf %{buildroot}%{_bindir}/tokdigest
 install -D -m 0755 tokpatch.elf %{buildroot}%{_bindir}/tokpatch
 install -D -m 0755 tokproof.elf %{buildroot}%{_bindir}/tokproof
 install -D -m 0755 tokbrief.elf %{buildroot}%{_bindir}/tokbrief
+%{_bindir}/tokdiag
+install -D -m 0755 tokdiag.elf %{buildroot}%{_bindir}/tokdiag
 install -D -m 0755 tok-ide.elf %{buildroot}%{_bindir}/tok-ide
 install -D -m 0755 packaging/tok-mcp.sh %{buildroot}%{_bindir}/tok-mcp
+install -D -m 0644 VERSION %{buildroot}%{_datadir}/tok/VERSION
 install -D -m 0644 tokc.py %{buildroot}%{_datadir}/tok/tokc.py
 install -D -m 0644 tokc.tok %{buildroot}%{_datadir}/tok/tokc.tok
 install -D -m 0644 book/Tok-for-AI.md \
@@ -69,7 +74,8 @@ install -D -m 0644 tok-tools/mcp/tok_mcp_server.py \
     %{buildroot}%{_datadir}/tok/mcp/tok_mcp_server.py
 install -D -m 0644 tok-web-ide/index.html \
     %{buildroot}%{_datadir}/tok/web-ide/index.html
-install -D -m 0644 packaging/tokc.1 %{buildroot}%{_mandir}/man1/tokc.1
+mkdir -p %{buildroot}%{_mandir}/man1
+sed "s/@VERSION@/%{version}/g" packaging/tokc.1 > %{buildroot}%{_mandir}/man1/tokc.1
 mkdir -p %{buildroot}%{_docdir}/tok/examples \
          %{buildroot}%{_docdir}/tok/book \
          %{buildroot}%{_datadir}/tok/tools
@@ -77,12 +83,14 @@ cp examples/*.tok %{buildroot}%{_docdir}/tok/examples/
 cp book/*.md %{buildroot}%{_docdir}/tok/book/
 cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
     tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
+    tok-tools/diag.tok \
     %{buildroot}%{_datadir}/tok/tools/
 cp tok-native-ide/ide.tok %{buildroot}%{_datadir}/tok/
 cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
     tok-tools/tokindex.md tok-tools/tokdigest.md \
     tok-tools/tokpatch.md tok-tools/tokproof.md \
-    tok-tools/tokbrief.md %{buildroot}%{_docdir}/tok/
+    tok-tools/tokbrief.md tok-tools/tokdiag.md \
+    %{buildroot}%{_docdir}/tok/
 
 %check
 ./tokpack.elf --selftest
@@ -91,6 +99,7 @@ cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
 ./tokpatch.elf --selftest
 ./tokproof.elf --selftest
 ./tokbrief.elf --selftest
+./tokdiag.elf --selftest
 ./tok-ide.elf --selftest
 
 %files
@@ -109,6 +118,11 @@ cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
 %{_mandir}/man1/tokc.1*
 
 %changelog
+* Tue Dec 15 2026 Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com> - 0.2.0-1
+- Feature stage: Windows/macOS cross-build targets (not yet run
+  on real hardware), modules, error values, f64 floats,
+  self-hosted optimiser parity, tokdiag (seven tools, MCP
+  10 tools), native IDE stage, family versioning from VERSION.
 * Mon Dec 15 2026 Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com> - 0.1.0-1
 - First packaged release: whole Tok family (compiler, tools,
   MCP server, native + web IDEs, examples, spec, books, man page).

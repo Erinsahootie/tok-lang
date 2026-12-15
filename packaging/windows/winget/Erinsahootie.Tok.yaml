@@ -1,14 +1,13 @@
 # DRAFT winget manifest for Tok — NOT submitted, NOT installable yet.
-# Placeholder version, placeholder URL, placeholder SHA256 (TODO).
-# The dist/ 0.1.0 packages predate Windows/macOS support and were not
-# rebuilt; no Windows zip exists yet, and the x86_64-windows target
+# Version matches ../../VERSION; placeholder URL + SHA256 (TODO).
+# No Windows zip exists yet, and the x86_64-windows target
 # has not yet run on real Windows. Before submitting to
 # microsoft/winget-pkgs: publish a real zip, fill in the real URL +
 # SHA256, convert to the multi-file manifest layout winget-pkgs
 # requires (e.g. via wingetcreate), `winget validate`, and test
 # `winget install --manifest` on a real Windows machine.
 PackageIdentifier: Erinsahootie.Tok
-PackageVersion: 0.1.0 # TODO placeholder — set to the real release version
+PackageVersion: 0.2.0 # keep in sync with ../../VERSION
 PackageLocale: en-US
 Publisher: Erin
 PublisherUrl: https://github.com/Erinsahootie
@@ -33,14 +32,14 @@ Installers:
   - Architecture: x64
     InstallerType: zip
     # TODO placeholder URL — replace with the real release asset URL.
-    InstallerUrl: https://github.com/Erinsahootie/tok-lang/releases/download/v0.1.0/tok-0.1.0-windows-x86_64.zip
+    InstallerUrl: https://github.com/Erinsahootie/tok-lang/releases/download/v0.2.0/tok-0.2.0-windows-x86_64.zip
     # TODO placeholder SHA256 — replace with the real zip checksum.
     # All-zeroes on purpose so this draft can never pass validation
     # or install by accident.
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     NestedInstallerType: portable
     NestedInstallerFiles:
-      - RelativeFilePath: tok-0.1.0-windows-x86_64\tokc.cmd
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokc.cmd
         PortableCommandAlias: tokc
     # TODO: declare the Python 3 dependency (or bundle a native
     # tokc.exe later) and decide on code signing — unsigned

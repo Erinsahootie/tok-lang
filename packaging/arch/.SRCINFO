@@ -1,6 +1,6 @@
 pkgbase = tok
 	pkgdesc = Tok - compiler, AI tools, MCP server and IDEs (language designed for AI authors)
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/Erinsahootie/tok-lang
 	arch = x86_64
@@ -12,7 +12,7 @@ pkgbase = tok
 	depends = curl
 	optdepends = clang: assemble+link executables with tokc --elf
 	optdepends = lld: link RISC-V executables with tokc --elf
-	source = tok-0.1.0.tar.gz::https://github.com/Erinsahootie/tok-lang/releases/download/v0.1.0/tok-0.1.0.tar.gz
+	source = tok-0.2.0.tar.gz::https://github.com/Erinsahootie/tok-lang/releases/download/v0.2.0/tok-0.2.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = tok

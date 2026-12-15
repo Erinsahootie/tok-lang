@@ -41,6 +41,17 @@ welcome; these rules keep it Tok.
   python3 tests/run_selfhost.py   # bootstrap fixpoint + self-hosted compiler
   ```
 
+## Versioning
+
+Semantic versioning, bumped by stage/round: **patch** for fixes,
+**minor** for a feature stage, **major** for breaking changes.
+One version for the whole family (tok-lang, tok-tools,
+tok-native-ide, tok-web-ide), recorded in each repo's `VERSION`
+file — the single source of truth. A release stage bumps every
+`VERSION`, adds a `CHANGELOG.md` entry, and updates the embedded
+`--version` strings; `tests/run_version.py` fails if any of them
+disagree, and packaging reads `VERSION` rather than hardcoding.
+
 ## Roadmap order
 
 Structs + `match`, then error values, then `extern fn` C
