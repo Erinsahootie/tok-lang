@@ -1,0 +1,89 @@
+.TH TOKC 1 "December 2026" "tok 0.1.0" "User Commands"
+.SH NAME
+tokc \- compiler for Tok, a small language designed for AI authors
+.SH SYNOPSIS
+.B tokc
+.I prog.tok
+[\fB\-\-target\fR riscv64|x86_64] [\fB\-\-elf\fR] [\fB\-\-no\-opt\fR]
+[\fB\-\-link\fR \fIlib\fR]... [\fB\-o\fR \fIout\fR]
+.SH DESCRIPTION
+.B tokc
+compiles one Tok source file to assembly with the source line above
+each block it produced, so you can always verify what you got.
+The same source compiles to RISC-V (RV64IM) assembly, which runs
+in the risky emulator, and to x86-64 assembly (GAS Intel syntax),
+which runs natively on Linux.
+.PP
+Tok is a small language designed for an AI to write: fewest tokens,
+one way to do each thing, no undefined behaviour, effects in the
+signature (\fB!io\fR), explicit conversions only, slices that carry
+their length, and arena allocation. The language spec and both
+books (for humans and for AI) are in /usr/share/doc/tok; examples
+are in /usr/share/doc/tok/examples; the self-hosted compiler
+source is /usr/share/tok/tokc.tok.
+.SH OPTIONS
+.TP
+.BI \-\-target " riscv64|x86_64"
+Target architecture. Default is riscv64.
+.TP
+.B \-\-elf
+Also assemble and link an executable (\fIout\fR.elf). Needs clang
+plus ld (x86-64) or clang plus ld.lld (RISC-V). Assembly-only mode
+needs neither.
+.TP
+.B \-\-no\-opt
+Naive reference mapping instead of the optimised output; useful for
+comparison. Defined behaviour is identical either way.
+.TP
+.BI \-\-link " lib"
+Link against a C library (repeatable) for programs using
+.B extern fn
+C interop.
+.TP
+.BI \-o " out"
+Output base name; writes \fIout\fR.s and, with \fB\-\-elf\fR,
+\fIout\fR.elf. Default is the source name without extension.
+.SH EXAMPLES
+Compile and run natively:
+.PP
+.nf
+tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --elf -o hello
+./hello.elf
+.fi
+.PP
+Read the RISC-V assembly:
+.PP
+.nf
+tokc /usr/share/doc/tok/examples/fib.tok
+.fi
+.SH FILES
+.TP
+.I /usr/share/doc/tok/examples/
+Example programs (hello, fib, fizzbuzz, primes, strings, structs,
+bench).
+.TP
+.I /usr/share/tok/tokc.tok
+The self-hosted compiler, written in Tok.
+.TP
+.I /usr/share/doc/tok/SPEC.md
+Language specification.
+.SH THE TOK FAMILY
+The tok package also installs
+.BR tokpack (1)-style
+context packing for AI readers,
+.B tokindex
+(codebase def/refs/callers/blast radius),
+.B tokdigest
+(log digester),
+.B tok-mcp
+(MCP server for other AIs),
+.B tok-ide
+(native IDE written in Tok), and the web IDE at
+.I /usr/share/tok/web-ide/index.html.
+.SH SEE ALSO
+.BR clang (1),
+.BR ld (1)
+.PP
+Project home: https://github.com/Erinsahootie/tok-lang
+.SH LICENSE
+MIT.

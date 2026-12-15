@@ -1,0 +1,63 @@
+# Maintainer: Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>
+pkgname=tok
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Tok - compiler, AI tools, MCP server and IDEs (language designed for AI authors)"
+arch=('x86_64')
+url="https://github.com/Erinsahootie/tok-lang"
+license=('MIT')
+depends=('python' 'glibc' 'libx11' 'curl')
+makedepends=('clang')
+optdepends=('clang: assemble+link executables with tokc --elf'
+            'lld: link RISC-V executables with tokc --elf')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Erinsahootie/tok-lang/releases/download/v$pkgver/tok-$pkgver.tar.gz")
+# Filled from the release SHA256SUMS; SKIP until the v0.1.0 release
+# assets exist (build-packages.sh prints the source tarball hash).
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python3 tokc.py tok-tools/pack.tok --target x86_64 --elf -o tokpack
+  python3 tokc.py tok-tools/index.tok --target x86_64 --elf -o tokindex
+  python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o tokdigest
+  python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
+    --link X11 -o tok-ide
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  ./tokpack.elf --selftest
+  ./tokindex.elf --selftest
+  ./tokdigest.elf --selftest
+  ./tok-ide.elf --selftest
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 tokc.py "$pkgdir/usr/bin/tokc"
+  install -Dm755 tokpack.elf "$pkgdir/usr/bin/tokpack"
+  install -Dm755 tokindex.elf "$pkgdir/usr/bin/tokindex"
+  install -Dm755 tokdigest.elf "$pkgdir/usr/bin/tokdigest"
+  install -Dm755 tok-ide.elf "$pkgdir/usr/bin/tok-ide"
+  install -Dm755 packaging/tok-mcp.sh "$pkgdir/usr/bin/tok-mcp"
+  install -Dm644 tokc.py "$pkgdir/usr/share/tok/tokc.py"
+  install -Dm644 tokc.tok "$pkgdir/usr/share/tok/tokc.tok"
+  install -Dm644 book/Tok-for-AI.md "$pkgdir/usr/share/tok/book/Tok-for-AI.md"
+  install -Dm644 tok-tools/mcp/tok_mcp_server.py \
+    "$pkgdir/usr/share/tok/mcp/tok_mcp_server.py"
+  install -Dm644 tok-web-ide/index.html \
+    "$pkgdir/usr/share/tok/web-ide/index.html"
+  install -Dm644 packaging/tokc.1 "$pkgdir/usr/share/man/man1/tokc.1"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  mkdir -p "$pkgdir/usr/share/doc/$pkgname/examples" \
+           "$pkgdir/usr/share/doc/$pkgname/book" \
+           "$pkgdir/usr/share/tok/tools"
+  cp examples/*.tok "$pkgdir/usr/share/doc/$pkgname/examples/"
+  cp book/*.md "$pkgdir/usr/share/doc/$pkgname/book/"
+  cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
+    "$pkgdir/usr/share/tok/tools/"
+  cp tok-native-ide/ide.tok "$pkgdir/usr/share/tok/"
+  cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
+    tok-tools/tokindex.md tok-tools/tokdigest.md \
+    "$pkgdir/usr/share/doc/$pkgname/"
+}

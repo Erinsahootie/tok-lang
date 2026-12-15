@@ -1,0 +1,70 @@
+# Tok packaging
+
+One `tok` package, whole family: `tokc` compiler,
+`tokpack`/`tokindex`/`tokdigest`, `tok-mcp` MCP server,
+native `tok-ide` (X11), web IDE static files
+(`/usr/share/tok/web-ide`), examples, spec, both books, man page.
+
+## Build everything
+
+Needs sibling checkouts `../tok-tools`, `../tok-native-ide`,
+`../tok-web-ide` (or the family source tarball, which vendors
+them), Python 3, clang, libX11 headers/runtime for the IDE link.
+
+```sh
+packaging/build-packages.sh          # version defaults to 0.1.0
+ls dist/
+```
+
+Produces in `dist/`:
+
+| Artifact | For |
+|---|---|
+| `tok_0.1.0-1_amd64.deb` | Debian / Ubuntu |
+| `tok-0.1.0-1.x86_64.rpm` | Fedora / RHEL, openSUSE / SUSE |
+| `tok-0.1.0-1-x86_64.pkg.tar.zst` | Arch Linux |
+| `tok-0.1.0.tar.gz` | source (whole family) |
+| `tok-0.1.0-x86_64-linux.tar.gz` | binary tarball + `install.sh` |
+| `SHA256SUMS` | checksums for all of the above |
+
+deb/rpm/arch come from one nfpm config (`nfpm.yaml`); the build
+script compiles the native family binaries from Tok sources,
+stages the installed tree, and runs each binary's `--selftest`
+before packaging. If `nfpm` is not on PATH it is pip-installed
+into a scratch dir (PyPI wheel = static Go binary).
+
+Native definitions, for building without nfpm or for distro
+submission: `debian/` (copy to `./debian`, `dpkg-buildpackage`),
+`rpm/tok.spec` (one spec, Fedora + openSUSE notes inside),
+`arch/PKGBUILD` + `.SRCINFO` (AUR-style; fill `sha256sums` from
+the release SHA256SUMS once assets exist).
+
+## Install / uninstall
+
+See `RELEASE_NOTES.md` for exact per-distro commands. Short form:
+
+```sh
+sudo apt install ./tok_0.1.0-1_amd64.deb          # Debian/Ubuntu
+sudo dnf install ./tok-0.1.0-1.x86_64.rpm         # Fedora/RHEL
+sudo zypper install --allow-unsigned-rpm ./tok-0.1.0-1.x86_64.rpm
+sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst   # Arch
+tar xzf tok-0.1.0-x86_64-linux.tar.gz && cd tok-0.1.0-x86_64-linux \
+  && sudo ./install.sh                            # anywhere x86-64
+```
+
+Dependencies (declared): python3, libX11, curl; clang + lld
+recommended for `tokc --elf`. Uninstall with your package
+manager's remove command (`apt remove tok`, etc.).
+
+Native binaries make distro packages x86-64 only. The source
+tarball is architecture-independent (tokc.py runs anywhere
+Python 3 does; tools/IDE compile from Tok sources).
+
+## Releasing
+
+`.github/workflows/release.yml`: push a `v*` tag to tok-lang and
+Actions checks out the four family repos, builds all packages,
+verifies real installs on Ubuntu/Fedora/openSUSE/Arch containers,
+then creates the GitHub Release with assets + SHA256SUMS using
+`RELEASE_NOTES.md`. `workflow_dispatch` builds and verifies
+without releasing. Packages are unsigned for now.

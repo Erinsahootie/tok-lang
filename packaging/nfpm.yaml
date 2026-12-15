@@ -1,0 +1,71 @@
+# nfpm config: one definition -> .deb (Debian/Ubuntu), .rpm
+# (Fedora/RHEL/openSUSE/SUSE) and Arch .pkg.tar.zst.
+# Build via packaging/build-packages.sh: it compiles the family
+# (compiler, tools, native IDE) and stages packaging/.stage first.
+#
+# Scope: ONE `tok` package with the whole family -
+#   tokc          compiler (Python; RISC-V + x86-64 assembly)
+#   tokpack       context packer for AI readers (native, in Tok)
+#   tokindex      codebase indexer (native, in Tok)
+#   tokdigest     log digester (native, in Tok)
+#   tok-mcp       MCP server exposing the tools to other AIs
+#   tok-ide       native IDE written in Tok (X11/XWayland)
+#   web IDE       static files in /usr/share/tok/web-ide
+#   examples, spec, both books, man page
+# Native binaries make the package x86-64 only; the source
+# tarball is architecture-independent.
+name: "tok"
+arch: "amd64"
+platform: "linux"
+version: "0.1.0"
+release: "1"
+section: "devel"
+priority: "optional"
+maintainer: "Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>"
+description: |
+  Tok is a small programming language designed for an AI to write:
+  fewest tokens, one way to do each thing, no undefined behaviour,
+  effects in the signature, and assembly you can predict and verify.
+  This package installs the whole Tok family: the tokc compiler
+  (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest (AI
+  context tools written in Tok), the tok-mcp MCP server, the
+  native Tok IDE (X11) and the web IDE as static files, plus
+  examples, the language spec and both books (for humans and AI).
+vendor: "Erinsahootie"
+homepage: "https://github.com/Erinsahootie/tok-lang"
+license: "MIT"
+depends:
+  - python3
+recommends:
+  - clang
+  - lld
+contents:
+  - src: ./packaging/.stage/usr
+    dst: /usr
+    type: tree
+changelog: ./packaging/changelog.yml
+overrides:
+  deb:
+    depends:
+      - python3
+      - libc6
+      - libx11-6
+      - curl
+    recommends:
+      - clang
+      - lld
+  rpm:
+    depends:
+      - python3
+      - glibc
+      - libX11
+      - curl
+    recommends:
+      - clang
+      - lld
+  archlinux:
+    depends:
+      - python
+      - glibc
+      - libx11
+      - curl

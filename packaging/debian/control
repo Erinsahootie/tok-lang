@@ -1,0 +1,23 @@
+Source: tok
+Section: devel
+Priority: optional
+Maintainer: Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), python3, clang, libx11-dev
+Standards-Version: 4.6.2
+Homepage: https://github.com/Erinsahootie/tok-lang
+Vcs-Git: https://github.com/Erinsahootie/tok-lang.git
+Vcs-Browser: https://github.com/Erinsahootie/tok-lang
+
+Package: tok
+Architecture: amd64
+Depends: python3, libc6, libx11-6, curl, ${misc:Depends}
+Recommends: clang, lld
+Description: Tok - compiler, AI tools, MCP server and IDEs
+ Tok is a small programming language designed for an AI to write:
+ fewest tokens, one way to do each thing, no undefined behaviour,
+ effects in the signature, and assembly you can predict and verify.
+ This package installs the whole Tok family: the tokc compiler
+ (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest (AI
+ context tools written in Tok), the tok-mcp MCP server, the
+ native Tok IDE (X11) and the web IDE as static files, plus
+ examples, the language spec and both books (for humans and AI).

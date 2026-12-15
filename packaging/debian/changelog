@@ -1,0 +1,12 @@
+tok (0.1.0-1) unstable; urgency=medium
+
+  * First packaged release.
+  * tokc compiler (Python) for RISC-V and x86-64 assembly, with
+    --elf assemble+link via clang/ld.
+  * Structs, enums and exhaustive match; extern fn C interop;
+    arena mark/reset; defined wrapping overflow, bounds and
+    div-zero traps, no undefined behaviour.
+  * Self-hosted compiler source, examples, spec, both books
+    (Programming in Tok; Tok for AI) and man page included.
+
+ -- Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>  Mon, 15 Dec 2026 00:58:00 -0700

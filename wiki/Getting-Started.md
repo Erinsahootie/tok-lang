@@ -1,6 +1,24 @@
 # Getting Started
 
-## What you need
+## Easiest: install the package
+
+One `tok` package installs the whole family (compiler, tokpack/
+tokindex/tokdigest, MCP server, native IDE, web IDE). Download
+from [GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases),
+check `SHA256SUMS`, then:
+
+```sh
+sudo apt install ./tok_0.1.0-1_amd64.deb          # Debian/Ubuntu
+sudo dnf install ./tok-0.1.0-1.x86_64.rpm         # Fedora/RHEL
+sudo zypper install --allow-unsigned-rpm ./tok-0.1.0-1.x86_64.rpm  # openSUSE/SUSE
+sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst   # Arch
+tar xzf tok-0.1.0-x86_64-linux.tar.gz && cd tok-0.1.0-x86_64-linux && sudo ./install.sh
+```
+
+Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --elf -o hello && ./hello.elf`.
+The rest of this page is the from-source route.
+
+## What you need (from source)
 
 - **Python 3** — runs the compiler, `tokc.py`. No other Python
   dependencies.

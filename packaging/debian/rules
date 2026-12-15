@@ -1,0 +1,43 @@
+#!/usr/bin/make -f
+# Native Debian build from the family source tarball: copy
+# packaging/debian to ./debian, then `dpkg-buildpackage -us -uc -b`.
+# Needs clang + libx11-dev to compile the native family binaries.
+export DH_VERBOSE = 1
+%:
+	dh $@
+
+override_dh_auto_build:
+	python3 tokc.py tok-tools/pack.tok --target x86_64 --elf -o /tmp/tokpack
+	python3 tokc.py tok-tools/index.tok --target x86_64 --elf -o /tmp/tokindex
+	python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o /tmp/tokdigest
+	python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
+		--link X11 -o /tmp/tok-ide
+
+override_dh_auto_install:
+	install -D -m 0755 tokc.py debian/tok/usr/bin/tokc
+	install -D -m 0755 /tmp/tokpack.elf debian/tok/usr/bin/tokpack
+	install -D -m 0755 /tmp/tokindex.elf debian/tok/usr/bin/tokindex
+	install -D -m 0755 /tmp/tokdigest.elf debian/tok/usr/bin/tokdigest
+	install -D -m 0755 /tmp/tok-ide.elf debian/tok/usr/bin/tok-ide
+	install -D -m 0755 packaging/tok-mcp.sh debian/tok/usr/bin/tok-mcp
+	install -D -m 0644 tokc.py debian/tok/usr/share/tok/tokc.py
+	install -D -m 0644 tokc.tok debian/tok/usr/share/tok/tokc.tok
+	install -D -m 0644 book/Tok-for-AI.md \
+		debian/tok/usr/share/tok/book/Tok-for-AI.md
+	install -D -m 0644 tok-tools/mcp/tok_mcp_server.py \
+		debian/tok/usr/share/tok/mcp/tok_mcp_server.py
+	install -D -m 0644 tok-web-ide/index.html \
+		debian/tok/usr/share/tok/web-ide/index.html
+	install -D -m 0644 packaging/tokc.1 \
+		debian/tok/usr/share/man/man1/tokc.1
+	mkdir -p debian/tok/usr/share/doc/tok/examples \
+		debian/tok/usr/share/doc/tok/book \
+		debian/tok/usr/share/tok/tools
+	cp examples/*.tok debian/tok/usr/share/doc/tok/examples/
+	cp book/*.md debian/tok/usr/share/doc/tok/book/
+	cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
+		debian/tok/usr/share/tok/tools/
+	cp tok-native-ide/ide.tok debian/tok/usr/share/tok/
+	cp README.md SPEC.md CHANGELOG.md LICENSE \
+		tok-tools/tokpack.md tok-tools/tokindex.md \
+		tok-tools/tokdigest.md debian/tok/usr/share/doc/tok/

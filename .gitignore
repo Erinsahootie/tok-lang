@@ -5,3 +5,5 @@ __pycache__/
 *.elf
 A.elf
 B.elf
+dist/
+packaging/.stage/

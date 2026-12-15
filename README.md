@@ -15,6 +15,30 @@ optimised for an AI reader generating Tok code. Shorter wiki
 pages live in [`wiki/`](wiki/Home.md) (also published on the
 GitHub wiki).
 
+## Install (packages)
+
+One `tok` package installs the whole family: `tokc` compiler,
+`tokpack`/`tokindex`/`tokdigest`, the `tok-mcp` MCP server, the
+native `tok-ide`, and the web IDE as static files
+(`/usr/share/tok/web-ide/index.html`), plus examples, spec and
+books. Grab the file for your distro from the
+[GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases)
+page, verify it against `SHA256SUMS`, then:
+
+```sh
+sudo apt install ./tok_0.1.0-1_amd64.deb          # Debian/Ubuntu
+sudo dnf install ./tok-0.1.0-1.x86_64.rpm         # Fedora/RHEL
+sudo zypper install --allow-unsigned-rpm ./tok-0.1.0-1.x86_64.rpm  # openSUSE/SUSE
+sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst   # Arch
+# any x86-64 Linux:
+tar xzf tok-0.1.0-x86_64-linux.tar.gz && cd tok-0.1.0-x86_64-linux && sudo ./install.sh
+```
+
+Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --elf -o hello && ./hello.elf`.
+Uninstall with `apt remove tok` / `dnf remove tok` /
+`zypper remove tok` / `pacman -R tok`. Packaging sources and
+build script: [`packaging/`](packaging/README.md).
+
 ## Requirements
 
 - Python 3 (runs `tokc.py`; no other dependencies)
