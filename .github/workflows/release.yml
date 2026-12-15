@@ -75,6 +75,7 @@ jobs:
           tokpack --selftest && tokindex --selftest
           tokdigest --selftest && tokpatch --selftest
           tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokjanitor --selftest && tokloop --selftest && tokweb --selftest
           tokc --version && tokpack --version && tokdiag --version
           tok-ide --selftest
 
@@ -93,6 +94,7 @@ jobs:
           tokpack --selftest && tokindex --selftest
           tokdigest --selftest && tokpatch --selftest
           tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokjanitor --selftest && tokloop --selftest && tokweb --selftest
           tokc --version && tokpack --version && tokdiag --version
           tok-ide --selftest
 
@@ -121,6 +123,7 @@ jobs:
           tokpack --selftest && tokindex --selftest
           tokdigest --selftest && tokpatch --selftest
           tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokjanitor --selftest && tokloop --selftest && tokweb --selftest
           tokc --version && tokpack --version && tokdiag --version
           tok-ide --selftest
 
@@ -140,6 +143,7 @@ jobs:
           tokpack --selftest && tokindex --selftest
           tokdigest --selftest && tokpatch --selftest
           tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokjanitor --selftest && tokloop --selftest && tokweb --selftest
           tokc --version && tokpack --version && tokdiag --version
           tok-ide --selftest
 
@@ -181,7 +185,7 @@ jobs:
           python -m zipfile -e "dist/tok-$version-windows-x86_64.zip" smoke
           cd "smoke/tok-$version-windows-x86_64"
           ./tokc.exe --version | grep -F "$version"
-          for t in tokpack tokindex tokdigest tokpatch tokbrief tokdiag; do
+          for t in tokpack tokindex tokdigest tokpatch tokbrief tokdiag tokjanitor tokloop tokweb; do
             ./$t.exe --version
             ./$t.exe --selftest
           done
@@ -241,7 +245,7 @@ jobs:
           tar xzf "dist/tok-$version-macos-${{ matrix.arch }}.tar.gz" -C smoke
           cd "smoke/tok-$version-macos-${{ matrix.arch }}"
           ./bin/tokc --version | grep -F "$version"
-          for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do
+          for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb; do
             ./bin/$t --version
             # On failure, rerun under lldb for a backtrace, then
             # still fail the job (smoke is not weakened).
