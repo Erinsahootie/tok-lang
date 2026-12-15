@@ -42,7 +42,7 @@ fewest tokens, one way to do each thing, no undefined behaviour,
 effects in the signature, and assembly you can predict and verify.
 This package installs the whole Tok family: the tokc compiler
 (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest/
-tokpatch/tokproof/tokbrief/tokdiag/tokjanitor (AI tools in Tok), the
+tokpatch/tokproof/tokbrief/tokdiag/tokjanitor/tokloop/tokweb (AI tools in Tok), the
 tok-mcp MCP server (10 tools), the native Tok IDE (X11) and
 the web IDE as static files, plus
 examples, the language spec and both books (for humans and AI).
@@ -59,6 +59,8 @@ python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o tokproof
 python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o tokbrief
 python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o tokdiag
 python3 tokc.py tok-tools/janitor.tok --target x86_64 --elf -o tokjanitor
+python3 tokc.py tok-tools/loop.tok --target x86_64 --elf -o tokloop
+python3 tokc.py tok-tools/web.tok --target x86_64 --elf -o tokweb
 python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
     --link X11 -o tok-ide
 
@@ -72,6 +74,11 @@ install -D -m 0755 tokproof.elf %{buildroot}%{_bindir}/tokproof
 install -D -m 0755 tokbrief.elf %{buildroot}%{_bindir}/tokbrief
 install -D -m 0755 tokdiag.elf %{buildroot}%{_bindir}/tokdiag
 install -D -m 0755 tokjanitor.elf %{buildroot}%{_bindir}/tokjanitor
+%{_bindir}/tokloop
+%{_bindir}/tokweb
+install -D -m 0755 tokloop.elf %{buildroot}%{_bindir}/tokloop
+%{_bindir}/tokweb
+install -D -m 0755 tokweb.elf %{buildroot}%{_bindir}/tokweb
 install -D -m 0755 tok-ide.elf %{buildroot}%{_bindir}/tok-ide
 install -D -m 0755 packaging/tok-mcp.sh %{buildroot}%{_bindir}/tok-mcp
 install -D -m 0644 VERSION %{buildroot}%{_datadir}/tok/VERSION
@@ -92,14 +99,14 @@ cp examples/*.tok %{buildroot}%{_docdir}/tok/examples/
 cp book/*.md %{buildroot}%{_docdir}/tok/book/
 cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
     tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
-    tok-tools/diag.tok tok-tools/janitor.tok \
+    tok-tools/diag.tok tok-tools/janitor.tok tok-tools/loop.tok tok-tools/web.tok \
     %{buildroot}%{_datadir}/tok/tools/
 cp tok-native-ide/ide.tok %{buildroot}%{_datadir}/tok/
 cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
     tok-tools/tokindex.md tok-tools/tokdigest.md \
     tok-tools/tokpatch.md tok-tools/tokproof.md \
     tok-tools/tokbrief.md tok-tools/tokdiag.md \
-    tok-tools/tokjanitor.md tok-tools/FOR-AI.md \
+    tok-tools/tokjanitor.md tok-tools/tokloop.md tok-tools/tokweb.md tok-tools/tokweb.md tok-tools/FOR-AI.md \
     %{buildroot}%{_docdir}/tok/
 
 %check
@@ -111,6 +118,8 @@ cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
 ./tokbrief.elf --selftest
 ./tokdiag.elf --selftest
 ./tokjanitor.elf --selftest
+./tokloop.elf --selftest
+./tokweb.elf --selftest
 ./tok-ide.elf --selftest
 
 %files
@@ -125,6 +134,8 @@ cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
 %{_bindir}/tokbrief
 %{_bindir}/tokdiag
 %{_bindir}/tokjanitor
+%{_bindir}/tokloop
+%{_bindir}/tokweb
 %{_bindir}/tok-ide
 %{_bindir}/tok-mcp
 %{_datadir}/tok

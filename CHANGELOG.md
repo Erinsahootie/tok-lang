@@ -8,6 +8,21 @@ version, recorded in each repo's `VERSION` file — the single
 source of truth packaging and `--version` output are checked
 against (`tests/run_version.py`).
 
+## Unreleased
+
+- tokloop (ninth tok-tool: attempt ledger / loop breaker, STOP
+  receipt + exit 3 at 3 same-signature failures) and tokweb
+  (tenth: HTML -> clean markdown, 94% saved on synthetic article
+  fixture), both from the r/AI_Agents token-cost thread and
+  credited in tok-tools/tokloop.md + tokweb.md, added to all
+  packaging lists (Linux packages, Windows zip, macOS tarballs,
+  man page, release notes); Windows shim gains `time()`;
+  tokproof gains `--budget-tokens`/`--max-seconds` guard (exit 4).
+  MCP server now 13 tools, tool descriptions trimmed (definitions
+  resent every call: ~2,124 tokens for 11 tools -> ~1,957 for 13).
+  Workflow smoke lists still need tokjanitor+tokloop+tokweb added
+  via browser re-upload before CI smokes them.
+
 ## 0.2.0 — 2026-12-15
 
 Feature stage: platforms, language growth, optimiser parity,

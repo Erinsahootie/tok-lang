@@ -11,7 +11,8 @@
 # first real-Mac proof.
 #
 # Contents: bin/tokc + all eight tools (tokpack tokindex
-# tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor), tokc.py, web IDE
+# tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb),
+# tokc.py, web IDE
 # files, examples, books, wiki, docs, VERSION.
 # NOT included: tok-ide (X11; no macOS port). arm64 caveat: the
 # arm64 tokc binary is compiled from tokc.tok by tokc.py's arm64
@@ -51,7 +52,7 @@ stage="$work/tok-$version-macos-$arch"
 mkdir -p "$stage/bin" "$work/src"
 
 # offset-patched copies of the tool sources (see header)
-for s in pack index digest patch proof brief diag janitor; do
+for s in pack index digest patch proof brief diag janitor loop web; do
   sed -e 's/e + 18, ncopy/e + 20, ncopy/' \
       -e 's/reclen - 18/reclen - 20/' \
       -e 's/stat_field(st, 24, 4)/stat_field(st, 4, 4)/' \
@@ -103,6 +104,8 @@ build_bin "$work/src/proof.tok" tokproof
 build_bin "$work/src/brief.tok" tokbrief
 build_bin "$work/src/diag.tok" tokdiag
 build_bin "$work/src/janitor.tok" tokjanitor
+build_bin "$work/src/loop.tok" tokloop
+build_bin "$work/src/web.tok" tokweb
 # tok-ide: excluded (X11).
 
 cp tokc.py VERSION SPEC.md README.md LICENSE AGENTS.md llms.txt \
@@ -122,7 +125,7 @@ Verify the tarball against SHA256SUMS from the release page.
   clang hello.s -o hello && ./hello
   ./bin/tokpack . --budget 4000 --query "arena reset"
 
-Included: tokc + all eight tools, tokc.py, web IDE
+Included: tokc + all ten tools, tokc.py, web IDE
 (web-ide/index.html), examples, books. Not included: tok-ide
 (X11). Python 3 runs tokc.py; Xcode command-line tools provide
 clang for assembling --exe output.

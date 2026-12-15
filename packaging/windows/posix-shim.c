@@ -76,6 +76,7 @@ __declspec(dllimport) BOOL DeleteFileA(const char *);
 __declspec(dllimport) DWORD GetCurrentDirectoryA(DWORD, char *);
 __declspec(dllimport) DWORD GetEnvironmentVariableA(const char *, char *,
                                                     DWORD);
+__declspec(dllimport) void GetSystemTimeAsFileTime(FILETIME *);
 
 /* ---- tiny libc bits the tools import ---- */
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -205,6 +206,17 @@ char *getenv(const char *name) {
         name[3] == 'E' && !name[4])
         n = GetEnvironmentVariableA("USERPROFILE", buf, sizeof buf);
     return (n && n < sizeof buf) ? buf : NULL;
+}
+long long time(long long *t) {
+    /* tokloop first/last-seen stamps: FILETIME is 100ns ticks
+       since 1601; convert to Unix seconds. */
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long ticks =
+        ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    long long secs = (long long)(ticks / 10000000ULL) - 11644473600LL;
+    if (t) *t = secs;
+    return secs;
 }
 char *getcwd(char *buf, size_t size) {
     DWORD n = GetCurrentDirectoryA((DWORD)size, buf);

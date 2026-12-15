@@ -15,6 +15,8 @@ override_dh_auto_build:
 	python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o /tmp/tokbrief
 	python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o /tmp/tokdiag
 	python3 tokc.py tok-tools/janitor.tok --target x86_64 --elf -o /tmp/tokjanitor
+	python3 tokc.py tok-tools/loop.tok --target x86_64 --elf -o /tmp/tokloop
+	python3 tokc.py tok-tools/web.tok --target x86_64 --elf -o /tmp/tokweb
 	python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
 		--link X11 -o /tmp/tok-ide
 
@@ -28,6 +30,8 @@ override_dh_auto_install:
 	install -D -m 0755 /tmp/tokbrief.elf debian/tok/usr/bin/tokbrief
 	install -D -m 0755 /tmp/tokdiag.elf debian/tok/usr/bin/tokdiag
 	install -D -m 0755 /tmp/tokjanitor.elf debian/tok/usr/bin/tokjanitor
+	install -D -m 0755 /tmp/tokloop.elf debian/tok/usr/bin/tokloop
+	install -D -m 0755 /tmp/tokweb.elf debian/tok/usr/bin/tokweb
 	install -D -m 0755 /tmp/tok-ide.elf debian/tok/usr/bin/tok-ide
 	install -D -m 0755 packaging/tok-mcp.sh debian/tok/usr/bin/tok-mcp
 	install -D -m 0644 VERSION debian/tok/usr/share/tok/VERSION
@@ -49,12 +53,12 @@ override_dh_auto_install:
 	cp book/*.md debian/tok/usr/share/doc/tok/book/
 	cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
 		tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
-		tok-tools/diag.tok tok-tools/janitor.tok \
+		tok-tools/diag.tok tok-tools/janitor.tok tok-tools/loop.tok tok-tools/web.tok \
 		debian/tok/usr/share/tok/tools/
 	cp tok-native-ide/ide.tok debian/tok/usr/share/tok/
 	cp README.md SPEC.md CHANGELOG.md LICENSE \
 		tok-tools/tokpack.md tok-tools/tokindex.md \
 		tok-tools/tokdigest.md tok-tools/tokpatch.md \
 		tok-tools/tokproof.md tok-tools/tokbrief.md \
-		tok-tools/tokdiag.md tok-tools/tokjanitor.md tok-tools/FOR-AI.md \
+		tok-tools/tokdiag.md tok-tools/tokjanitor.md tok-tools/tokloop.md tok-tools/tokweb.md tok-tools/tokweb.md tok-tools/FOR-AI.md \
 		debian/tok/usr/share/doc/tok/

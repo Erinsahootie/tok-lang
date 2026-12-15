@@ -1,8 +1,8 @@
 # Tok packaging
 
 One `tok` package, whole family: `tokc` compiler,
-`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`/`tokdiag`/`tokjanitor`,
-`tok-mcp` MCP server (10 tools), native `tok-ide` (X11),
+`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`/`tokdiag`/`tokjanitor`/`tokloop`/`tokweb`,
+`tok-mcp` MCP server (13 tools), native `tok-ide` (X11),
 web IDE static files
 (`/usr/share/tok/web-ide`), examples, spec, both books, man page.
 
