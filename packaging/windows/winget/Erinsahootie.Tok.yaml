@@ -1,11 +1,12 @@
-# DRAFT winget manifest for Tok — NOT submitted, NOT installable yet.
-# Version matches ../../VERSION; placeholder URL + SHA256 (TODO).
-# No Windows zip exists yet, and the x86_64-windows target
-# has not yet run on real Windows. Before submitting to
-# microsoft/winget-pkgs: publish a real zip, fill in the real URL +
-# SHA256, convert to the multi-file manifest layout winget-pkgs
-# requires (e.g. via wingetcreate), `winget validate`, and test
+# DRAFT winget manifest for Tok — NOT submitted yet.
+# URL + SHA256 are the real v0.2.0 release asset (verified against
+# the release SHA256SUMS, 2026-12-15); the Windows zip was
+# smoke-run on GitHub's Windows runner in the v0.2.0 release.
+# Before submitting to microsoft/winget-pkgs: convert to the
+# multi-file manifest layout winget-pkgs requires (e.g. via
+# wingetcreate), `winget validate`, and test
 # `winget install --manifest` on a real Windows machine.
+# Binaries are unsigned — SmartScreen may warn.
 PackageIdentifier: Erinsahootie.Tok
 PackageVersion: 0.2.0 # keep in sync with ../../VERSION
 PackageLocale: en-US
@@ -20,10 +21,12 @@ ShortDescription: Small programming language designed for an AI to write; compil
 Description: |-
   Tok is a small systems language designed for an AI author: fewest
   tokens, one way to do each thing, no undefined behaviour, effects
-  in signatures, predictable source-annotated assembly. This package
-  is a DRAFT: it would install the tokc compiler (tokc.py, needs
-  Python 3) plus examples and docs. Windows target output is
-  cross-built and not yet proven on real Windows.
+  in signatures, predictable source-annotated assembly. Installs
+  the native tokc compiler plus the tokpack/tokindex/tokdigest/
+  tokpatch/tokbrief/tokdiag/tokjanitor/tokloop/tokweb AI tools,
+  tokc.py (needs Python 3), examples, books and the web IDE.
+  tokproof (POSIX process model) and tok-ide (X11) are not in the
+  Windows zip. Assembling Tok output needs clang + lld-link.
 Tags:
   - compiler
   - programming-language
@@ -31,18 +34,29 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: zip
-    # TODO placeholder URL — replace with the real release asset URL.
     InstallerUrl: https://github.com/Erinsahootie/tok-lang/releases/download/v0.2.0/tok-0.2.0-windows-x86_64.zip
-    # TODO placeholder SHA256 — replace with the real zip checksum.
-    # All-zeroes on purpose so this draft can never pass validation
-    # or install by accident.
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: 44BB751A1A60572DC616983556FA89700C3A9D91BCBEE8C8DBB9359F90CAAF26
     NestedInstallerType: portable
     NestedInstallerFiles:
-      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokc.cmd
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokc.exe
         PortableCommandAlias: tokc
-    # TODO: declare the Python 3 dependency (or bundle a native
-    # tokc.exe later) and decide on code signing — unsigned
-    # downloads may trigger SmartScreen.
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokpack.exe
+        PortableCommandAlias: tokpack
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokindex.exe
+        PortableCommandAlias: tokindex
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokdigest.exe
+        PortableCommandAlias: tokdigest
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokpatch.exe
+        PortableCommandAlias: tokpatch
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokbrief.exe
+        PortableCommandAlias: tokbrief
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokdiag.exe
+        PortableCommandAlias: tokdiag
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokjanitor.exe
+        PortableCommandAlias: tokjanitor
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokloop.exe
+        PortableCommandAlias: tokloop
+      - RelativeFilePath: tok-0.2.0-windows-x86_64\tokweb.exe
+        PortableCommandAlias: tokweb
 ManifestType: singleton
 ManifestVersion: 1.6.0

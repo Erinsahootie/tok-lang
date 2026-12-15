@@ -60,19 +60,18 @@ sha256sum tok-0.2.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
 ## winget
 
 `winget/Erinsahootie.Tok.yaml` is a **draft** singleton manifest:
-version `0.2.0` (from `VERSION`), placeholder download URL, and a
-placeholder `InstallerSha256` clearly marked TODO. Before any
-submission to microsoft/winget-pkgs:
+version `0.2.0` (from `VERSION`), real v0.2.0 release URL and
+`InstallerSha256` (checked against the release `SHA256SUMS`),
+portable aliases for `tokc.exe` + the nine tools in the zip.
+Before any submission to microsoft/winget-pkgs:
 
-1. Publish a real zip at a stable release URL and fill in the real
-   SHA256 (never submit the placeholder).
-2. Split/convert to the multi-file manifest layout winget-pkgs
+1. Split/convert to the multi-file manifest layout winget-pkgs
    currently requires (version / installer / locale files), e.g.
    with `wingetcreate`, and validate with `winget validate`.
-3. Test `winget install --manifest ...` on a real Windows machine.
-4. Decide on code signing (unsigned downloads may trigger
-   SmartScreen) and on whether the package declares a Python 3
-   dependency or bundles a native `tokc.exe` later.
+2. Test `winget install --manifest ...` on a real Windows machine.
+3. Decide on code signing (unsigned downloads may trigger
+   SmartScreen); `tokc.exe` is native, Python 3 is only needed
+   for `tokc.py`/`tokc.cmd`.
 
 Publisher: Erin / Erinsahootie. Package identifier (proposed):
 `Erinsahootie.Tok`.

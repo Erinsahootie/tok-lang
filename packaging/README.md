@@ -74,8 +74,8 @@ GitHub's Windows/Intel-macOS runners; the arm64 tarball was
 cross-built on the Intel runner and verified (file/lipo, ad-hoc
 signature, version) but not executed. Unsigned (Windows) /
 ad-hoc signed, not notarised (macOS). `windows/` and `macos/`
-still hold draft winget/Homebrew manifests with placeholder
-URLs/checksums — see their READMEs before touching them.
+hold draft winget/Homebrew manifests filled with the real
+v0.2.0 URLs/checksums (unsubmitted — see their READMEs).
 
 ## Releasing
 

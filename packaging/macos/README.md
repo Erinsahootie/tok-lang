@@ -72,15 +72,14 @@ sha256sum tok-0.2.0-macos-*.tar.gz   # -> Homebrew formula + SHA256SUMS
 
 ## Homebrew
 
-`tok.rb` is a **draft** formula: placeholder URL and placeholder
-`sha256` (TODO), version `0.2.0`. It installs `tokc.py` plus a
-`tokc` wrapper and the docs/examples, and depends on Python 3.
-Before publishing (own tap first; homebrew-core has notability
-rules this would not meet yet):
+`tok.rb` is a **draft** formula: real v0.2.0 `url`/`sha256` per
+architecture (checked against the release `SHA256SUMS`). It
+installs the native `bin/tokc` + all ten tools, `tokc.py` (Python
+3 dependency) and the docs/examples. Before publishing (own tap
+first; homebrew-core has notability rules this would not meet yet):
 
-1. Publish real tarballs at stable release URLs and fill in the
-   real `url`/`sha256` per architecture (never ship placeholders).
-2. `brew audit --strict tok`, `brew install --build-from-source`,
-   and `brew test tok` on real Intel + Apple Silicon Macs.
-3. Decide the bottle story (prebuilt bottles vs source-only) and
-   the signing/notarisation story for any native binaries.
+1. `brew audit --strict tok` and `brew test tok` on real Intel +
+   Apple Silicon Macs (arm64 tarball is cross-built, not yet
+   executed on Apple Silicon).
+2. Decide the signing/notarisation story for the native binaries
+   (ad-hoc signed only today).
