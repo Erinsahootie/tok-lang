@@ -205,12 +205,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Intel runner. macos-13 was the old Intel label and is
-          # deprecated/retiring; macos-15-intel is its replacement.
-          # If this label ever stops resolving, fall back to
-          # macos-13 (x86_64) - the arch below is what matters.
+          # Paired macOS 15 standard labels. Plain macos-15 is
+          # arm64; Intel needs the explicit -intel suffix.
+          # macos-13 retired Dec 2025, macos-14 retired Nov 2026
+          # (run #3: 'macos-14-arm64-us-default' not supported).
+          # macos-26 / macos-26-intel is the next pair; move both
+          # legs together before macOS 15 deprecation (Aug 2027).
           - { runner: macos-15-intel, arch: x86_64 }
-          - { runner: macos-14, arch: arm64 }
+          - { runner: macos-15, arch: arm64 }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -241,7 +243,12 @@ jobs:
           ./bin/tokc --version | grep -F "$version"
           for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do
             ./bin/$t --version
-            ./bin/$t --selftest
+            # On failure, rerun under lldb for a backtrace, then
+            # still fail the job (smoke is not weakened).
+            ./bin/$t --selftest || {
+              lldb -b -o run -o bt -o 'register read' -- ./bin/$t --selftest || true
+              exit 1
+            }
           done
           # directory walking with macOS struct offsets, for real:
           ./bin/tokpack examples --budget 2000 --query hello | grep -F "files scanned"
