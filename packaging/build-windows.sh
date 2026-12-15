@@ -75,12 +75,40 @@ EOF
 clang --target=x86_64-pc-windows-msvc -O2 -fno-builtin -c \
   packaging/windows/posix-shim.c -o "$work/posix-shim.obj"
 
+# Git Bash / MSYS2 rewrites arguments that look like POSIX paths
+# before a native Windows binary sees them, and it reads
+# "/out:/tmp/.../tokc.exe" as a colon-separated path LIST:
+# lld-link was handed 'C:\Program Files\Git\out;C:\Users\...\
+# tokc.exe' and failed to open it. Defences, belt and braces:
+#  - dash-form options (-entry: -subsystem: -out:), which
+#    lld-link accepts on every platform; no argument starts
+#    with '/', so there is no path-shaped option to rewrite.
+#  - MSYS2_ARG_CONV_EXCL='*' + MSYS_NO_PATHCONV=1 on the
+#    lld-link call only (Git Bash honours the second, MSYS2
+#    the first), so no argument is rewritten at all...
+#  - ...which means the file paths must already be
+#    Windows-shaped: winpath() converts with cygpath -m
+#    (C:/Users/...) when cygpath exists (Git Bash/MSYS2) and
+#    passes through unchanged on Linux (cross-build).
+# Audit of the other native-tool calls in this script
+# (llvm-dlltool, both clang calls, python3): they pass only
+# plain or relative paths and dash options, where MSYS
+# conversion of /tmp/... to a Windows path is exactly what a
+# native binary needs, so they are deliberately left alone.
+# Setting the exclusion variables globally would break them.
+winpath() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"
+  else printf '%s\n' "$1"; fi
+}
 build_exe() { # src.tok name
   python3 tokc.py "$1" --target x86_64-windows -o "$work/$2.s" >/dev/null
   clang --target=x86_64-pc-windows-msvc -c "$work/$2.s" -o "$work/$2.obj"
-  "$LLD_LINK" /entry:tok_entry /subsystem:console \
-    "/out:$stage/$2.exe" "$work/$2.obj" "$work/posix-shim.obj" \
-    "$work/kernel32.lib"
+  MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 "$LLD_LINK" \
+    -entry:tok_entry -subsystem:console \
+    "-out:$(winpath "$stage/$2.exe")" \
+    "$(winpath "$work/$2.obj")" \
+    "$(winpath "$work/posix-shim.obj")" \
+    "$(winpath "$work/kernel32.lib")"
   echo "built $2.exe"
 }
 build_exe tokc.tok tokc

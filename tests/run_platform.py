@@ -135,6 +135,40 @@ for target, src in (("x86_64-macos", EXT_SYSV),
     except Exception as ex:
         check(f"extern/{target}", False, str(ex)[:300])
 
+# Regression: first real-Mac segfault. A source-annotation comment
+# truncated at 90 chars ended in a backslash ("FAIL glob\"), and
+# Mach-O's assembler spliced the next instruction into the comment,
+# silently deleting the lea of the "*.o" slice. Asm comments must
+# never contain a backslash. Also: x86_64-macos stat/dirent externs
+# carry the $INODE64 symbol suffix; arm64-macos uses plain names.
+REG = """
+extern fn lstat(path:i64, buf:i64) -> i32 !io
+extern fn readdir(d:i64) -> i64 !io
+fn glob_match(a:[]u8, b:[]u8) -> bool { ret true }
+fn main() -> i64 !io {
+  fails := 0
+  if !glob_match("*.o", "x.o") || glob_match("*.o", "x.rs") { fails += 1; eprint("FAIL glob\\n") }
+  buf := alloc(u8, 8)
+  fails += i64(lstat(addr(buf), addr(buf)))
+  if readdir(0) == 0 { fails += 1 }
+  ret fails
+}
+"""
+for target, want, unwanted in (
+        ("x86_64-macos", "call _lstat$INODE64", "call _lstat\n"),
+        ("arm64-macos", "bl _lstat\n", "$INODE64")):
+    try:
+        asm = tokc.compile_source(REG, target, opt=False)
+        bad = [l for l in asm.splitlines()
+               if l.startswith("#") and "\\" in l]
+        check(f"regression/comment-backslash/{target}", not bad,
+              f"comment lines with backslash: {bad[:2]}")
+        check(f"regression/inode64/{target}",
+              want in asm and unwanted not in asm,
+              f"want {want!r}, unwanted {unwanted!r}")
+    except Exception as ex:
+        check(f"regression/{target}", False, str(ex)[:300])
+
 # self-hosted compiler emits Windows/macOS x86-64 assembly that
 # assembles and links (arm64-macos is tokc.py only, by design)
 a_elf = os.path.join(TMP, "A.elf")
@@ -159,6 +193,23 @@ if r.returncode == 0:
                 except Exception as ex:
                     ok = False; r = type("R", (), {"stderr": str(ex)})()
             check(f"selfhost/{name}/{target}", ok, r.stderr[-300:])
+    # self-hosted compiler: same comment-backslash / $INODE64 rules
+    reg_src = os.path.join(TMP, "reg.tok")
+    open(reg_src, "w").write(REG)
+    reg_asm = os.path.join(TMP, "reg-self.s")
+    r = run([a_elf, reg_src, "--target", "x86_64-macos",
+             "-o", reg_asm])
+    if r.returncode == 0:
+        asm = open(reg_asm).read()
+        bad = [l for l in asm.splitlines()
+               if l.startswith("#") and "\\" in l]
+        check("regression/selfhost-comment-backslash", not bad,
+              f"comment lines with backslash: {bad[:2]}")
+        check("regression/selfhost-inode64",
+              "call _lstat$INODE64" in asm and
+              "call _readdir$INODE64" in asm)
+    else:
+        check("regression/selfhost", False, r.stderr[-300:])
 
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)

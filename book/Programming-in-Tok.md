@@ -1631,7 +1631,12 @@ what and why, such as `# bounds check proven, omitted` or
 
 Compile any program without `--exe`/`--elf` and open the `.s` file. Your
 source lines appear as comments above the instructions they produced,
-so you can follow the correspondence line by line. Scalars live in the
+so you can follow the correspondence line by line. (Backslashes in
+those comments are shown as `/`: a trailing backslash in an asm
+comment splices the next instruction into the comment under
+Mach-O's assembler — a real segfault we shipped once. On
+x86_64-macos the stat/dirent `extern fn` family also gets the
+`$INODE64` symbol suffix a C compiler emits; see SPEC §9.) Scalars live in the
 primary register during expression evaluation (`a0` on RISC-V, `rax`
 on x86-64); a slice is the pair (`a0`, `a1`) or (`rax`, `rdx`).
 `i32` values are sign-extended, `u8` zero-extended, `bool` is 0 or 1 —

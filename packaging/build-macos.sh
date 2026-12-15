@@ -6,8 +6,9 @@
 # Native on a Mac runner (clang assembles+links Tok's .s against
 # libSystem, then ad-hoc codesign); cross-builds from Linux via
 # tokc.py's ld64.lld + generated libSystem.tbd route for content
-# simulation. The CI smoke step RUNS the binaries on macos-13
-# (x86_64) / macos-14 (arm64) - that is the first real-Mac proof.
+# simulation. The CI smoke step RUNS the binaries on
+# macos-15-intel (x86_64) / macos-15 (arm64) - that is the
+# first real-Mac proof.
 #
 # Contents: bin/tokc + all seven tools (tokpack tokindex
 # tokdigest tokpatch tokproof tokbrief tokdiag), tokc.py, web IDE
@@ -20,11 +21,16 @@
 #
 # Tool sources read Linux struct layouts (dirent d_type@18/
 # d_name@19, stat st_mode@24/st_size@48). macOS differs
-# (d_type@20/d_name@21, st_mode@4, st_size@96, both arches), so
+# (d_type@20/d_name@21, st_mode@4, st_size@96, both arches;
+# d_reclen@16 on both), and CLOCK_MONOTONIC is 6, not 1, so
 # this script builds from offset-patched COPIES and fails loudly
-# if a patch does not apply. The proper fix is a target-aware
-# layout in the tools; until then the runner smoke test (which
-# really walks a directory) is what proves the patch.
+# if a patch does not apply (checked both ways: Linux offsets
+# gone AND macOS offsets present). The compiler emits the
+# $INODE64 symbol spellings for the stat/dirent family on
+# x86_64-macos (plain names are the legacy 32-bit-inode
+# variants there; arm64 uses plain names). The proper fix is a
+# target-aware layout in the tools; until then the runner smoke
+# test (which really walks a directory) is what proves the patch.
 set -eu
 cd "$(dirname "$0")/.."
 arch=${1:?usage: build-macos.sh <x86_64|arm64> [outdir]}
@@ -46,16 +52,31 @@ mkdir -p "$stage/bin" "$work/src"
 
 # offset-patched copies of the tool sources (see header)
 for s in pack index digest patch proof brief diag; do
-  sed -e 's/e + 18, 400/e + 20, 400/' \
+  sed -e 's/e + 18, ncopy/e + 20, ncopy/' \
+      -e 's/reclen - 18/reclen - 20/' \
       -e 's/stat_field(st, 24, 4)/stat_field(st, 4, 4)/' \
       -e 's/stat_field(st, 48, 8)/stat_field(st, 96, 8)/' \
+      -e 's/clock_gettime(1, addr(ts))/clock_gettime(6, addr(ts))/' \
       "$tools_src/$s.tok" > "$work/src/$s.tok"
 done
-# fail loudly if the Linux offsets are still there (patch drift)
-if grep -l 'stat_field(st, 24, 4)\|stat_field(st, 48, 8)\|e + 18, 400' \
+# fail loudly on patch drift, both ways: Linux offsets gone...
+if grep -l 'stat_field(st, 24, 4)\|stat_field(st, 48, 8)\|e + 18, ncopy\|reclen - 18\|clock_gettime(1,' \
      "$work"/src/*.tok >/dev/null; then
   echo "macOS offset patch did not apply cleanly" >&2; exit 1
 fi
+# ...and macOS offsets present where the walk/stat code lives
+for s in pack index proof brief; do
+  grep -q 'e + 20, ncopy' "$work/src/$s.tok" && \
+  grep -q 'reclen - 20' "$work/src/$s.tok" || {
+    echo "macOS dirent patch missing in $s.tok" >&2; exit 1; }
+done
+for s in pack index proof brief patch; do
+  grep -q 'stat_field(st, 4, 4)' "$work/src/$s.tok" && \
+  grep -q 'stat_field(st, 96, 8)' "$work/src/$s.tok" || {
+    echo "macOS stat patch missing in $s.tok" >&2; exit 1; }
+done
+grep -q 'clock_gettime(6, addr(ts))' "$work/src/proof.tok" || {
+  echo "macOS clock patch missing in proof.tok" >&2; exit 1; }
 
 build_bin() { # src.tok name
   if [ "$(uname -s)" = "Darwin" ]; then

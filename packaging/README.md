@@ -53,8 +53,12 @@ tar xzf tok-0.2.0-x86_64-linux.tar.gz && cd tok-0.2.0-x86_64-linux \
   && sudo ./install.sh                            # anywhere x86-64
 ```
 
-Dependencies (declared): python3, libX11, curl; clang + lld
-recommended for `tokc --elf`. Uninstall with your package
+Dependencies (declared): python3, libX11 runtime, curl; clang
++ lld recommended for `tokc --elf`. The .rpm declares the X11
+dep as the `libX11.so.6()(64bit)` soname, not a package name,
+because Fedora calls that package `libX11` and openSUSE calls
+it `libX11-6` - the soname is what both provide, so one rpm
+installs on both. Uninstall with your package
 manager's remove command (`apt remove tok`, etc.).
 
 Native binaries make distro packages x86-64 only. The source

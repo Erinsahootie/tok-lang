@@ -59,11 +59,19 @@ overrides:
     recommends:
       - clang
       - lld
+  # rpm: ONE package for Fedora/RHEL + openSUSE/SUSE, so the X11
+  # dep is the soname capability both provide, NOT a package
+  # name: Fedora's libX11 and openSUSE's libX11-6 both Provide
+  # libX11.so.6()(64bit), but nothing on openSUSE provides the
+  # bare name `libX11` (zypper: nothing provides 'libX11',
+  # exit 4). python3/glibc/curl and the clang/lld recommends
+  # are real (or dummy-meta) package names on both families,
+  # so they stay as names.
   rpm:
     depends:
       - python3
       - glibc
-      - libX11
+      - "libX11.so.6()(64bit)"
       - curl
     recommends:
       - clang

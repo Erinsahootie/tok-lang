@@ -5,12 +5,20 @@
 # it to ~/rpmbuild/SPECS and the tarball to ~/rpmbuild/SOURCES,
 # then rpmbuild -ba ~/rpmbuild/SPECS/tok.spec)
 # Distro notes:
-# - Fedora/RHEL: python3, libX11, curl, clang, lld names as below;
-#   weak deps (Recommends) honoured by dnf. Build needs
+# - Fedora/RHEL: python3, curl, clang, lld names as below; weak
+#   deps (Recommends) honoured by dnf. Build needs
 #   libX11-devel + clang.
-# - openSUSE/SUSE: same runtime names in Leap/Tumbleweed; build
-#   package is libX11-devel there too. zypper honours Recommends
-#   unless --no-recommends. %license supported by both (rpm>=4.11).
+# - openSUSE/SUSE: python3/curl/clang/lld are package names there
+#   too (clang/lld are dummy metas over the versioned ones) and
+#   the build package is libX11-devel, BUT the X11 runtime
+#   package is libX11-6, not libX11, and nothing provides the
+#   bare name `libX11`. So the runtime X11 dep below is the
+#   soname capability libX11.so.6()(64bit), which Fedora's
+#   libX11 and openSUSE's libX11-6 both Provide - one rpm
+#   installs on both. (rpmbuild's auto-deps would add the same
+#   soname from tok-ide's DT_NEEDED anyway.) zypper honours
+#   Recommends unless --no-recommends. %license supported by
+#   both (rpm>=4.11).
 Name:           tok
 # Keep in sync with VERSION (tests/run_version.py checks).
 Version:        0.2.0
@@ -23,7 +31,7 @@ BuildRequires:  python3
 BuildRequires:  clang
 BuildRequires:  libX11-devel
 Requires:       python3
-Requires:       libX11
+Requires:       libX11.so.6()(64bit)
 Requires:       curl
 Recommends:     clang
 Recommends:     lld

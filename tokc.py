@@ -998,8 +998,21 @@ class Target:
     def __init__(s): s.out=[]
     def e(s,line=""): s.out.append(line)
     def comment(s,text): s.e(f"# {text}")
-    # symbol as the platform C ABI spells it (Mach-O prefixes _)
-    def csym(s,name): return "_"+name if s.os=="macos" else name
+    # Symbol as the platform C ABI spells it (Mach-O prefixes _).
+    # Darwin x86-64 only: the stat/dirent family carries a
+    # $INODE64 suffix for the 64-bit-inode struct layouts; the
+    # plain symbols are the legacy 32-bit-inode variants with
+    # different struct offsets. arm64 macOS is 64-bit-inode-only
+    # and uses the plain names. A C compiler emits the suffixed
+    # spelling on x86-64; match it.
+    INODE64={"stat","lstat","fstat","fstatat","opendir","readdir",
+             "readdir_r","scandir","alphasort","statfs","fstatfs",
+             "getfsstat"}
+    def csym(s,name):
+        if s.os!="macos": return name
+        if s.arch=="x86" and name in s.INODE64:
+            return "_"+name+"$INODE64"
+        return "_"+name
 
 class RiscV(Target):
     name="riscv64"; arch="riscv"; os="bare"
@@ -1164,7 +1177,16 @@ class Gen:
         s.label_n+=1; return f".L{p}{s.label_n}"
     def src_comment(s,line):
         if 1<=line<=len(s.lines):
-            s.t.comment(f"tok line {line}: {s.lines[line-1].strip()[:90]}")
+            # Never emit a backslash in an asm comment: a trailing
+            # one splices the next line into the comment under
+            # Mach-O's assembler (LLVM MC line-splicing; ELF MC
+            # does not), silently deleting the following
+            # instruction. That was the first real-Mac segfault:
+            # a 90-char-truncated comment ending in "FAIL glob\"
+            # swallowed the lea of the "*.o" slice, so glob_match
+            # dereferenced a null pointer in tokpack --selftest.
+            txt=s.lines[line-1].strip()[:90].replace("\\","/")
+            s.t.comment(f"tok line {line}: {txt}")
 
     def esize(s,ty): return type_size(ty,s.types)
     def is_agg(s,ty): return is_agg(ty,s.types)
@@ -3925,7 +3947,7 @@ def _tool(name):
 
 def _undefined_calls(asm):
     defined=set(re.findall(r"^([A-Za-z_][\w]*):",asm,re.M))
-    called=set(re.findall(r"^\s+(?:call|bl)\s+([A-Za-z_][\w]*)",asm,re.M))
+    called=set(re.findall(r"^\s+(?:call|bl)\s+([A-Za-z_][\w$]*)",asm,re.M))
     return sorted(called-defined)
 
 def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
@@ -3952,8 +3974,13 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
                         "--target=x86_64-pc-windows-msvc","-c",
                         asm_path,"-o",obj],check=True)
         undef=_undefined_calls(asm)
-        link=[_tool("lld-link"),"/entry:tok_entry",
-              "/subsystem:console",f"/out:{exe_path}",obj]
+        # dash-form options: lld-link accepts -entry:/-out: on
+        # every platform, and no argument starts with '/', so a
+        # Git Bash/MSYS2 launcher cannot rewrite "/out:<path>"
+        # as a colon-separated POSIX path list
+        # (C:\Program Files\Git\out;C:\Users\...\hello.exe)
+        link=[_tool("lld-link"),"-entry:tok_entry",
+              "-subsystem:console",f"-out:{exe_path}",obj]
         for dll,names in (("kernel32",[n for n in undef
                                        if n in KERNEL32]),
                           ("msvcrt",[n for n in undef

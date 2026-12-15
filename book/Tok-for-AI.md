@@ -105,7 +105,9 @@ string building via arena buffer (§13).
 > emits the call with no libc to resolve it. Windows externs use the
 > Win64 ABI (`rcx,rdx,r8,r9`, shadow space, stack args; cross-link
 > stubs assume `kernel32.dll`/`msvcrt.dll`); macOS externs resolve
-> against libSystem; variadic externs are NOT supported on
+> against libSystem (on x86_64-macos the stat/dirent family gets
+> the `$INODE64` symbol suffix, as a C compiler emits; arm64 plain);
+> variadic externs are NOT supported on
 > `arm64-macos` (non-variadic fine). No C callbacks into Tok.
 > Also implemented: `addr(x) -> i64`, structs/enums/`match` (§3). Worked
 > example: `ide.tok` in tok-native-ide (a GUI IDE in Tok over Xlib).
@@ -613,7 +615,10 @@ in order).
 ## 10. Codegen guarantees (what the assembly looks like)
 
 - Source annotation: each statement's code is preceded by
-  `# tok line N: <source line, trimmed, ≤90 chars>`. Optimisations that
+  `# tok line N: <source line, trimmed, ≤90 chars>` (backslashes in
+  the source line are shown as `/`: a trailing backslash in an asm
+  comment splices the next instruction into the comment under
+  Mach-O's assembler). Optimisations that
   remove code say so (`# bounds check proven, omitted`,
   `# strength: *8 as shift`). Function label = function name, except
   `main` → `tok_main`; runtime labels start `__` (`__print_i64`,

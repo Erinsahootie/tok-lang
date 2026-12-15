@@ -2,7 +2,7 @@
 
 > The release workflow builds `tok-<ver>-macos-x86_64.tar.gz`
 > (macos-15-intel runner) and `tok-<ver>-macos-arm64.tar.gz`
-> (macos-14) with `../build-macos.sh` and smoke-RUNS them there
+> (macos-15) with `../build-macos.sh` and smoke-RUNS them there
 > (tokc/tools --version + --selftest, directory walking,
 > compile+run hello) - those runner runs are the real-Mac proof.
 > All seven tools included; tok-ide excluded (X11). Binaries are

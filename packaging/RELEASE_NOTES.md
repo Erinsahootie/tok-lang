@@ -129,7 +129,9 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 Verify downloads against `SHA256SUMS`:
 `sha256sum -c SHA256SUMS`
 
-Dependencies: python3, libX11, curl (declared by the packages);
+Dependencies: python3, libX11 runtime, curl (declared by the
+packages; the .rpm names the `libX11.so.6()(64bit)` soname so
+one rpm installs on both Fedora and openSUSE);
 clang + lld recommended for `tokc --elf` assemble+link.
 Assembly-only mode needs neither.
 

@@ -476,7 +476,14 @@ assume externs live in `kernel32.dll`/`msvcrt.dll`. On
 `arm64-macos`, non-variadic externs are fine but variadic
 `extern fn` (e.g. `printf` with extra args) is **not supported**
 (AAPCS64 variadic stack rule). Narrow returns (`i32`/`u8`/`bool`)
-are re-extended to Tok's representation invariant.
+are re-extended to Tok's representation invariant. Symbol
+spelling follows the C compiler: Mach-O `_` prefix, and on
+`x86_64-macos` the stat/dirent family (`stat`, `lstat`, `fstat`,
+`fstatat`, `opendir`, `readdir`, `readdir_r`, `scandir`,
+`alphasort`, `statfs`, `fstatfs`, `getfsstat`) gets the
+`$INODE64` suffix for the 64-bit-inode struct layouts (the plain
+symbols are the legacy 32-bit-inode variants there; `arm64-macos`
+is 64-bit-inode-only and uses the plain names).
 
 Rules of the subset:
 

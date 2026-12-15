@@ -464,7 +464,10 @@ fn o_line_comment(line:i64) {
     }
     shown := 0
     for start < end && src[start] != 10 && shown < 90 {
-      oc(src[start])
+      // never emit a backslash in an asm comment: a trailing
+      // one splices the next instruction into the comment
+      // under Mach-O's assembler (see tokc.py src_comment)
+      if src[start] == '\\' { oc('/') } else { oc(src[start]) }
       start += 1
       shown += 1
     }
@@ -2738,12 +2741,28 @@ fn call_lit(name:[]u8) {
   o(name)
   o("\n")
 }
+fn is_inode64_fn(f:i64) -> bool {
+  // Darwin x86-64 stat/dirent family: $INODE64 symbol suffix
+  // for the 64-bit-inode layouts (see tokc.py Target.csym).
+  // tokc.tok's macOS target is x86-64 only, so no arch check.
+  no := fname_off[f]
+  nn := fname_len[f]
+  ret src_eq(no, nn, "stat") || src_eq(no, nn, "lstat") ||
+      src_eq(no, nn, "fstat") || src_eq(no, nn, "fstatat") ||
+      src_eq(no, nn, "opendir") || src_eq(no, nn, "readdir") ||
+      src_eq(no, nn, "readdir_r") || src_eq(no, nn, "scandir") ||
+      src_eq(no, nn, "alphasort") || src_eq(no, nn, "statfs") ||
+      src_eq(no, nn, "fstatfs") || src_eq(no, nn, "getfsstat")
+}
 fn fn_label(f:i64) {
   if src_eq(fname_off[f], fname_len[f], "main") {
     o("tok_main")
   } else {
     if is_macos() && fextern[f] != 0 { oc('_') }
     o_src(fname_off[f], fname_len[f])
+    if is_macos() && fextern[f] != 0 && is_inode64_fn(f) {
+      o("$INODE64")
+    }
   }
 }
 fn wrap_ty(ty:i64) {
