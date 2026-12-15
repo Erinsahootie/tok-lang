@@ -3,9 +3,13 @@
 # builds the unified `tok` package family (.deb, .rpm, Arch,
 # source + binary tarballs), a Windows x86-64 zip and macOS
 # x86-64/arm64 tarballs, verifies a real install on Ubuntu,
-# Fedora, openSUSE and Arch and smoke-RUNS the Windows/macOS
-# binaries on windows-latest / macOS runners (first real
-# Windows/Mac proof), then creates the GitHub Release with all
+# Fedora, openSUSE and Arch and smoke-RUNS the Windows and
+# macOS x86-64 binaries on windows-latest / macos-15-intel
+# (first real Windows/Mac proof). The arm64 tarball is
+# CROSS-built on the Intel runner (macos-15 arm64 runners
+# cancelled 3x for capacity, runs #4-#6) and verified
+# (arch/signature/version) but NOT executed - no Apple Silicon
+# proof yet. Then creates the GitHub Release with all
 # assets attached and one SHA256SUMS covering everything.
 # Or run it by hand from the Actions tab (Run workflow): it does
 # the same build + verify, then creates the v<version> tag and
@@ -209,14 +213,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Paired macOS 15 standard labels. Plain macos-15 is
-          # arm64; Intel needs the explicit -intel suffix.
-          # macos-13 retired Dec 2025, macos-14 retired Nov 2026
-          # (run #3: 'macos-14-arm64-us-default' not supported).
-          # macos-26 / macos-26-intel is the next pair; move both
-          # legs together before macOS 15 deprecation (Aug 2027).
+          # Both legs on macos-15-intel. x86_64 native; arm64
+          # CROSS-built there (clang -arch arm64, ad-hoc codesign
+          # works cross-arch) because plain macos-15 (arm64)
+          # runners cancelled for capacity in runs #4, #5, #6 -
+          # 15 min queue, never acquired. Erin chose cross-build
+          # + verify over waiting; arm64 is NOT smoke-run.
+          # macos-13 retired Dec 2025, macos-14 retired Nov 2026.
+          # If arm64 capacity returns, move the arm64 leg back
+          # to macos-15 and restore its full smoke to claim
+          # Apple Silicon proof. macos-26-intel is the next
+          # Intel label; move before macOS 15 deprecation
+          # (Aug 2027).
           - { runner: macos-15-intel, arch: x86_64 }
-          - { runner: macos-15, arch: arm64 }
+          - { runner: macos-15-intel, arch: arm64 }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -236,7 +246,8 @@ jobs:
       - name: Build macOS tarball
         working-directory: tok-lang
         run: bash packaging/build-macos.sh ${{ matrix.arch }} dist
-      - name: Smoke-run on a real Mac (first macOS proof)
+      - name: Smoke-run on a real Mac (x86_64 proof)
+        if: matrix.arch == 'x86_64'
         working-directory: tok-lang
         run: |
           set -euxo pipefail
@@ -267,6 +278,34 @@ jobs:
           codesign -s - --force hello
           ./hello | grep -F "hello from tok"
           ./bin/tokproof --root examples -- ./hello | grep -Fi "exit"
+      - name: Verify cross-built arm64 (not executed - no Apple Silicon runner)
+        if: matrix.arch == 'arm64'
+        working-directory: tok-lang
+        run: |
+          set -euxo pipefail
+          version=$(tr -d ' \t\r\n' < VERSION)
+          mkdir smoke
+          tar xzf "dist/tok-$version-macos-arm64.tar.gz" -C smoke
+          cd "smoke/tok-$version-macos-arm64"
+          # Every shipped binary: arm64 Mach-O, ad-hoc signature
+          # valid (required to run on Apple Silicon at all),
+          # version string embedded. None of this executes them.
+          for t in tokc tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb; do
+            file "bin/$t" | grep -F "arm64"
+            lipo -info "bin/$t" | grep -F "arm64"
+            codesign --verify --strict "bin/$t"
+            strings "bin/$t" | grep -F "$version"
+          done
+          # Cross toolchain end-to-end: tokc.py emits arm64 asm,
+          # Intel clang -arch arm64 assembles+links+signs it.
+          python3 tokc.py examples/hello.tok \
+            --target arm64-macos -o hello.s
+          clang -arch arm64 hello.s -o hello
+          codesign -s - --force hello
+          codesign --verify --strict hello
+          file hello | grep -F "arm64"
+          strings hello | grep -F "hello from tok"
+          echo "arm64 verified cross-built; NOT smoke-run (no Apple Silicon proof)"
       - uses: actions/upload-artifact@v4
         with:
           name: tok-dist-macos-${{ matrix.arch }}
