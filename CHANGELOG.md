@@ -35,13 +35,24 @@ seventh tool, IDE stage.
   MCP server now exposes 10 tools.
 - Native IDE stage: undo/redo ring, selection, X clipboard,
   F12 go-to-definition (current file), tokpack-style packed AI
-  context; selftest 113 PASS. XWayland clipboard bridging to
+  context; selftest 128 PASS. XWayland clipboard bridging to
   real Wayland apps still needs on-box proof.
+- AI providers/presets in both IDEs: Google Gemini (default
+  `gemini-2.5-flash`) and DeepSeek (default `deepseek-flash`)
+  join Anthropic/OpenAI-compatible/Ollama, plus five model
+  presets (Claude Opus 5.5, GPT-6.2 Sol, Claude Fable 5.2,
+  Gemini 4 Neon, DeepSeek V4.1 Flash) using standard API model
+  IDs with the model field still editable. Web AI tests
+  147/147, native selftest 128 PASS — mock-proven only; live
+  key proof still owed.
 - Versioning: `VERSION` file per repo, `--version` on tokc
   (both compilers), every tool and tok-ide; packaging reads
   `VERSION`; packages rebuilt at 0.2.0 with all of the above.
 - Packaging drafts for Windows (winget) and macOS (Homebrew);
-  placeholder URLs/checksums, nothing built or released there.
+  placeholder URLs/checksums. Release workflow gains Windows
+  x64 and macOS Intel/Apple Silicon builder jobs (smoke-run on
+  GitHub runners) plus the openSUSE verify fix — workflow file
+  lands via the browser route, then a rerun cuts the release.
 
 ## 0.1.0 — 2026-12-15
 

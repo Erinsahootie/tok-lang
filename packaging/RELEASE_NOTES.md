@@ -15,8 +15,14 @@ What's new in 0.2.0: Windows x86-64 and macOS x86-64 targets
 (`use`), error values (`!T`/`ok`/`err`/`?`), f64 floats,
 self-hosted optimiser parity (inlining/peephole/regalloc),
 tokdiag as seventh tool (MCP now 10 tools), native IDE
-undo/selection/clipboard/F12, and family versioning from
-`VERSION` (`tokc --version`). Full history: `CHANGELOG.md`.
+undo/selection/clipboard/F12, family versioning from
+`VERSION` (`tokc --version`), and AI providers/presets in both
+IDEs: Google Gemini and DeepSeek join Anthropic/
+OpenAI-compatible/Ollama, with five model presets (Claude Opus
+5.5, GPT-6.2 Sol, Claude Fable 5.2, Gemini 4 Neon, DeepSeek
+V4.1 Flash; standard API IDs, model field editable).
+Mock-proven only (web AI 147/147, native selftest 128 PASS);
+live key proof still owed. Full history: `CHANGELOG.md`.
 
 Tok is a small programming language designed for an AI to write:
 fewest tokens, one way to do each thing, no undefined behaviour,

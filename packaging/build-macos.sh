@@ -1,0 +1,111 @@
+#!/bin/sh
+# Build a macOS tarball: tok-<ver>-macos-<arch>.tar.gz
+#   packaging/build-macos.sh <x86_64|arm64> [outdir]  # default dist/
+# Version comes from ../VERSION (single source of truth).
+#
+# Native on a Mac runner (clang assembles+links Tok's .s against
+# libSystem, then ad-hoc codesign); cross-builds from Linux via
+# tokc.py's ld64.lld + generated libSystem.tbd route for content
+# simulation. The CI smoke step RUNS the binaries on macos-13
+# (x86_64) / macos-14 (arm64) - that is the first real-Mac proof.
+#
+# Contents: bin/tokc + all seven tools (tokpack tokindex
+# tokdigest tokpatch tokproof tokbrief tokdiag), tokc.py, web IDE
+# files, examples, books, wiki, docs, VERSION.
+# NOT included: tok-ide (X11; no macOS port). arm64 caveat: the
+# arm64 tokc binary is compiled from tokc.tok by tokc.py's arm64
+# codegen, but tokc.tok itself does not emit arm64 yet - use
+# tokc.py for --target arm64-macos. Variadic extern fn is
+# unsupported on arm64-macos.
+#
+# Tool sources read Linux struct layouts (dirent d_type@18/
+# d_name@19, stat st_mode@24/st_size@48). macOS differs
+# (d_type@20/d_name@21, st_mode@4, st_size@96, both arches), so
+# this script builds from offset-patched COPIES and fails loudly
+# if a patch does not apply. The proper fix is a target-aware
+# layout in the tools; until then the runner smoke test (which
+# really walks a directory) is what proves the patch.
+set -eu
+cd "$(dirname "$0")/.."
+arch=${1:?usage: build-macos.sh <x86_64|arm64> [outdir]}
+case "$arch" in x86_64|arm64) ;; *) echo "bad arch $arch" >&2; exit 1;; esac
+out=${2:-dist}
+version=$(tr -d " \t\r\n" < VERSION)
+tools_src=${TOK_TOOLS_SRC:-../tok-tools}
+web_src=${TOK_WEB_IDE_SRC:-../tok-web-ide}
+[ -d "$tools_src" ] || { echo "missing sibling checkout: $tools_src" >&2; exit 1; }
+[ -d "$web_src" ] || { echo "missing sibling checkout: $web_src" >&2; exit 1; }
+command -v python3 >/dev/null && command -v clang >/dev/null || {
+  echo "need python3 and clang on PATH" >&2; exit 1; }
+echo "building tok $version macos-$arch tarball"
+mkdir -p "$out"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+stage="$work/tok-$version-macos-$arch"
+mkdir -p "$stage/bin" "$work/src"
+
+# offset-patched copies of the tool sources (see header)
+for s in pack index digest patch proof brief diag; do
+  sed -e 's/e + 18, 400/e + 20, 400/' \
+      -e 's/stat_field(st, 24, 4)/stat_field(st, 4, 4)/' \
+      -e 's/stat_field(st, 48, 8)/stat_field(st, 96, 8)/' \
+      "$tools_src/$s.tok" > "$work/src/$s.tok"
+done
+# fail loudly if the Linux offsets are still there (patch drift)
+if grep -l 'stat_field(st, 24, 4)\|stat_field(st, 48, 8)\|e + 18, 400' \
+     "$work"/src/*.tok >/dev/null; then
+  echo "macOS offset patch did not apply cleanly" >&2; exit 1
+fi
+
+build_bin() { # src.tok name
+  if [ "$(uname -s)" = "Darwin" ]; then
+    python3 tokc.py "$1" --target "$arch-macos" -o "$work/$2.s" >/dev/null
+    clang "$work/$2.s" -o "$stage/bin/$2"
+    # ad-hoc sign: required to run arm64 at all; x86_64 harmless.
+    # This is NOT Developer ID signing/notarisation - downloads
+    # will still hit Gatekeeper quarantine (see README-MACOS).
+    codesign -s - --force "$stage/bin/$2"
+  else
+    python3 tokc.py "$1" --target "$arch-macos" --exe \
+      -o "$work/$2" >/dev/null
+    cp "$work/$2" "$stage/bin/$2"
+  fi
+  chmod 0755 "$stage/bin/$2"
+  echo "built bin/$2"
+}
+build_bin tokc.tok tokc
+build_bin "$work/src/pack.tok" tokpack
+build_bin "$work/src/index.tok" tokindex
+build_bin "$work/src/digest.tok" tokdigest
+build_bin "$work/src/patch.tok" tokpatch
+build_bin "$work/src/proof.tok" tokproof
+build_bin "$work/src/brief.tok" tokbrief
+build_bin "$work/src/diag.tok" tokdiag
+# tok-ide: excluded (X11).
+
+cp tokc.py VERSION SPEC.md README.md LICENSE AGENTS.md llms.txt \
+   CHANGELOG.md "$stage/"
+cp -r examples book wiki "$stage/"
+mkdir -p "$stage/web-ide"
+cp "$web_src/index.html" "$stage/web-ide/" 2>/dev/null || true
+cat > "$stage/README-MACOS.txt" <<EOF
+Tok $version for macOS $arch (ad-hoc signed only, NOT notarised).
+Gatekeeper will quarantine a downloaded tarball: either
+right-click the binary and choose Open the first time, or run
+  xattr -dr com.apple.quarantine tok-$version-macos-$arch
+Verify the tarball against SHA256SUMS from the release page.
+
+  ./bin/tokc --version
+  ./bin/tokc examples/hello.tok --target $arch-macos -o hello.s
+  clang hello.s -o hello && ./hello
+  ./bin/tokpack . --budget 4000 --query "arena reset"
+
+Included: tokc + all seven tools, tokc.py, web IDE
+(web-ide/index.html), examples, books. Not included: tok-ide
+(X11). Python 3 runs tokc.py; Xcode command-line tools provide
+clang for assembling --exe output.
+EOF
+tarball="$out/tok-$version-macos-$arch.tar.gz"
+rm -f "$tarball"
+tar czf "$tarball" -C "$work" "tok-$version-macos-$arch"
+ls -l "$tarball"

@@ -18,6 +18,51 @@ optimised for an AI reader generating Tok code. Shorter wiki
 pages live in [`wiki/`](wiki/Home.md) (also published on the
 GitHub wiki).
 
+## Where Tok sits now
+
+Family version **0.2.0**, semantic versioning bumped by stage
+(patch = fixes, minor = feature stage, major = breaking); one
+`VERSION` across tok-lang, tok-tools and both IDEs.
+
+- **Language:** structs, enums and exhaustive `match`, modules
+  (`use "file.tok"`), error values (`!T`, `ok`/`err`, `?`), `f64`
+  floats, `extern fn` C interop, arena allocation (no GC), and an
+  optimiser (inlining, peephole, register allocation) in both
+  compilers. `tokc.tok` is self-hosting with a byte-identical
+  bootstrap fixpoint.
+- **Targets, honestly:** x86-64 Linux and RISC-V bare-metal are
+  **proven by running**. Windows x86-64 and macOS x86-64 are
+  implemented in both compilers and cross-built; macOS arm64 is
+  `tokc.py`-only so far. The Windows/macOS builds have **not yet
+  run on real hardware** — the v0.2.0 release workflow smoke-runs
+  them on GitHub Windows/Mac runners, and that run is still
+  pending (see below).
+- **AI tools:** seven tools written in Tok — `tokpack`,
+  `tokindex`, `tokdigest`, `tokpatch`, `tokproof`, `tokbrief`,
+  `tokdiag` — plus a 10-tool MCP server so other AIs can call
+  them. Registry listings (official MCP registry, Smithery,
+  Glama) are drafted, not yet submitted.
+- **IDEs:** a web IDE and a native IDE written in Tok itself.
+  Both have an AI panel with five providers (Anthropic, OpenAI,
+  Google Gemini, DeepSeek, local Ollama) and five model presets
+  (Claude Opus 5.5, GPT-6.2 Sol, Claude Fable 5.2, Gemini 4
+  Neon, DeepSeek V4.1 Flash; standard API IDs, editable). The AI
+  panels are **mock-proven only** — live proof with real keys is
+  still owed.
+- **Packages:** one unified `tok` package — `.deb`, `.rpm`,
+  Arch, Linux tarballs, plus a Windows zip and macOS tarballs.
+  **No GitHub Release exists yet:** the v0.2.0 Release lands when
+  the release workflow reruns (openSUSE verify fix + Windows/
+  macOS builder jobs); until then, build from source below.
+- **Tests:** language 268/0, self-host 67/0, differential 249/0,
+  platform 53/0, tools 63/63, MCP 42/42, web IDE 147 AI + 47
+  engine, native IDE selftest 128 PASS.
+- **Next:** vectorisation and float register allocation (Tok
+  writes in fewer tokens than C/Rust in our benchmarks but does
+  not beat clang `-O2` yet — fastest is the goal, not a claim),
+  a Windows port of `tokproof`, arm64 codegen in `tokc.tok`,
+  MCP registry listings, and the GitHub wiki's first page.
+
 ## Install (packages)
 
 One `tok` package installs the whole family: `tokc` compiler,
@@ -25,8 +70,9 @@ One `tok` package installs the whole family: `tokc` compiler,
 the `tok-mcp` MCP server (10 tools), the
 native `tok-ide`, and the web IDE as static files
 (`/usr/share/tok/web-ide/index.html`), plus examples, spec and
-books. Grab the file for your distro from the
-[GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases)
+books. Once the v0.2.0 Release is published (pending — see
+"Where Tok sits now" above), grab the file for your distro from
+the [GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases)
 page, verify it against `SHA256SUMS`, then:
 
 ```sh
