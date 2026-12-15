@@ -19,6 +19,13 @@ seventh tool, IDE stage.
   and linked in the Linux sandbox and have **not yet run on real
   Windows/a real Mac**. RISC-V and x86-64 Linux remain the
   proven-by-running targets. Honest matrix in README/wiki/SPEC.
+- Windows argv fix (found by the first real-Windows release
+  run): the in-place command-line parser overwrote the token
+  delimiter with its NUL terminator before testing it, so
+  `argv` was truncated to one entry and every `.exe` saw no
+  arguments. Fixed in both compilers; regression-tested by
+  executing the emitted Windows runtime under Win32 stubs
+  (`tests/run_platform.py`).
 - Modules: leading `use "file.tok"`, one namespace, include-once,
   cycles are errors.
 - Error values: `!T` (`Ok(T)`/`Err(i64)`), context-typed

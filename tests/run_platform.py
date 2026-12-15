@@ -211,6 +211,125 @@ if r.returncode == 0:
     else:
         check("regression/selfhost", False, r.stderr[-300:])
 
+# Regression: first real-Windows run (release run #4) --
+# tokc.exe --version printed usage. __win_init compacts the
+# command line in place; when the write pointer caught up with
+# the read pointer (plain unquoted argv[0]), writing the token
+# NUL overwrote the delimiter, and the end-of-string test that
+# followed always fired: argv was truncated to one entry, so
+# every Windows tool saw no arguments. The parser is x86-64
+# code, so on a Linux host we can execute the real emitted
+# Windows runtime with Win32 stubs (GetCommandLineA returns a
+# fixed string; WriteFile/ExitProcess map to syscalls) and
+# check nargs()/arg() end to end.
+ARGTEST = """
+fn main() !io {
+  print(nargs())
+  print("\\n")
+  for i in 0..nargs() { print(arg(i)); print("|\\n") }
+}
+"""
+WIN_STUBS = """
+.section .text
+.globl _start
+_start: jmp tok_entry
+GetCommandLineA: lea rax, [rip+.Lcmdline]
+  ret
+GetStdHandle: cmp rcx, -12
+  je .Lh_err
+  mov rax, 1
+  ret
+.Lh_err: mov rax, 2
+  ret
+WriteFile: push rbx
+  mov rbx, r9
+  mov rdi, rcx
+  mov rsi, rdx
+  mov rdx, r8
+  mov rax, 1
+  syscall
+  mov [rbx], rax
+  mov rax, 1
+  pop rbx
+  ret
+ExitProcess: mov rdi, rcx
+  mov rax, 60
+  syscall
+CreateFileA:
+GetFileSizeEx:
+ReadFile:
+CloseHandle: xor rax, rax
+  ret
+.section .rodata
+.Lcmdline: .byte %s
+"""
+if sys.platform.startswith("linux") and \
+        run(["clang", "--version"]).returncode == 0:
+    win_asm = tokc.compile_source(ARGTEST, "x86_64-windows")
+    win_asm = win_asm.replace(".section .rdata",
+                              ".section .rodata")
+    cases = [
+        (r".\tokc.exe --version",
+         "2\n.\\tokc.exe|\n--version|\n"),
+        (r".\tokc.exe examples\fib.tok --target x86_64-windows"
+         r" -o fib.s",
+         "6\n.\\tokc.exe|\nexamples\\fib.tok|\n--target|\n"
+         "x86_64-windows|\n-o|\nfib.s|\n"),
+        (r'"C:\Program Files\tok\tokc.exe" --version',
+         "2\nC:\\Program Files\\tok\\tokc.exe|\n--version|\n"),
+        (r'.\tokpack.exe examples --budget 2000 --query'
+         r' "hello world"',
+         "6\n.\\tokpack.exe|\nexamples|\n--budget|\n2000|\n"
+         "--query|\nhello world|\n"),
+        (r".\hello.exe", "1\n.\\hello.exe|\n"),
+    ]
+    for idx, (cmdline, want) in enumerate(cases):
+        bs = ",".join(str(b) for b in cmdline.encode() + b"\0")
+        src = os.path.join(TMP, f"winargv{idx}.s")
+        exe = os.path.join(TMP, f"winargv{idx}")
+        open(src, "w").write(win_asm + WIN_STUBS % bs)
+        r = run(["clang", "-nostdlib", "-static", src, "-o", exe])
+        if r.returncode != 0:
+            check(f"regression/win-argv/{idx}", False,
+                  r.stderr[-300:])
+            continue
+        r = run([exe])
+        check(f"regression/win-argv/{idx}",
+              r.returncode == 0 and r.stdout == want,
+              f"cmdline={cmdline!r} got {r.stdout!r} "
+              f"want {want!r}")
+
+    # same parser, emitted by the self-hosted compiler
+    if os.path.exists(a_elf):
+        arg_src = os.path.join(TMP, "argtest.tok")
+        arg_asm = os.path.join(TMP, "argtest-self-win.s")
+        open(arg_src, "w").write(ARGTEST)
+        r = run([a_elf, arg_src, "--target", "x86_64-windows",
+                 "-o", arg_asm])
+        if r.returncode == 0:
+            asm = open(arg_asm).read().replace(
+                ".section .rdata", ".section .rodata")
+            cmdline = r".\tokc.exe --version"
+            bs = ",".join(str(b)
+                          for b in cmdline.encode() + b"\0")
+            src = os.path.join(TMP, "winargv-self.s")
+            exe = os.path.join(TMP, "winargv-self")
+            open(src, "w").write(asm + WIN_STUBS % bs)
+            r = run(["clang", "-nostdlib", "-static", src,
+                     "-o", exe])
+            if r.returncode == 0:
+                r = run([exe])
+                check("regression/win-argv/selfhost",
+                      r.returncode == 0 and
+                      r.stdout == "2\n.\\tokc.exe|\n--version|\n",
+                      f"got {r.stdout!r}")
+            else:
+                check("regression/win-argv/selfhost", False,
+                      r.stderr[-300:])
+        else:
+            check("regression/win-argv/selfhost", False,
+                  r.stderr[-300:])
+
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)
 sys.exit(1 if failed else 0)

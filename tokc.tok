@@ -5338,10 +5338,15 @@ fn gen_runtime_x86_windows() {
   o("  je .Lwi_endtok\n.Lwi_keep:\n")
   o("  mov [rdi], al\n  inc rdi\n")
   o("  inc rsi\n  jmp .Lwi_char\n")
-  o(".Lwi_endtok:\n  mov byte ptr [rdi], 0\n")
+  // test delimiter before writing NUL: in-place compaction
+  // means rdi can equal rsi, and the NUL would overwrite the
+  // delimiter, truncating argv to one entry on real Windows
+  o(".Lwi_endtok:\n  cmp byte ptr [rsi], 0\n")
+  o("  je .Lwi_endfinal\n  mov byte ptr [rdi], 0\n")
   o("  inc rdi\n  inc r12\n")
-  o("  cmp byte ptr [rsi], 0\n  je .Lwi_done\n")
   o("  inc rsi\n  jmp .Lwi_next\n")
+  o(".Lwi_endfinal:\n  mov byte ptr [rdi], 0\n")
+  o("  inc rdi\n  inc r12\n")
   o(".Lwi_done:\n  mov [rip+__argc], r12\n")
   o("  lea rax, [rip+__argv_buf]\n  mov [rip+__argv], rax\n")
   o("  pop r13\n  pop r12\n")

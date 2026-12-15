@@ -3486,10 +3486,20 @@ class Gen:
         t.label(".Lwi_keep")
         t.e("  mov [rdi], al"); t.e("  inc rdi"); t.e("  inc rsi")
         t.e("  jmp .Lwi_char")
+        # End of token: test the delimiter BEFORE writing the
+        # NUL terminator. Compaction is in place, so when no
+        # quotes/spaces were stripped the write ptr rdi has
+        # caught up with the read ptr rsi and they point at the
+        # same byte; writing the NUL first would overwrite the
+        # delimiter and the end-of-string test would then
+        # always fire, truncating argv to one entry (first
+        # real-Windows run: tokc.exe --version saw no args).
         t.label(".Lwi_endtok")
+        t.e("  cmp byte ptr [rsi], 0"); t.e("  je .Lwi_endfinal")
         t.e("  mov byte ptr [rdi], 0"); t.e("  inc rdi"); t.e("  inc r12")
-        t.e("  cmp byte ptr [rsi], 0"); t.e("  je .Lwi_done")
         t.e("  inc rsi"); t.e("  jmp .Lwi_next")
+        t.label(".Lwi_endfinal")
+        t.e("  mov byte ptr [rdi], 0"); t.e("  inc rdi"); t.e("  inc r12")
         t.label(".Lwi_done")
         t.e("  mov [rip+__argc], r12")
         t.e("  lea rax, [rip+__argv_buf]"); t.e("  mov [rip+__argv], rax")
