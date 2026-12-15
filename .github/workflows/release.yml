@@ -122,8 +122,8 @@ jobs:
           # appdata-icons.tar.gz 404, exit 4 before install; #4-6
           # passed). Retry refresh, then proceed on cached metadata
           # if it still fails -- installs below fail honestly if
-          # clang/lld truly cannot be fetched. --no-refresh on
-          # installs avoids a second metadata hit.
+          # clang/lld truly cannot be fetched. (No --no-refresh:
+          # this zypper rejects it, run #8; refresh above suffices.)
           refreshed=0
           for i in 1 2 3; do
             if zypper --non-interactive refresh; then refreshed=1; break; fi
@@ -136,9 +136,9 @@ jobs:
           # the same transaction as the unsigned local rpm made
           # zypper fail with exit 4 (dependency/conflict) on
           # Tumbleweed (release run #2). Proper install, no --nodeps.
-          retry zypper --non-interactive install --no-refresh \
+          retry zypper --non-interactive install \
             --no-recommends clang lld
-          retry zypper --non-interactive install --no-refresh \
+          retry zypper --non-interactive install \
             --allow-unsigned-rpm ./dist/tok-*.x86_64.rpm
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
