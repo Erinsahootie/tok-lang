@@ -6,7 +6,8 @@ goals fewest tokens and fastest compiled code (evidence in
 thing, no undefined behaviour, effects
 in signatures, predictable source-annotated assembly. Five
 targets (matrix below); RISC-V and x86-64 Linux proven by
-running, Windows/macOS cross-built only so far. Self-hosting
+running, Windows/macOS x86-64 proven on GitHub runners (v0.2.0
+release smoke), macOS arm64 cross-built not executed. Self-hosting
 (except arm64, `tokc.py`-only). MIT.
 
 ## Targets
@@ -15,9 +16,9 @@ running, Windows/macOS cross-built only so far. Self-hosting
 |---|---|---|
 | `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
 | `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
-| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
-| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `x86_64-windows` | Both compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); v0.2.0 arm64 tarball **cross-built on an Intel CI runner**, verified (file/lipo, ad-hoc signature, version) but **not executed** — no Apple Silicon proof yet. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 `--exe` builds an executable (`--elf` alias); assembly-only needs
 no clang. Windows `.s` needs clang + lld-link (MSVC `ml64` does
@@ -25,8 +26,9 @@ not accept GAS Intel syntax); unsigned `.exe` may trigger
 SmartScreen. On a real Mac, Xcode `clang hello.s -o hello` works;
 ad-hoc-signed arm64 runs locally, distribution needs Developer ID
 signing + notarisation or right-click-open /
-`xattr -dr com.apple.quarantine`. Never claim Windows/macOS
-targets run — they are cross-assembled+linked only. Never claim
+`xattr -dr com.apple.quarantine`. Windows/macOS x86-64 run
+(proven on GitHub runners, unsigned/not notarised); never claim
+arm64 macOS has executed — cross-built/verified only. Never claim
 compiler parity for `arm64-macos`: `tokc.tok` does not emit arm64
 yet, and variadic `extern fn` is unsupported there.
 
@@ -65,8 +67,8 @@ ptr+len, pointers are `i64` via `addr()`, no aggregate by value).
 
 ```sh
 python3 tokc.py examples/fib.tok --target x86_64 --exe -o /tmp/fib.elf && /tmp/fib.elf
-python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello  # -> hello.exe, cross-built only
-python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello     # tokc.py only, cross-built only
+python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello  # -> hello.exe (proven on GitHub Windows runner)
+python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello     # tokc.py only, cross-built, not executed
 python3 tokc.py examples/fib.tok            # RISC-V assembly
 python3 tests/run_tests.py                  # main suite
 python3 tests/run_selfhost.py               # bootstrap fixpoint + self-hosted runs
@@ -92,7 +94,7 @@ must still be able to read it.
 ## Sibling repos
 
 - `../tok-tools` — tokpack/tokindex/tokdigest/tokpatch/tokproof/
-  tokbrief/tokdiag + MCP server (10 tools)
+  tokbrief/tokdiag/tokjanitor/tokloop/tokweb + MCP server (13 tools)
   (`mcp/tok_mcp_server.py`): prefer tokpack over reading whole
   repos, tokindex before changing a symbol, tokdigest over raw
   logs. If you have MCP, connect it; config in tok-tools/mcp/README.md.

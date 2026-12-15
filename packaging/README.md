@@ -65,16 +65,17 @@ Native binaries make distro packages x86-64 only. The source
 tarball is architecture-independent (tokc.py runs anywhere
 Python 3 does; tools/IDE compile from Tok sources).
 
-## Windows / macOS (drafts only)
+## Windows / macOS
 
-`windows/` and `macos/` hold **drafts**: proposed zip/tarball
-layouts, a draft winget manifest, and a draft Homebrew formula,
-all with placeholder URLs/checksums (version matches `VERSION`).
-Nothing there is built or released; the Windows/macOS compiler
-targets are cross-assembled+linked in the Linux sandbox but
-have not yet run on real Windows/a real Mac (`arm64-macos` is
-`tokc.py`-only). See `windows/README.md` and `macos/README.md`
-before touching them.
+Released in [v0.2.0](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.2.0):
+Windows zip and macOS x86_64/arm64 tarballs, built by the
+release workflow. Windows + macOS x86-64 smoke-ran natively on
+GitHub's Windows/Intel-macOS runners; the arm64 tarball was
+cross-built on the Intel runner and verified (file/lipo, ad-hoc
+signature, version) but not executed. Unsigned (Windows) /
+ad-hoc signed, not notarised (macOS). `windows/` and `macos/`
+still hold draft winget/Homebrew manifests with placeholder
+URLs/checksums — see their READMEs before touching them.
 
 ## Releasing
 

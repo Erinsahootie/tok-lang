@@ -6,9 +6,10 @@ in the signature, and assembly you can predict and verify. It
 compiles the same source to assembly for five targets: RISC-V
 bare-metal (runs in
 [risky](https://github.com/infektedpc/risky-riscv-emulator)),
-x86-64 Linux (runs natively), x86-64 Windows, and x86-64/arm64
-macOS — the last three cross-built so far, not yet run on real
-Windows/a real Mac (see the target matrix below). Full design in
+x86-64 Linux (runs natively), x86-64 Windows and x86-64 macOS
+(both proven on GitHub's Windows/Intel-macOS runners in the
+v0.2.0 release), and arm64 macOS (cross-built, not yet executed
+on Apple Silicon — see the target matrix below). Full design in
 [SPEC.md](SPEC.md).
 
 **Learn Tok:** [Programming in Tok](book/Programming-in-Tok.md)
@@ -31,16 +32,17 @@ Family version **0.2.0**, semantic versioning bumped by stage
   compilers. `tokc.tok` is self-hosting with a byte-identical
   bootstrap fixpoint.
 - **Targets, honestly:** x86-64 Linux and RISC-V bare-metal are
-  **proven by running**. Windows x86-64 and macOS x86-64 are
-  implemented in both compilers and cross-built; macOS arm64 is
-  `tokc.py`-only so far. The Windows/macOS builds have **not yet
-  run on real hardware** — the v0.2.0 release workflow smoke-runs
-  them on GitHub Windows/Mac runners, and that run is still
-  pending (see below).
-- **AI tools:** seven tools written in Tok — `tokpack`,
+  **proven by running**, and Windows x86-64 + macOS x86-64 are
+  **proven on GitHub's Windows/Intel-macOS runners** (v0.2.0
+  release smoke, both compilers). macOS arm64 is `tokc.py`-only;
+  its v0.2.0 tarball was cross-built on an Intel runner and
+  verified (file/lipo, ad-hoc signature, version) but **not
+  executed** — no Apple Silicon proof yet. Binaries are unsigned
+  (Windows) / ad-hoc signed, not notarised (macOS).
+- **AI tools:** ten tools written in Tok — `tokpack`,
   `tokindex`, `tokdigest`, `tokpatch`, `tokproof`, `tokbrief`,
-  `tokdiag` — plus a 10-tool MCP server so other AIs can call
-  them. Registry listings (official MCP registry, Smithery,
+  `tokdiag`, `tokjanitor`, `tokloop`, `tokweb` — plus a 13-tool
+  MCP server so other AIs can call them. Registry listings (official MCP registry, Smithery,
   Glama) are drafted, not yet submitted.
 - **IDEs:** a web IDE and a native IDE written in Tok itself.
   Both have an AI panel with five providers (Anthropic, OpenAI,
@@ -49,13 +51,13 @@ Family version **0.2.0**, semantic versioning bumped by stage
   Neon, DeepSeek V4.1 Flash; standard API IDs, editable). The AI
   panels are **mock-proven only** — live proof with real keys is
   still owed.
-- **Packages:** one unified `tok` package — `.deb`, `.rpm`,
-  Arch, Linux tarballs, plus a Windows zip and macOS tarballs.
-  **No GitHub Release exists yet:** the v0.2.0 Release lands when
-  the release workflow reruns (openSUSE verify fix + Windows/
-  macOS builder jobs); until then, build from source below.
-- **Tests:** language 268/0, self-host 67/0, differential 249/0,
-  platform 53/0, tools 63/63, MCP 42/42, web IDE 147 AI + 47
+- **Packages:** one unified `tok` package — `.deb` (amd64/
+  arm64), `.rpm` (x86_64/aarch64), Arch, Linux tarball, Windows
+  zip, macOS x86_64/arm64 tarballs, `SHA256SUMS`.
+  **[v0.2.0 is released](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.2.0)**
+  (all release jobs green, incl. openSUSE install verify).
+- **Tests:** language 268/0, self-host 71/0, differential 249/0,
+  platform 65/0, tools 103/103, MCP 55/55, web IDE 147 AI + 47
   engine, native IDE selftest 128 PASS.
 - **Next:** vectorisation and float register allocation (Tok
   writes in fewer tokens than C/Rust in our benchmarks but does
@@ -66,14 +68,13 @@ Family version **0.2.0**, semantic versioning bumped by stage
 ## Install (packages)
 
 One `tok` package installs the whole family: `tokc` compiler,
-`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`/`tokdiag`,
-the `tok-mcp` MCP server (10 tools), the
+`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`/`tokdiag`/`tokjanitor`/`tokloop`/`tokweb`,
+the `tok-mcp` MCP server (13 tools), the
 native `tok-ide`, and the web IDE as static files
 (`/usr/share/tok/web-ide/index.html`), plus examples, spec and
-books. Once the v0.2.0 Release is published (pending — see
-"Where Tok sits now" above), grab the file for your distro from
-the [GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases)
-page, verify it against `SHA256SUMS`, then:
+books. Grab the file for your distro from the
+[v0.2.0 Release](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.2.0),
+verify it against `SHA256SUMS`, then:
 
 ```sh
 sudo apt install ./tok_0.2.0-1_amd64.deb          # Debian/Ubuntu
@@ -95,7 +96,7 @@ cd tok-0.2.0-windows-x86_64
 ```
 
 The zip has native `tokc.exe` + tokpack/tokindex/tokdigest/
-tokpatch/tokbrief/tokdiag `.exe`s, `tokc.py`, web IDE, examples
+tokpatch/tokbrief/tokdiag/tokjanitor/tokloop/tokweb `.exe`s, `tokc.py`, web IDE, examples
 and books. Not in it: `tokproof` (POSIX process model; Windows
 port pending) and `tok-ide` (X11). Assembling Tok output needs
 clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
@@ -112,7 +113,7 @@ cd tok-0.2.0-macos-arm64
 clang hello.s -o hello && ./hello
 ```
 
-All seven tools are in the macOS tarballs; `tok-ide` (X11) is
+All ten tools are in the macOS tarballs; `tok-ide` (X11) is
 not. The arm64 `tokc` binary cannot itself emit arm64 yet
 (`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
 `--target arm64-macos`).
@@ -123,9 +124,10 @@ Tok uses semantic versioning bumped by stage/round: patch for
 fixes, minor for a feature stage, major for breaking changes;
 the whole family shares one version. `tokc --version` (and
 `--version` on every tool and `tok-ide`) reports it. The 0.2.0
-packages include the Windows/macOS cross-build targets and the
-modules/error-values/floats/optimiser work — note those targets
-are cross-assembled+linked only, not yet run on real hardware.
+packages include the Windows/macOS targets and the
+modules/error-values/floats/optimiser work — Windows and macOS
+x86-64 proven on GitHub runners, macOS arm64 cross-built and
+verified but not executed (see matrix).
 Uninstall with `apt remove tok` / `dnf remove tok` /
 `zypper remove tok` / `pacman -R tok`. Packaging sources and
 build script: [`packaging/`](packaging/README.md).
@@ -148,17 +150,18 @@ build script: [`packaging/`](packaging/README.md).
 |---|---|---|
 | `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
 | `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
-| `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
-| `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
+| `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** — `tokc.tok` does not emit arm64 yet. The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
 an alias for it. Without either flag, only assembly (`.s`) is
-written. Honest status: only `riscv64` and `x86_64` (Linux) are
-proven by running; the Windows and macOS targets are
-cross-assembled and linked but have not yet run on real Windows or
-a real Mac, and `arm64-macos` is `tokc.py`-only for now
-(`tokc.tok` does not emit arm64 yet).
+written. Honest status: `riscv64`, `x86_64` (Linux),
+`x86_64-windows` and `x86_64-macos` are proven by running (the
+last two on GitHub's Windows/Intel-macOS runners, v0.2.0 release
+smoke — not on Erin's/Joel's own hardware, and unsigned/not
+notarised). `arm64-macos` is `tokc.py`-only, cross-built and
+verified but not executed.
 
 Cross-compiling notes: on a real Mac with Xcode clang, the emitted
 `.s` also assembles directly with `clang hello.s -o hello`. On
@@ -243,9 +246,9 @@ Examples in `examples/`: `hello`, `fib` (recursion + slices),
 `fizzbuzz`, `primes`, `strings` (arena + mutation), `structs`
 (structs/enums/match), `bench`
 (the optimisation benchmark). All run identically on the two
-proven targets (RISC-V in risky, x86-64 Linux); the Windows/macOS
-targets are cross-built but not yet run on real hardware, so no
-identical-output claim is made for them yet.
+proven targets (RISC-V in risky, x86-64 Linux); Windows/macOS
+x86-64 smoke-ran in the v0.2.0 release CI, and arm64 macOS is
+cross-built only, so no identical-output claim is made for it.
 
 Globals are top-level `name := expr`, initialised in order before
 `main`. Host builtins (all `!io`): `readfile`, `writefile`,
@@ -296,9 +299,9 @@ so it prints usage and exits 2; self-hosting runs natively.
 
 ```sh
 python3 tests/run_tests.py      # 268 passed, 0 failed
-python3 tests/run_selfhost.py   # 67 passed, 0 failed
+python3 tests/run_selfhost.py   # 71 passed, 0 failed
 python3 tests/run_differential.py  # 249 passed, 0 failed
-python3 tests/run_platform.py   # 53 passed, 0 failed
+python3 tests/run_platform.py   # 65 passed, 0 failed
 python3 bench/run_bench.py      # Tok vs C clang -O2, tokens + seconds
 ```
 
@@ -348,11 +351,12 @@ compilers, with the bootstrap fixpoint intact. The self-hosted
 compiler is assembly-only (no `--exe`/`--elf`) and now does
 inlining, register allocation and peephole cleanup toward
 `tokc.py` parity.
-Target honesty: Windows and both macOS targets are implemented
-and cross-assembled+linked in the Linux sandbox, but none has run
-on real Windows/a real Mac yet, and `arm64-macos` is `tokc.py`-only
-(`tokc.tok` does not emit arm64 yet; variadic `extern fn` is also
-unsupported there).
+Target honesty: Windows and macOS x86-64 are proven on GitHub's
+Windows/Intel-macOS runners (v0.2.0 release smoke; unsigned/not
+notarised, not yet run on Erin's/Joel's hardware).
+`arm64-macos` is `tokc.py`-only, cross-built on an Intel runner
+and verified but not executed (`tokc.tok` does not emit arm64
+yet; variadic `extern fn` is also unsupported there).
 
 ## IDEs
 

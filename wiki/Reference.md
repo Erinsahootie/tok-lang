@@ -21,17 +21,17 @@ compile error (message on stderr), 2 usage error.
 |---|---|---|
 | `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
 | `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
-| `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
-| `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
+| `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** — `tokc.tok` does not emit arm64 yet. The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
 an alias for it. Without either flag, only assembly (`.s`) is
 written. Honest status: only `riscv64` and `x86_64` (Linux) are
 proven by running; the Windows and macOS targets are
-cross-assembled and linked but have not yet run on real Windows or
-a real Mac, and `arm64-macos` is `tokc.py`-only for now
-(`tokc.tok` does not emit arm64 yet).
+proven on GitHub's Windows/Intel-macOS runners (v0.2.0 release
+smoke); `arm64-macos` is `tokc.py`-only, cross-built and verified
+but not executed.
 
 Cross-compiling notes: on a real Mac with Xcode clang, the emitted
 `.s` also assembles directly with `clang hello.s -o hello`. On
@@ -92,8 +92,8 @@ On bare-metal RISC-V, `readfile`/`arg` return an empty slice,
 `writefile` returns `false`, `nargs()` returns 0. On Windows the
 host builtins use Win32 console/file I/O with simple command-line
 parsing for `nargs`/`arg`; on macOS they use libSystem. (Windows/
-macOS behaviour is implemented and cross-linked, not yet proven
-on real hardware — see the matrix above.)
+macOS x86-64 behaviour is proven on GitHub's Windows/Intel-macOS
+runners; arm64 macOS is cross-built, not executed — see matrix.)
 
 ## Traps (message, then exit 1)
 

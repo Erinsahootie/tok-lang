@@ -51,7 +51,9 @@ Every package below installs all of it:
 - **`tokc`** — the compiler (modules, error values, f64 floats,
   structs, enums, exhaustive `match`, `extern fn` C interop,
   arena mark/reset, defined wrapping overflow, bounds/div-zero
-  traps; RISC-V + x86-64 Linux proven, Windows/macOS cross-built)
+  traps; RISC-V + x86-64 Linux proven locally, Windows/macOS
+  x86-64 proven on GitHub runners, macOS arm64 cross-built
+  not executed)
 - **`tokpack` / `tokindex` / `tokdigest`** — AI context tools
   written in Tok (pack a repo under a token budget, blast radius
   of a symbol, digest a log without dropping a distinct error)
