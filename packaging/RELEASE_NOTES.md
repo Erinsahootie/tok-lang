@@ -1,9 +1,15 @@
 # Tok v0.2.0 — platforms, language growth, ten AI tools
 
 > New in this release pipeline: a Windows x86-64 zip and macOS
-> x86-64/arm64 tarballs, built and smoke-RUN on GitHub's Windows
-> and macOS runners as part of the release (tokc --version, tool
-> selftests, directory walking, compile+run hello). The Linux
+> x86-64/arm64 tarballs. Windows and macOS x86-64 are built and
+> smoke-RUN on GitHub's Windows / Intel-macOS runners as part
+> of the release (tokc --version, tool selftests, directory
+> walking, compile+run hello). The arm64 tarball is CROSS-built
+> on the Intel runner (Apple Silicon runners never acquired in
+> three attempts) and verified - arm64 Mach-O, valid ad-hoc
+> signature, version strings - but NOT smoke-run: no Apple
+> Silicon execution proof yet, first run on real hardware is
+> yours to report. The Linux
 > packages below are the full family package; the Windows zip
 > omits tokproof (POSIX process model) and tok-ide (X11), the
 > macOS tarballs omit tok-ide. All binaries unsigned/ad-hoc
@@ -133,7 +139,9 @@ clang hello.s -o hello && ./hello
 ```
 
 All ten tools are in the macOS tarballs; `tok-ide` (X11) is
-not. The arm64 `tokc` binary cannot itself emit arm64 yet
+not. The arm64 tarball was cross-built on an Intel CI runner
+and verified but not executed there (see top). The arm64
+`tokc` binary cannot itself emit arm64 yet
 (`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
 `--target arm64-macos`).
 

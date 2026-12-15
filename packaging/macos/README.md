@@ -1,11 +1,15 @@
 # Tok for macOS — packaging
 
 > The release workflow builds `tok-<ver>-macos-x86_64.tar.gz`
-> (macos-15-intel runner) and `tok-<ver>-macos-arm64.tar.gz`
-> (macos-15) with `../build-macos.sh` and smoke-RUNS them there
-> (tokc/tools --version + --selftest, directory walking,
-> compile+run hello) - those runner runs are the real-Mac proof.
-> All eight tools included; tok-ide excluded (X11). Binaries are
+> and `tok-<ver>-macos-arm64.tar.gz`, both on the
+> macos-15-intel runner, with `../build-macos.sh`. x86_64 is
+> smoke-RUN there (tokc/tools --version + --selftest, directory
+> walking, compile+run hello) - that is the real-Mac proof.
+> arm64 is CROSS-built on Intel (macos-15 arm64 runners
+> cancelled 3x for capacity) and verified only (file/lipo arch,
+> codesign --verify, version strings) - NOT executed, no Apple
+> Silicon proof yet. All ten tools included; tok-ide excluded
+> (X11). Binaries are
 > ad-hoc signed (`codesign -s -`), NOT Developer ID signed or
 > notarised: Gatekeeper quarantine applies to downloads. Still
 > draft: Homebrew formula. arm64 caveat: `tokc.tok` does not

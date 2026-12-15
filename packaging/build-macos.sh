@@ -3,12 +3,19 @@
 #   packaging/build-macos.sh <x86_64|arm64> [outdir]  # default dist/
 # Version comes from ../VERSION (single source of truth).
 #
-# Native on a Mac runner (clang assembles+links Tok's .s against
-# libSystem, then ad-hoc codesign); cross-builds from Linux via
-# tokc.py's ld64.lld + generated libSystem.tbd route for content
-# simulation. The CI smoke step RUNS the binaries on
-# macos-15-intel (x86_64) / macos-15 (arm64) - that is the
-# first real-Mac proof.
+# On a Mac runner clang assembles+links Tok's .s against
+# libSystem with -arch <arch>, then ad-hoc codesign. Both CI
+# legs run on macos-15-intel: x86_64 native (smoke-RUN there,
+# real-Mac proof), arm64 CROSS-built on Intel (macos-15 arm64
+# runners cancelled 3x for capacity, runs #4-#6; Erin chose
+# cross-build over waiting). arm64 binaries are verified
+# (file/lipo arch, codesign --verify, version strings) but NOT
+# executed in CI - no Apple Silicon proof yet. codesign ad-hoc
+# signing is arch-independent, and ld64 also ad-hoc signs arm64
+# output at link time, so the cross-built binaries carry the
+# signature arm64 macOS requires to run at all. Cross-builds
+# from Linux via tokc.py's ld64.lld + generated libSystem.tbd
+# route remain for content simulation.
 #
 # Contents: bin/tokc + all eight tools (tokpack tokindex
 # tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb),
@@ -82,11 +89,18 @@ grep -q 'clock_gettime(6, addr(ts))' "$work/src/proof.tok" || {
 build_bin() { # src.tok name
   if [ "$(uname -s)" = "Darwin" ]; then
     python3 tokc.py "$1" --target "$arch-macos" -o "$work/$2.s" >/dev/null
-    clang "$work/$2.s" -o "$stage/bin/$2"
+    # -arch is load-bearing for the arm64-on-Intel cross leg:
+    # without it clang targets the host (x86_64) and rejects
+    # arm64 assembly.
+    clang -arch "$arch" "$work/$2.s" -o "$stage/bin/$2"
     # ad-hoc sign: required to run arm64 at all; x86_64 harmless.
-    # This is NOT Developer ID signing/notarisation - downloads
-    # will still hit Gatekeeper quarantine (see README-MACOS).
+    # Signing works cross-arch on an Intel host (ld64 also
+    # ad-hoc signs arm64 at link time). This is NOT Developer ID
+    # signing/notarisation - downloads will still hit Gatekeeper
+    # quarantine (see README-MACOS). Verify so a silent unsigned
+    # arm64 binary can never ship.
     codesign -s - --force "$stage/bin/$2"
+    codesign --verify --strict "$stage/bin/$2"
   else
     python3 tokc.py "$1" --target "$arch-macos" --exe \
       -o "$work/$2" >/dev/null
@@ -108,6 +122,11 @@ build_bin "$work/src/loop.tok" tokloop
 build_bin "$work/src/web.tok" tokweb
 # tok-ide: excluded (X11).
 
+cross_note=""
+[ "$arch" = arm64 ] && cross_note="Cross-built on an Intel CI runner and verified (arch, signature,
+version strings) but not smoke-run on Apple Silicon in CI yet;
+the arm64 tokc binary cannot itself emit arm64 - use tokc.py
+for --target arm64-macos."
 cp tokc.py VERSION SPEC.md README.md LICENSE AGENTS.md llms.txt \
    CHANGELOG.md "$stage/"
 cp -r examples book wiki "$stage/"
@@ -115,6 +134,7 @@ mkdir -p "$stage/web-ide"
 cp "$web_src/index.html" "$stage/web-ide/" 2>/dev/null || true
 cat > "$stage/README-MACOS.txt" <<EOF
 Tok $version for macOS $arch (ad-hoc signed only, NOT notarised).
+$cross_note
 Gatekeeper will quarantine a downloaded tarball: either
 right-click the binary and choose Open the first time, or run
   xattr -dr com.apple.quarantine tok-$version-macos-$arch
