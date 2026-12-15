@@ -1,5 +1,10 @@
 # Tok v0.1.0 — first packaged release
 
+> Note (added after 0.1.0, draft): Windows/macOS compiler targets
+> now exist as cross-built code, but the 0.1.0 packages below
+> predate them and were not rebuilt; see the drafts in
+> `packaging/windows/` and `packaging/macos/`.
+
 Tok is a small programming language designed for an AI to write:
 fewest tokens, one way to do each thing, no undefined behaviour,
 effects in the signature, and assembly you can predict and verify.
@@ -19,9 +24,13 @@ Every package below installs all of it:
 - **`tokpack` / `tokindex` / `tokdigest`** — AI context tools
   written in Tok (pack a repo under a token budget, blast radius
   of a symbol, digest a log without dropping a distinct error)
+- **`tokpatch` / `tokproof` / `tokbrief`** — AI work tools
+  written in Tok (anchored all-or-nothing patches that refuse on
+  drift, proof receipts tying a test run to its exact tree, repo
+  briefs — llms.txt/AGENTS.md — inside a token budget)
 - **`tok-mcp`** — MCP server exposing the tools and compiler to
-  other AIs (tokpack, tokindex, tokdigest, tok_compile, tok_run,
-  tok_reference)
+  other AIs (9 tools: tokpack, tokindex, tokdigest, tokpatch,
+  tokproof, tokbrief, tok_compile, tok_run, tok_reference)
 - **`tok-ide`** — native IDE written in Tok (X11/XWayland)
 - **Web IDE** — static files at `/usr/share/tok/web-ide/index.html`
 - Examples, SPEC.md, both books (Programming in Tok; Tok for AI),
@@ -84,7 +93,8 @@ tok-ide                # native IDE (needs a display)
 `sudo apt remove tok` / `sudo dnf remove tok` /
 `sudo zypper remove tok` / `sudo pacman -R tok`.
 Binary tarball: remove `tokc tokc-native tokpack tokindex
-tokdigest tok-ide tok-mcp` from `$PREFIX/bin` and
+tokdigest tokpatch tokproof tokbrief tok-ide tok-mcp` from
+`$PREFIX/bin` and
 `$PREFIX/share/tok`, `$PREFIX/share/doc/tok`.
 
 MIT licence. Packages are unsigned (no signing key yet) — your

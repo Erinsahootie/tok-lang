@@ -20,7 +20,8 @@ Language and compiler at this release:
   signatures.
 - Self-hosting: `tokc.tok` compiles itself; bootstrap fixpoint
   byte-identical between stages.
-- Whole family in one package: tokpack/tokindex/tokdigest,
-  tok-mcp MCP server, native tok-ide, web IDE static files.
+- Whole family in one package: tokpack/tokindex/tokdigest/
+  tokpatch/tokproof/tokbrief, tok-mcp MCP server (9 tools),
+  native tok-ide, web IDE static files.
 - Docs: SPEC.md, Programming in Tok (humans), Tok for AI,
   examples, man page.

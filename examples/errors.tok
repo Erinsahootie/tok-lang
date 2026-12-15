@@ -1,0 +1,28 @@
+// Error values: !T is Ok(T) or Err(i64 code). ok/err construct
+// in a !T context, match handles both arms exhaustively, and
+// expr? propagates Err from the enclosing !T function.
+fn div(a:i64, b:i64) -> !i64 {
+  if b == 0 { ret err(1) }
+  ret ok(a / b)
+}
+fn calc() -> !i64 {
+  x := div(20, 2)?
+  y := div(x, 5)?
+  ret ok(y + 100)
+}
+fn load() -> !i64 !io {
+  data := tryreadfile("examples/hello.tok")?
+  ret ok(len(data))
+}
+fn main() !io {
+  print(match calc() { Ok(v) => v, Err(e) => 0 - e })
+  print(" ")
+  print(match div(1, 0) { Ok(v) => v, Err(e) => e })
+  print(" ")
+  print(match load() { Ok(n) => n, Err(e) => 0 - e })
+  print(" ")
+  print(match tryreadfile("nope-xyz.txt") {
+    Ok(d) => len(d), Err(e) => e
+  })
+  print("\n")
+}

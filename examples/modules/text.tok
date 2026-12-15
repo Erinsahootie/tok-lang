@@ -1,0 +1,9 @@
+use "math.tok"
+// text helpers; also uses math (diamond include, included once)
+fn banner(n:i64) !io {
+  print("square=")
+  print(square(n))
+  print(" cube=")
+  print(cube(n))
+  print("\n")
+}

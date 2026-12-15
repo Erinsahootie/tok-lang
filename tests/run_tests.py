@@ -192,6 +192,78 @@ fn main() !io {
   print("\\n")
 }
 """, "6\n", 0),
+ ("errors-ok-err-match", """
+fn div(a:i64, b:i64) -> !i64 {
+  if b == 0 { ret err(1) }
+  ret ok(a / b)
+}
+fn main() !io {
+  print(match div(20, 2) { Ok(v) => v, Err(e) => 0 - e })
+  print(" ")
+  print(match div(1, 0) { Ok(v) => v, Err(e) => e })
+  print("\\n")
+}
+""", "10 1\n", 0),
+ ("errors-propagate", """
+fn div(a:i64, b:i64) -> !i64 {
+  if b == 0 { ret err(7) }
+  ret ok(a / b)
+}
+fn calc(b:i64) -> !i64 {
+  x := div(20, 2)?
+  y := div(x, b)?
+  ret ok(y + 100)
+}
+fn main() !io {
+  print(match calc(5) { Ok(v) => v, Err(e) => 0 - e })
+  print(" ")
+  print(match calc(0) { Ok(v) => v, Err(e) => e })
+  print("\\n")
+}
+""", "102 7\n", 0),
+ ("errors-slice-payload", """
+fn f(n:i64) -> ![]u8 {
+  if n == 0 { ret err(3) }
+  ret ok("tok")
+}
+fn main() !io {
+  print(match f(1) { Ok(s) => len(s), Err(e) => e })
+  print(" ")
+  print(match f(0) { Ok(s) => len(s), Err(e) => e })
+  print("\\n")
+}
+""", "3 3\n", 0),
+ ("floats", """
+fn area(r:f64) -> f64 { ret 3.141592653589793 * r * r }
+fn main() !io {
+  print(1.5 + 2.25); print(" ")
+  print(area(2)); print(" ")
+  print(0.1 + 0.2); print(" ")
+  print(10.0 / 3.0); print(" ")
+  print(i64(9.99)); print(" ")
+  print(f64(7) / 2); print(" ")
+  print(1.0 / 0.0); print(" ")
+  print(0.0 / 0.0); print(" ")
+  print(-0.0); print(" ")
+  print(1.5e20); print(" ")
+  print(2.5e-7); print("\\n")
+}
+""", "3.75 12.566371 0.3 3.333333 9 3.5 inf nan -0.0 1.5e20 2.5e-7\n", 0),
+ ("floats-compare-slice", """
+fn main() !io {
+  xs := [1.5, 2.5, 3.0]
+  s := 0.0
+  for x in xs { s += x }
+  print(s); print(" ")
+  print(1.5 < 2.5); print(" ")
+  print(2.5 <= 2.5); print(" ")
+  print(3.5 > 2.5); print(" ")
+  print(3.5 >= 3.5); print(" ")
+  n := 0.0 / 0.0
+  print(n == n); print(" ")
+  print(n != n); print("\\n")
+}
+""", "7.0 true true true true false true\n", 0),
  ("struct-addr-layout", """
 struct Ev { kind:i32, pad:i32, x:i64 }
 fn main() !io {
@@ -266,6 +338,14 @@ ERR_CASES = [
  ("struct-recursive", "struct P{x:P} fn main() !io { print(1)}", "contains itself by value"),
  ("extern-struct-by-value", "struct P{x:i64} extern fn f(p:P) -> i64 fn main() !io { print(1)}", "extern fn cannot"),
  ("print-struct", "struct P{x:i64} fn main() !io { p:=P{x:1}; print(p)}", "cannot print P"),
+ ("err-try-nonresult", "fn f() -> i64 { ret 1 } fn main() !io { print(f()?) }", "? needs a !T"),
+ ("err-try-nonresult-fn", "fn g() -> !i64 { ret ok(1) } fn f() -> i64 { ret g()? } fn main() !io { print(f()) }", "enclosing function"),
+ ("err-ok-no-context", "fn main() !io { x := ok(1); print(1) }", "needs a !T context"),
+ ("err-double-result", "fn f() -> !!i64 { ret ok(1) } fn main() !io { print(1) }", "one ! is enough"),
+ ("err-slice-of-result", "fn f(xs:[]!i64) -> i64 { ret 1 } fn main() !io { print(1) }", "slice of !T"),
+ ("float-mod", "fn main() !io { print(1.5 % 1.0) }", "% needs integers"),
+ ("float-int-mix", "fn main() !io { x := 1; print(x + 1.5) }", "differ"),
+ ("err-match-not-exhaustive", "fn f() -> !i64 { ret ok(1) } fn main() !io { print(match f() { Ok(v) => v }) }", "not exhaustive"),
 
 ]
 
@@ -393,6 +473,50 @@ for opt in (True, False):
     except tokc.Err as ex:
         check(f"err/quirk-dead-params7-x86/{opt}",
               "argument registers" in str(ex), str(ex))
+
+# modules: use "file.tok" leading-block inclusion, diamond
+# include-once, cycle + missing-file errors (both compilers are
+# exercised: tokc.py here, tokc.tok in run_selfhost via tokc.tok
+# itself plus the examples/modules build in run_platform)
+try:
+    mod_src = open(os.path.join(os.path.dirname(__file__), "..",
+                                "examples", "modules",
+                                "main.tok")).read()
+    mod_dir = os.path.join(os.path.dirname(__file__), "..",
+                           "examples", "modules")
+    for target in ("x86_64", "riscv64"):
+        for opt in (True, False):
+            asm = tokc.compile_source(mod_src, target, opt=opt,
+                                      base_dir=mod_dir)
+            base = os.path.join(TMP, f"mod-{target}-{opt}")
+            open(base + ".s", "w").write(asm)
+            tokc.build_elf(base + ".s", base + ".elf", target)
+            cmd = ([RISKY, "--system", base + ".elf"]
+                   if target == "riscv64" else [base + ".elf"])
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=30)
+            check(f"modules/{target}/{'opt' if opt else 'noopt'}",
+                  r.stdout == "square=16 cube=64\n81\n"
+                  and r.returncode == 0,
+                  f"got {r.stdout!r} code={r.returncode}")
+    for name, files, needle in (
+            ("cycle", {"a.tok": 'use "b.tok"\nfn main() !io { print(1) }',
+                       "b.tok": 'use "a.tok"\nfn f() -> i64 { ret 1 }'},
+             "use cycle"),
+            ("missing", {"a.tok": 'use "nope.tok"\nfn main() !io { print(1) }'},
+             "cannot read")):
+        d = os.path.join(TMP, "moderr-" + name)
+        os.makedirs(d, exist_ok=True)
+        for fn, text in files.items():
+            open(os.path.join(d, fn), "w").write(text)
+        try:
+            tokc.compile_source(files["a.tok"], "x86_64", base_dir=d)
+            check(f"modules-err/{name}", False, "compiled")
+        except tokc.Err as ex:
+            check(f"modules-err/{name}", needle in str(ex), str(ex))
+except Exception as ex:
+    check("modules", False, str(ex)[:200])
+
 
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)

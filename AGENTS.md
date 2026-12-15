@@ -1,22 +1,55 @@
 # AGENTS.md — Tok, for coding AIs
 
-Tok is a small systems language designed for an AI author: fewest
-tokens, one way to do each thing, no undefined behaviour, effects
-in signatures, predictable source-annotated assembly. Targets:
-RISC-V (bare-metal, risky emulator) and x86-64 (native Linux).
-Self-hosting. MIT.
+Tok is a small systems language designed for an AI author: twin
+goals fewest tokens and fastest compiled code (evidence in
+`bench/`; clang -O2 still wins, say so), one way to do each
+thing, no undefined behaviour, effects
+in signatures, predictable source-annotated assembly. Five
+targets (matrix below); RISC-V and x86-64 Linux proven by
+running, Windows/macOS cross-built only so far. Self-hosting
+(except arm64, `tokc.py`-only). MIT.
+
+## Targets
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable (`--elf` alias); assembly-only needs
+no clang. Windows `.s` needs clang + lld-link (MSVC `ml64` does
+not accept GAS Intel syntax); unsigned `.exe` may trigger
+SmartScreen. On a real Mac, Xcode `clang hello.s -o hello` works;
+ad-hoc-signed arm64 runs locally, distribution needs Developer ID
+signing + notarisation or right-click-open /
+`xattr -dr com.apple.quarantine`. Never claim Windows/macOS
+targets run — they are cross-assembled+linked only. Never claim
+compiler parity for `arm64-macos`: `tokc.tok` does not emit arm64
+yet, and variadic `extern fn` is unsupported there.
 
 ## Before writing Tok
 
 Read `book/Tok-for-AI.md` (or call the `tok_reference` MCP tool
 from tok-tools). Generate only the implemented subset. DO NOT
-EMIT: floats, `ptr T`, error values,
-shifts/bitwise, nested slices, imports/modules, closures, `++`,
+EMIT: `ptr T`,
+shifts/bitwise, nested slices, closures, `++`,
 ternary, format strings, implicit conversions. Workarounds are in
 the book §13 (`*`/`/`/`%` by powers of two for shifts, arena
 buffers for strings).
 
-Core facts: types `i64 i32 u8 bool []T` (slice = ptr+len) plus
+Core facts: types `i64 i32 u8 bool f64 []T !T` (slice = ptr+len;
+`!T` = Ok(T)/Err(i64), `ok(v)`/`err(code)` context-typed,
+`expr?` propagates, exhaustive `match Ok/Err`;
+`tryreadfile`/`trywritefile` return `!T`, empty file = failure;
+no `[]!T`) plus
+modules (leading `use "file.tok"` only, one namespace,
+include-once, cycles error, paths relative to importing file),
+floats (literals `1.5`/`1e10`, integer literals adapt in f64
+context, explicit `f64(x)`/`i64(x)` conversions, IEEE div-zero,
+print fixed-6-trimmed/scientific, RISC-V `-march=rv64imfd`),
 structs/enums with exhaustive `match` (C layout, value copies,
 ≤16B in 2 registers, larger hidden pointer/sret, `addr(p)` for C);
 `:=` declares; one loop (`for i in 0..n`, `for x in xs`,
@@ -31,14 +64,17 @@ ptr+len, pointers are `i64` via `addr()`, no aggregate by value).
 ## Build / test
 
 ```sh
-python3 tokc.py examples/fib.tok --target x86_64 --elf -o /tmp/fib.elf && /tmp/fib.elf
+python3 tokc.py examples/fib.tok --target x86_64 --exe -o /tmp/fib.elf && /tmp/fib.elf
+python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello  # -> hello.exe, cross-built only
+python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello     # tokc.py only, cross-built only
 python3 tokc.py examples/fib.tok            # RISC-V assembly
 python3 tests/run_tests.py                  # main suite
 python3 tests/run_selfhost.py               # bootstrap fixpoint + self-hosted runs
 ```
 
-Assembly-only needs no clang; `--elf` needs clang+ld (x86-64) or
-clang+ld.lld (RISC-V).
+Assembly-only needs no clang; `--exe` (alias `--elf`) needs
+clang+ld (x86-64 Linux), clang+ld.lld (RISC-V), clang+lld-link
+(Windows), or clang+ld64.lld (macOS).
 
 ## Changing the language
 
@@ -46,13 +82,17 @@ The compiler exists twice: `tokc.py` and `tokc.tok` (Tok in Tok).
 Any language/compiler change MUST land in both, keep the
 bootstrap fixpoint byte-identical (stage1 assembly == stage2),
 update SPEC.md + both books, and keep both test suites green.
+Current exception: `arm64-macos` codegen is `tokc.py`-only in
+this stage (`tokc.tok` does not emit arm64 yet) — do not claim
+parity for it.
 See CONTRIBUTING.md. Design rules: one way to do each thing, no
 undefined behaviour ever, effects visible, token economy, humans
 must still be able to read it.
 
 ## Sibling repos
 
-- `../tok-tools` — tokpack/tokindex/tokdigest + MCP server
+- `../tok-tools` — tokpack/tokindex/tokdigest/tokpatch/tokproof/
+  tokbrief/tokdiag + MCP server (10 tools)
   (`mcp/tok_mcp_server.py`): prefer tokpack over reading whole
   repos, tokindex before changing a symbol, tokdigest over raw
   logs. If you have MCP, connect it; config in tok-tools/mcp/README.md.

@@ -49,7 +49,7 @@ SECTIONS { . = 0x80000000;
 
 def assemble_riscv(asm, elf):
     obj = asm + ".o"
-    r = run(["clang", "--target=riscv64", "-march=rv64im",
+    r = run(["clang", "--target=riscv64", "-march=rv64imfd",
              "-mabi=lp64", "-c", asm, "-o", obj])
     assert r.returncode == 0, r.stderr
     ld = asm + ".ld"

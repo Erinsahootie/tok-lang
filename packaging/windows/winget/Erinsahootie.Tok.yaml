@@ -1,0 +1,49 @@
+# DRAFT winget manifest for Tok — NOT submitted, NOT installable yet.
+# Placeholder version, placeholder URL, placeholder SHA256 (TODO).
+# The dist/ 0.1.0 packages predate Windows/macOS support and were not
+# rebuilt; no Windows zip exists yet, and the x86_64-windows target
+# has not yet run on real Windows. Before submitting to
+# microsoft/winget-pkgs: publish a real zip, fill in the real URL +
+# SHA256, convert to the multi-file manifest layout winget-pkgs
+# requires (e.g. via wingetcreate), `winget validate`, and test
+# `winget install --manifest` on a real Windows machine.
+PackageIdentifier: Erinsahootie.Tok
+PackageVersion: 0.1.0 # TODO placeholder — set to the real release version
+PackageLocale: en-US
+Publisher: Erin
+PublisherUrl: https://github.com/Erinsahootie
+PublisherSupportUrl: https://github.com/Erinsahootie/tok-lang/issues
+PackageName: Tok
+PackageUrl: https://github.com/Erinsahootie/tok-lang
+License: MIT
+LicenseUrl: https://github.com/Erinsahootie/tok-lang/blob/main/LICENSE
+ShortDescription: Small programming language designed for an AI to write; compiles to RISC-V, x86-64 Linux/Windows, and macOS assembly.
+Description: |-
+  Tok is a small systems language designed for an AI author: fewest
+  tokens, one way to do each thing, no undefined behaviour, effects
+  in signatures, predictable source-annotated assembly. This package
+  is a DRAFT: it would install the tokc compiler (tokc.py, needs
+  Python 3) plus examples and docs. Windows target output is
+  cross-built and not yet proven on real Windows.
+Tags:
+  - compiler
+  - programming-language
+  - tok
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    # TODO placeholder URL — replace with the real release asset URL.
+    InstallerUrl: https://github.com/Erinsahootie/tok-lang/releases/download/v0.1.0/tok-0.1.0-windows-x86_64.zip
+    # TODO placeholder SHA256 — replace with the real zip checksum.
+    # All-zeroes on purpose so this draft can never pass validation
+    # or install by accident.
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: tok-0.1.0-windows-x86_64\tokc.cmd
+        PortableCommandAlias: tokc
+    # TODO: declare the Python 3 dependency (or bundle a native
+    # tokc.exe later) and decide on code signing — unsigned
+    # downloads may trigger SmartScreen.
+ManifestType: singleton
+ManifestVersion: 1.6.0

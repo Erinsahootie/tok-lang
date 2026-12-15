@@ -2,16 +2,33 @@
 
 Tok's compiler exists twice: `tokc.py` (Python, the bootstrap)
 and `tokc.tok` — the full compiler written in Tok itself: lexer,
-parser, checker, optimiser, and code generators for both RISC-V
-and x86-64, emitting source-annotated assembly. No
+parser, checker, optimiser, and code generators for RISC-V,
+x86-64 Linux, x86-64 Windows, and x86-64 macOS — every target
+except `arm64-macos`, which is `tokc.py`-only in this stage
+(`tokc.tok` does not emit arm64 yet, so compiler parity does not
+cover that target) — emitting source-annotated assembly. No
 special-casing its own source, no embedded output, no calling
 Python. Data structures are parallel arena arrays; names are
 (offset, length) pairs into the source.
 
+## Targets, and who emits them
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+The self-hosted compiler emits assembly only (no `--exe`/`--elf`);
+`--exe` above is `tokc.py` assembling+linking for you. The
+bootstrap proof below runs on x86-64 Linux, a proven target.
+
 ## The bootstrap proof
 
 ```sh
-python3 tokc.py tokc.tok --target x86_64 --elf -o A.elf  # stage 0
+python3 tokc.py tokc.tok --target x86_64 --exe -o A.elf  # stage 0
 ./A.elf tokc.tok --target x86_64 -o B.s                  # stage 1
 clang -c B.s -o B.o && ld -o B.elf B.o
 ./B.elf tokc.tok --target x86_64 -o C.s                  # stage 2
@@ -36,19 +53,22 @@ builtins return defined failure, so it prints usage and exits 2.
 | `tokc.py` | 1,743 | 77,346 | 20,047 |
 
 More lines (one statement per line), but fewer tokens and
-slightly fewer characters — while carrying both backends, the
+slightly fewer characters — while carrying the backends, the
 checker, and the optimiser. The language working as designed.
 
 ## Honest differences
 
 The self-hosted optimiser does constant folding, dead-function
 and dead-branch elimination, strength reduction, provable
-bounds-check removal, and tail calls — but not inlining, register
+bounds-check removal, tail calls, inlining, register
 allocation, or peephole cleanup, so its output is slower on hot
 loops than the Python compiler's. It is deterministic, which is
 what makes the fixpoint exact. It emits assembly only (no
-`--elf`); assemble/link with clang + ld.
+`--exe`/`--elf`); assemble/link with clang + ld (lld-link for
+Windows, ld64.lld / Xcode clang for macOS). And the one parity
+exception, plainly: `arm64-macos` codegen is in `tokc.py` only —
+`tokc.tok` does not emit arm64 yet.
 
 The proof is a test suite: `python3 tests/run_selfhost.py`
-(37 checks: fixpoint, examples compiled by the self-hosted
-compiler for both targets and run, error cases rejected).
+(67 checks: fixpoint, examples compiled by the self-hosted
+compiler for the proven targets and run, error cases rejected).

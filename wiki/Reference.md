@@ -7,17 +7,50 @@ machine-readable version is *Tok for AI* in `book/`.
 ## Compiler
 
 ```
-python3 tokc.py FILE.tok [--target riscv64|x86_64] [--elf] [--no-opt] [-o OUT]
+python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [-o OUT]
 ```
 
 Default target is `riscv64`; default output is assembly beside
-the source. `--elf` also assembles/links (RISC-V: clang + ld.lld;
-x86-64: clang + ld). `--no-opt` selects the naive reference
-mapping. Exit codes: 0 success, 1 compile error (message on
-stderr), 2 usage error.
+the source. `--exe` also assembles/links an executable (`--elf` is
+kept as an alias): RISC-V clang + ld.lld, x86-64 Linux clang + ld,
+Windows clang + lld-link, macOS clang + ld64.lld. `--no-opt`
+selects the naive reference mapping. Exit codes: 0 success, 1
+compile error (message on stderr), 2 usage error.
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
+| `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable as well as assembly; `--elf` is kept as
+an alias for it. Without either flag, only assembly (`.s`) is
+written. Honest status: only `riscv64` and `x86_64` (Linux) are
+proven by running; the Windows and macOS targets are
+cross-assembled and linked but have not yet run on real Windows or
+a real Mac, and `arm64-macos` is `tokc.py`-only for now
+(`tokc.tok` does not emit arm64 yet).
+
+Cross-compiling notes: on a real Mac with Xcode clang, the emitted
+`.s` also assembles directly with `clang hello.s -o hello`. On
+Windows the `.s` needs clang + lld-link — MSVC's `ml64` does **not**
+accept GAS Intel syntax. An unsigned Windows `.exe` may trigger
+SmartScreen. On macOS, an ad-hoc-signed arm64 binary runs locally,
+but distributing to other Macs needs Developer ID signing +
+notarisation, or users must right-click-open / run
+`xattr -dr com.apple.quarantine` on it.
+
+Windows `extern fn` uses the Win64 ABI (`rcx, rdx, r8, r9`,
+shadow space, stack arguments); cross-link stubs assume externs
+live in `kernel32.dll`/`msvcrt.dll`. macOS targets link libSystem
+(`write`/`exit`/stdio file I/O) with a `_main` entry; variadic
+`extern fn` is not supported on `arm64-macos`.
 
 The self-hosted compiler (`tokc.tok`, see [[Self-Hosting]])
-accepts the same flags except `--elf`.
+accepts the same target flags except `--exe`/`--elf` — and except
+`arm64-macos`, which it does not emit yet (`tokc.py` only).
 
 ## Types
 
@@ -56,7 +89,11 @@ Compound assignment: `+= -= *=` (including `xs[i] += v`, `p.x += v`).
 | `exit` | `(i64) -> never` | yes |
 
 On bare-metal RISC-V, `readfile`/`arg` return an empty slice,
-`writefile` returns `false`, `nargs()` returns 0.
+`writefile` returns `false`, `nargs()` returns 0. On Windows the
+host builtins use Win32 console/file I/O with simple command-line
+parsing for `nargs`/`arg`; on macOS they use libSystem. (Windows/
+macOS behaviour is implemented and cross-linked, not yet proven
+on real hardware — see the matrix above.)
 
 ## Traps (message, then exit 1)
 
@@ -67,8 +104,15 @@ On bare-metal RISC-V, `readfile`/`arg` return an empty slice,
 
 ## Limits
 
-- One file; no modules/imports yet.
-- At most 8 (RISC-V) / 6 (x86-64) argument registers; a slice or
+- Modules: leading `use "file.tok"` lines only, one namespace,
+  include-once, cycles are compile errors, paths relative to the
+  importing file. Error values `!T` with context-typed
+  `ok(v)`/`err(code)`, postfix `?` propagation, exhaustive
+  `match Ok/Err`; no `[]!T`. Floats `f64`: literals `1.5`/`1e10`,
+  integer literals adapt in f64 context, explicit conversions,
+  IEEE division by zero, print fixed-6-trimmed/scientific.
+- At most 8 (RISC-V) / 6 (x86-64 targets) argument registers for
+  Tok functions; a slice or
   ≤16-byte struct/enum takes two, larger aggregates a hidden
   pointer (+1 sret for large returns). Compile error, checked
   before optimisation.

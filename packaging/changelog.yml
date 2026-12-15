@@ -2,4 +2,4 @@
   date: "2026-12-15T00:58:00-07:00"
   packager: "Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>"
   changes:
-    - note: "First packaged release: tokc for RISC-V and x86-64, structs/enums/match, extern fn, examples, spec, books, man page."
+    - note: "First packaged release: tokc for RISC-V and x86-64, structs/enums/match, extern fn, tokpack/tokindex/tokdigest/tokpatch/tokproof/tokbrief, tok-mcp (9 tools), native + web IDEs, examples, spec, books, man page."

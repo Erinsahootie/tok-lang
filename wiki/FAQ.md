@@ -51,21 +51,51 @@ never beats defined: no UB tricks.
 
 ## What is not implemented yet?
 
-Floats, error values, raw pointers
+Raw pointers
 (`ptr T`), shifts/bitwise operators,
-nested slices, modules/imports, and named arenas with free.
+nested slices, slices/arrays of `!T`, and named arenas with free.
 These are designed in `SPEC.md` and flagged **[spec]** there.
-The implemented subset is one file, integer/bool/slice — enough
+The implemented subset is multi-file (`use "file.tok"`),
+integer/bool/f64/slice plus structs/enums/`match`, error values
+(`!T`/`ok`/`err`/`?`, `tryreadfile`/`trywritefile`), arena
+mark/reset, and `extern fn` — enough
 for real programs and a self-hosting compiler, not yet enough
-for a kernel. Next: error values.
+for a kernel.
 
 ## Can Tok call C?
 
 Yes — `extern fn` is implemented in both compilers (SPEC §9):
-declare `extern fn puts(s:[]u8) -> i32 !io`, link x86-64
-programs through libc (`--elf --link X11` for Xlib), and call
-C directly. The native IDE (tok-native-ide) is written in Tok
-this way. C calling back into Tok is not supported yet.
+declare `extern fn puts(s:[]u8) -> i32 !io`, link x86-64 Linux
+programs through libc (`--exe --link X11` for Xlib; `--elf` is an
+alias), and call C directly. The native IDE (tok-native-ide) is
+written in Tok this way. On Windows, externs use the Win64 ABI
+(`rcx, rdx, r8, r9`, shadow space, stack arguments) and cross-link
+stubs assume `kernel32.dll`/`msvcrt.dll`; on macOS they resolve
+against libSystem — except variadic externs (e.g. `printf` with
+extra args), which are not supported on `arm64-macos`. C calling
+back into Tok is not supported yet.
+
+## Does Tok run on Windows / macOS?
+
+Implemented and cross-built, not yet proven on real hardware.
+Only RISC-V (risky) and x86-64 Linux have actually run:
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds the executable (`--elf` kept as an alias). On a
+real Mac with Xcode clang, `clang hello.s -o hello` assembles the
+emitted assembly directly; on Windows the `.s` needs clang +
+lld-link (MSVC `ml64` does not accept GAS Intel syntax) and an
+unsigned `.exe` may trigger SmartScreen. Ad-hoc-signed arm64
+binaries run locally on macOS; distributing to other Macs needs
+Developer ID signing + notarisation, or users right-click-open /
+`xattr -dr com.apple.quarantine` them.
 
 ## Where do I learn it?
 

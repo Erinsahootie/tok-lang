@@ -1,27 +1,37 @@
 #!/usr/bin/env python3
 """tokc — compiler for Tok, a small language for AI authors.
 
-Compiles a Tok source file to RISC-V (RV64IM) assembly with the
-source line above each block, then (with --elf) assembles+links it
-with clang/ld.lld into a bare-metal ELF for the risky emulator.
+Targets (--target NAME, default riscv64):
+    riscv64        RISC-V bare-metal ELF, runs in risky (proven)
+    x86_64         x86-64 Linux ELF, native (proven; alias
+                   x86_64-linux)
+    x86_64-windows Windows x86-64 PE32+ .exe, Win32 I/O, no CRT
+                   (cross-assembled+linked; not yet run on real
+                   Windows)
+    x86_64-macos   macOS x86-64 Mach-O, libSystem (cross-linked;
+                   not yet run on a real Mac)
+    arm64-macos    macOS arm64 Mach-O, libSystem, ad-hoc signed
+                   (tokc.py only; tokc.tok does not emit arm64
+                   yet; cross-linked, not run on real hardware)
 
-    tokc.py prog.tok            -> prog.s   (assembly only)
-    tokc.py prog.tok --elf      -> prog.s + prog.elf
-    tokc.py prog.tok -o out.elf --elf
-    tokc.py prog.tok --target x86_64 --elf --link X11
-        (a program using `extern fn` links through clang/libc
-        instead of bare ld; --link NAME adds -lNAME, repeatable)
+    tokc.py prog.tok                        -> prog.s (assembly)
+    tokc.py prog.tok --target x86_64 --exe  -> prog.s + prog.elf
+    tokc.py prog.tok --target x86_64-windows --exe -> prog.exe
+    tokc.py prog.tok --target arm64-macos --exe    -> prog
+        (--elf is kept as an alias of --exe; --link NAME adds a
+        library for extern fn programs, repeatable)
 
-Design notes live in SPEC.md. This file is deliberately one readable
-pass per stage: lex -> parse -> check -> emit. No dependencies.
+Assembly carries the source line above each block. Design notes
+live in SPEC.md. One readable pass per stage: lex -> parse ->
+check -> emit. No dependencies.
 """
-import re, subprocess, sys, os
+import re, struct, subprocess, sys, os
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
             "true","false","extern","struct","enum","match"}
 TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","=>"]
-ONE = set("(){}[],:;+-*/%<>=!.")
+ONE = set("(){}[],:;+-*/%<>=!.?")
 ESC = {"n":"\n","t":"\t","r":"\r","0":"\0","\\":"\\",'"':'"',"'":"'"}
 
 class Err(Exception):
@@ -53,10 +63,26 @@ def lex(src):
                 j=i+2
                 while j<n and (src[j] in "0123456789abcdefABCDEF_"): j+=1
                 v=int(src[i:j].replace("_",""),16)
-            else:
+                toks.append(Tok("int",v,line)); i=j; continue
+            while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
+            is_float=False
+            # 1.5 / 1e10 / 1.5e-3; a '.' only joins if a digit
+            # follows, so 0..n ranges and field access still lex
+            if j+1<n and src[j]=="." and src[j+1].isdigit():
+                is_float=True; j+=1
                 while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
-                v=int(src[i:j].replace("_",""))
-            toks.append(Tok("int",v,line)); i=j; continue
+            if j<n and src[j] in "eE":
+                k=j+1
+                if k<n and src[k] in "+-": k+=1
+                if k<n and src[k].isdigit():
+                    is_float=True; j=k
+                    while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
+            text=src[i:j].replace("_","")
+            if is_float:
+                toks.append(Tok("float",float(text),line))
+            else:
+                toks.append(Tok("int",int(text),line))
+            i=j; continue
         if c=='"':
             j=i+1; out=[]
             while j<n and src[j]!='"':
@@ -146,11 +172,19 @@ class Parser:
         return (kw.val,kw.line,name,members)
 
     def parse_type(s):
+        if s.accept("!"):
+            inner=s.parse_type()
+            if inner.startswith("!"):
+                raise Err("!!T is not a type; one ! is enough",
+                          s.peek().line)
+            return "!"+inner
         if s.accept("["):
             s.expect("]")
             et=s.parse_type()
             if et.startswith("[]"):
                 raise Err("nested slices are not in the subset",s.peek().line)
+            if et.startswith("!"):
+                raise Err("slice of !T is not in the subset",s.peek().line)
             return "[]"+et
         t=s.expect_id()
         return t.val  # scalar or declared struct/enum; checker validates
@@ -267,6 +301,8 @@ class Parser:
             if s.accept("["):
                 idx=s.parse_expr(); s.expect("]")
                 e=("index",e[1],e,idx); continue
+            if s.accept("?"):
+                e=("try",e[1],e); continue
             if s.accept("."):
                 f=s.expect_id()
                 if s.accept("("):
@@ -305,6 +341,7 @@ class Parser:
     def parse_atom(s):
         t=s.next()
         if t.kind=="int": return ("int",t.line,t.val)
+        if t.kind=="float": return ("float",t.line,t.val)
         if t.kind=="char": return ("char",t.line,t.val)
         if t.kind=="str": return ("str",t.line,t.val)
         if t.kind=="kw" and t.val=="true": return ("bool",t.line,True)
@@ -348,12 +385,15 @@ class Parser:
 INTS={"i64","i32","u8"}
 RANGES={"u8":(0,255),"i32":(-2**31,2**31-1),"i64":(-2**63,2**63-1)}
 BUILTINS={"print","eprint","len","alloc","sub","readfile","writefile",
-          "nargs","arg","exit","addr","arena_mark","arena_reset"}
+          "nargs","arg","exit","addr","arena_mark","arena_reset",
+          "ok","err","tryreadfile","trywritefile"}
+def is_result(t): return t.startswith("!")
+def result_inner(t): return t[1:]
 
 def is_slice(t): return t.startswith("[]")
 def elem(t): return t[2:]
 
-SCALARS={"i64","i32","u8","bool"}
+SCALARS={"i64","i32","u8","bool","f64"}
 def build_types(fns):
     """Declared struct/enum types with C-compatible layout:
     natural alignment, fields in declaration order, padded;
@@ -372,8 +412,34 @@ def build_types(fns):
             seen.add(m)
         types[f[2]]={"kind":f[0],"line":f[1],"members":f[3],
                      "size":None,"align":None,"offsets":{},"tags":{}}
+    # error values: !T is a synthetic enum Ok(T) / Err(i64 code),
+    # tag at 0, payload at 8 — same layout machinery as enums,
+    # zero-cost (no boxing beyond the enum value itself)
+    def collect_result(t):
+        if is_result(t):
+            if t not in types:
+                types[t]={"kind":"enum","line":1,
+                          "members":[("Ok",result_inner(t)),
+                                     ("Err","i64")],
+                          "size":None,"align":None,"offsets":{},
+                          "tags":{}}
+            collect_result(result_inner(t))
+        elif is_slice(t):
+            collect_result(elem(t))
+    collect_result("![]u8"); collect_result("!bool")
+    for f in fns:
+        if f[0]=="fn":
+            for _,pt in f[3]: collect_result(pt)
+            collect_result(f[4])
+        elif f[0] in ("struct","enum"):
+            for _,mt in f[3]:
+                if mt: collect_result(mt)
     def known(t,line):
         if t in SCALARS: return
+        if is_result(t):
+            if result_inner(t)=="void":
+                raise Err("!void is not a type",line)
+            known(result_inner(t),line); return
         if is_slice(t):
             if is_slice(elem(t)):
                 raise Err("nested slices are not in the subset",line)
@@ -385,7 +451,7 @@ def build_types(fns):
         for m,mt in info["members"]:
             if mt is not None: known(mt,info["line"])
     def size_align(t,stack,line):
-        if t=="i64": return 8,8
+        if t in ("i64","f64"): return 8,8
         if t=="i32": return 4,4
         if t in ("u8","bool"): return 1,1
         if is_slice(t): return 16,8
@@ -420,10 +486,10 @@ def build_types(fns):
 def is_agg(t,types): return t in types
 def type_size(t,types):
     if t in types: return types[t]["size"]
-    return {"i64":8,"i32":4,"u8":1,"bool":1}.get(t,16 if is_slice(t) else 8)
+    return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,16 if is_slice(t) else 8)
 def type_align(t,types):
     if t in types: return types[t]["align"]
-    return {"i64":8,"i32":4,"u8":1,"bool":1}.get(t,8)
+    return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,8)
 def reg_slots(t,types):
     """Argument registers for a value: scalar 1, slice 2,
     aggregate <=16 bytes 2 (like a slice), >16 one hidden pointer."""
@@ -438,7 +504,7 @@ class Checker:
         for f in fns:
             if f[0] in ("struct","enum"): continue
             if f[2] in BUILTINS: raise Err(f"{f[2]} is a builtin name",f[1])
-            if f[2].startswith("__"):
+            if f[2].startswith("__") and not f[2].startswith("__tok_"):
                 raise Err(f"{f[2]}: names starting __ are reserved",f[1])
             if f[0]=="global":
                 if any(g[2]==f[2] for g in s.globals):
@@ -517,8 +583,18 @@ class Checker:
 
     def fits(s,ty,expr,line,what):
         """expr type must equal ty; untyped int literal may adapt if in range."""
+        if expr[0]=="call" and expr[2] in ("ok","err"):
+            if not is_result(ty):
+                raise Err(f"{expr[2]}(x) needs a !T context, "
+                          f"got {ty}",line)
+            if len(expr[3])!=1:
+                raise Err(f"{expr[2]}(x) takes one argument",line)
+            s.fits(result_inner(ty) if expr[2]=="ok" else "i64",
+                   expr[3][0],line,f"{expr[2]} payload")
+            return ty
         t=s.expr(expr)
         if t=="int":
+            if ty=="f64": return ty  # literal adapts: f(2) for f64
             if ty not in INTS: raise Err(f"{what}: integer literal is not {ty}",line)
             v=None
             if expr[0]=="int": v=expr[2]
@@ -547,6 +623,8 @@ class Checker:
 
     def _known(s,t,line):
         if t in SCALARS: return
+        if is_result(t):
+            s._known(result_inner(t),line); return
         if is_slice(t):
             if is_slice(elem(t)):
                 raise Err("nested slices are not in the subset",line)
@@ -573,7 +651,7 @@ class Checker:
             if op=="=":
                 s.fits(ty,val,line,"assignment")
             else:
-                if ty not in INTS: raise Err(f"{op} needs an integer, got {ty}",line)
+                if ty not in INTS and ty!="f64": raise Err(f"{op} needs a number, got {ty}",line)
                 s.fits(ty,val,line,"assignment")
             return
         if tag=="ret":
@@ -651,7 +729,7 @@ class Checker:
                     if result is None:
                         result="i64" if bt=="int" else bt
                     elif bt=="int":
-                        if result not in INTS:
+                        if result not in INTS and result!="f64":
                             raise Err("match arms have different types",line)
                         s._literal_fits(result,body,line)
                     elif result=="int":
@@ -670,6 +748,7 @@ class Checker:
     def expr(s,e):
         tag,line=e[0],e[1]
         if tag=="int": return "int"
+        if tag=="float": return "f64"
         if tag=="char": return "u8"
         if tag=="str": return "[]u8"
         if tag=="bool": return "bool"
@@ -677,6 +756,8 @@ class Checker:
         if tag=="array":
             if not e[2]: raise Err("empty array literal has no element type",line)
             t=s.expr(e[2][0])
+            if is_result(t):
+                raise Err("array of !T is not in the subset",line)
             if is_slice(t):
                 raise Err("nested slices are not in the subset "
                           "(array of slices)",line)
@@ -740,6 +821,14 @@ class Checker:
             return name
         if tag=="match":
             return s.match(e)
+        if tag=="try":
+            t=s.expr(e[2])
+            if not is_result(t):
+                raise Err(f"? needs a !T value, got {t}",line)
+            if not is_result(s.fn[4]):
+                raise Err("? propagates an error, so the enclosing "
+                          "function must return !T",line)
+            return result_inner(t)
         if tag=="index":
             t=s.expr(e[2])
             if not is_slice(t): raise Err(f"indexing a {t}, not a slice",line)
@@ -749,7 +838,7 @@ class Checker:
             t=s.expr(e[3])
             if e[2]=="-":
                 if t=="int": return "int"
-                if t not in ("i64","i32"): raise Err(f"- needs i64/i32, got {t}",line)
+                if t not in ("i64","i32","f64"): raise Err(f"- needs i64/i32/f64, got {t}",line)
                 return t
             if t!="bool": raise Err(f"! needs bool, got {t}",line)
             return "bool"
@@ -764,22 +853,27 @@ class Checker:
                 s._literal_fits(rt,e[3],line); lt=rt
             if rt=="int" and lt in INTS:
                 s._literal_fits(lt,e[4],line); rt=lt
+            if lt=="int" and rt=="f64": lt=rt
+            if rt=="int" and lt=="f64": rt=lt
             if lt=="int" and rt=="int": lt=rt="i64"
             if lt!=rt:
                 raise Err(f"{op}: {lt} and {rt} differ "
                           f"(no implicit conversion; write {lt}(x))",line)
             if op in ("+","-","*","/","%"):
-                if lt not in INTS: raise Err(f"{op} needs integers, got {lt}",line)
+                if lt=="f64" and op=="%":
+                    raise Err("% needs integers, got f64",line)
+                if lt not in INTS and lt!="f64":
+                    raise Err(f"{op} needs numbers, got {lt}",line)
                 return lt
-            if lt not in INTS and lt!="bool":
+            if lt not in INTS and lt not in ("bool","f64"):
                 raise Err(f"{op} cannot compare {lt}",line)
             return "bool"
         if tag=="call":
             name,args=e[2],e[3]
-            if name in INTS:  # explicit conversion i64(x)
+            if name in INTS or name=="f64":  # explicit conversion
                 if len(args)!=1: raise Err(f"{name}(x) takes one argument",line)
                 t=s.expr(args[0])
-                if t not in INTS and t!="int":
+                if t not in INTS and t not in ("int","f64"):
                     raise Err(f"cannot convert {t} to {name}",line)
                 return name
             if name=="addr":
@@ -807,10 +901,10 @@ class Checker:
             if name=="alloc":
                 # alloc(u8, n): first argument names the element type
                 if len(args)!=2 or args[0][0]!="var" or \
-                   (args[0][2] not in INTS|{"bool"} and
+                   (args[0][2] not in INTS|{"bool","f64"} and
                     args[0][2] not in s.types):
                     raise Err("alloc is written alloc(T, n), T = "
-                              "i64/i32/u8/bool or a struct/enum",line)
+                              "i64/i32/u8/bool/f64 or a struct/enum",line)
                 s.fits("i64",args[1],line,"alloc count")
                 return "[]"+args[0][2]
             if name=="arena_mark":
@@ -826,9 +920,31 @@ class Checker:
                     raise Err(f"{name} needs !io on the function signature",line)
                 if len(args)!=1: raise Err(f"{name}(x) takes one argument",line)
                 t=s.expr(args[0])
-                if t not in INTS and t not in ("bool","[]u8","int"):
+                if t not in INTS and t not in ("bool","[]u8","int","f64"):
                     raise Err(f"{name} cannot print {t}",line)
                 return "void"
+            if name in ("ok","err"):
+                raise Err(f"{name}(x) needs a !T context "
+                          f"(ret, argument, assignment)",line)
+            if name in ("tryreadfile","trywritefile"):
+                if not s.fn[5]:
+                    raise Err(f"{name} needs !io on the function signature",line)
+                if name=="tryreadfile":
+                    if len(args)!=1: raise Err("tryreadfile(path) takes one argument",line)
+                    s.fits("[]u8",args[0],line,"tryreadfile path")
+                    # ensure synthetic type exists for codegen
+                    if "![]u8" not in s.types:
+                        s.types["![]u8"]=build_types(
+                            [("fn",1,"_x",[],"![]u8",False,[])])["![]u8"]
+                    return "![]u8"
+                if len(args)!=2:
+                    raise Err("trywritefile(path, data) takes two arguments",line)
+                s.fits("[]u8",args[0],line,"trywritefile path")
+                s.fits("[]u8",args[1],line,"trywritefile data")
+                if "!bool" not in s.types:
+                    s.types["!bool"]=build_types(
+                        [("fn",1,"_x",[],"!bool",False,[])])["!bool"]
+                return "!bool"
             if name in ("readfile","writefile","nargs","arg","exit"):
                 if not s.fn[5]:
                     raise Err(f"{name} needs !io on the function signature",line)
@@ -867,7 +983,7 @@ class Checker:
 # One shared walk, two targets. Value invariant: scalar in the primary
 # register (a0 / rax), i32 sign-extended, u8 zero-extended, bool 0/1;
 # a slice is (ptr, len) in (primary, secondary) = (a0,a1) / (rax,rdx).
-ESIZE={"i64":8,"i32":4,"u8":1,"bool":1}
+ESIZE={"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}
 MSGS={"bounds":"trap: index out of bounds\n",
       "div0":"trap: division by zero\n",
       "alloc":"trap: arena exhausted\n",
@@ -875,14 +991,17 @@ MSGS={"bounds":"trap: index out of bounds\n",
       "true":"true","false":"false"}
 
 class Target:
-    name="?"
+    name="?"; arch="?"; os="?"
     argregs=[]
     def __init__(s): s.out=[]
     def e(s,line=""): s.out.append(line)
     def comment(s,text): s.e(f"# {text}")
+    # symbol as the platform C ABI spells it (Mach-O prefixes _)
+    def csym(s,name): return "_"+name if s.os=="macos" else name
 
 class RiscV(Target):
-    name="riscv64"; argregs=[f"a{i}" for i in range(8)]
+    name="riscv64"; arch="riscv"; os="bare"
+    argregs=[f"a{i}" for i in range(8)]
     def push(s): s.e("  addi sp, sp, -16"); s.e("  sd a0, 0(sp)")
     def push2(s): s.e("  addi sp, sp, -16"); s.e("  sd a1, 0(sp)")
     def pop(s,r): s.e(f"  ld {r}, 0(sp)"); s.e("  addi sp, sp, 16")
@@ -914,7 +1033,16 @@ class RiscV(Target):
     def label(s,l): s.e(f"{l}:")
 
 class X86(Target):
-    name="x86_64"; argregs=["rdi","rsi","rdx","rcx","r8","r9"]
+    # One x86-64 codegen, three operating systems. Tok's internal
+    # calling convention (rdi,rsi,rdx,rcx,r8,r9; slice in rax,rdx)
+    # is the same everywhere; only the entry point, the runtime
+    # I/O, section directives, and the extern-fn C ABI differ:
+    # Linux/macOS = System V, Windows = Win64 (rcx,rdx,r8,r9 +
+    # 32-byte shadow space). See runtime_x86_* below.
+    arch="x86"; argregs=["rdi","rsi","rdx","rcx","r8","r9"]
+    def __init__(s,os_name="linux"):
+        super().__init__(); s.os=os_name
+        s.name="x86_64" if os_name=="linux" else f"x86_64-{os_name}"
     def push(s): s.e("  push rax")
     def push2(s): s.e("  push rdx")
     def pop(s,r): s.e(f"  pop {r}")
@@ -941,6 +1069,85 @@ class X86(Target):
     def call(s,name): s.e(f"  call {name}")
     def label(s,l): s.e(f"{l}:")
 
+class Arm64(Target):
+    # macOS arm64 (Apple Silicon), AAPCS64. Primary x0, secondary
+    # x1 (slice = x0,x1), args x0-x7, frame x29, callee-saved
+    # x19-x24 hold register locals. sp stays 16-byte aligned:
+    # every push/pop moves it by 16. tokc.py only for now; the
+    # self-hosted compiler does not emit arm64 yet (see SPEC).
+    name="arm64-macos"; arch="arm64"; os="macos"
+    argregs=[f"x{i}" for i in range(8)]
+    def comment(s,text): s.e(f"// {text}")
+    def push(s): s.e("  str x0, [sp, #-16]!")
+    def push2(s): s.e("  str x1, [sp, #-16]!")
+    def pop(s,r): s.e(f"  ldr {r}, [sp], #16")
+    def const(s,v): s.const_reg("x0",v)
+    def const_reg(s,r,v):
+        v&= (1<<64)-1
+        chunks=[(v>>(16*i))&0xffff for i in range(4)]
+        if not any(chunks): s.e(f"  movz {r}, #0"); return
+        first=True
+        for i,c in enumerate(chunks):
+            if not c: continue
+            if first:
+                s.e(f"  movz {r}, #{c}" + (f", lsl #{16*i}" if i else ""))
+                first=False
+            else:
+                s.e(f"  movk {r}, #{c}, lsl #{16*i}")
+    def mov(s,d,src):
+        if d!=src: s.e(f"  mov {d}, {src}")
+    def _slot_addr(s,off,addr="x16"):
+        # addr = x29+off, for offsets ldur/stur cannot reach
+        if -4095<=off<=4095:
+            if off<0: s.e(f"  sub {addr}, x29, #{-off}")
+            else: s.e(f"  add {addr}, x29, #{off}")
+        else:
+            s.const_reg(addr,off); s.e(f"  add {addr}, x29, {addr}")
+    def _load_slot(s,off,reg):
+        if -256<=off<=255: s.e(f"  ldur {reg}, [x29, #{off}]")
+        else:
+            s._slot_addr(off); s.e(f"  ldr {reg}, [x16]")
+    def _store_slot(s,off,reg):
+        if -256<=off<=255: s.e(f"  stur {reg}, [x29, #{off}]")
+        else:
+            s._slot_addr(off); s.e(f"  str {reg}, [x16]")
+    def _global_addr(s,name,addr="x16"):
+        s.e(f"  adrp {addr}, __g_{name}@PAGE")
+        s.e(f"  add {addr}, {addr}, __g_{name}@PAGEOFF")
+    def load_local(s,off):
+        if isinstance(off,tuple) and off[0]=="r": s.mov("x0",off[1])
+        elif isinstance(off,tuple):
+            s._global_addr(off[1]); s.e("  ldr x0, [x16]")
+        else: s._load_slot(off,"x0")
+    def load_local2(s,off):
+        if isinstance(off,tuple):
+            s._global_addr(off[1]); s.e("  ldr x1, [x16, #8]")
+        else: s._load_slot(off+8,"x1")
+    def store_local(s,off):
+        if isinstance(off,tuple) and off[0]=="r": s.mov(off[1],"x0")
+        elif isinstance(off,tuple):
+            s._global_addr(off[1]); s.e("  str x0, [x16]")
+        else: s._store_slot(off,"x0")
+    def store_local2(s,off):
+        if isinstance(off,tuple):
+            s._global_addr(off[1]); s.e("  str x1, [x16, #8]")
+        else: s._store_slot(off+8,"x1")
+    def store_secondary(s,off): s._store_slot(off,"x1")
+    def jmp(s,l): s.e(f"  b {l}")
+    def jmp_false(s,l): s.e(f"  cbz x0, {l}")
+    def call(s,name): s.e(f"  bl {name}")
+    def label(s,l): s.e(f"{l}:")
+
+TARGETS=("riscv64","x86_64","x86_64-linux","x86_64-windows",
+         "x86_64-macos","arm64-macos")
+def make_target(name):
+    if name=="riscv64": return RiscV()
+    if name in ("x86_64","x86_64-linux"): return X86("linux")
+    if name=="x86_64-windows": return X86("windows")
+    if name=="x86_64-macos": return X86("macos")
+    if name=="arm64-macos": return Arm64()
+    raise Err(f"unknown target {name}")
+
 class Gen:
     def __init__(s,fns,target,src_lines,opt=True):
         s.opt=opt; s.proven=[]
@@ -963,20 +1170,30 @@ class Gen:
         """primary = address of a local slot / global"""
         t=s.t
         if isinstance(off,tuple):
-            if t.name=="riscv64": t.e(f"  la a0, __g_{off[1]}")
+            if t.arch=="riscv": t.e(f"  la a0, __g_{off[1]}")
+            elif t.arch=="arm64": t._global_addr(off[1],"x0")
             else: t.e(f"  lea rax, [rip+__g_{off[1]}]")
-        elif t.name=="riscv64": t.e(f"  addi a0, s0, {off}")
+        elif t.arch=="riscv": t.e(f"  addi a0, s0, {off}")
+        elif t.arch=="arm64": t._slot_addr(off,"x0")
         else: t.e(f"  lea rax, [rbp{off:+d}]")
     def copy_mem(s,size):
         """copy size bytes: dst primary, src pushed on stack.
         Leaves primary = dst."""
         t=s.t
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             t.pop("t1")
             for off in range(0,size,8):
                 t.e(f"  ld t2, {off}(t1)"); t.e(f"  sd t2, {off}(a0)")
             for off in range(size//8*8,size):
                 t.e(f"  lbu t2, {off}(t1)"); t.e(f"  sb t2, {off}(a0)")
+        elif t.arch=="arm64":
+            t.pop("x2")
+            for off in range(0,size,8):
+                t.e(f"  ldr x3, [x2, #{off}]")
+                t.e(f"  str x3, [x0, #{off}]")
+            for off in range(size//8*8,size):
+                t.e(f"  ldrb w3, [x2, #{off}]")
+                t.e(f"  strb w3, [x0, #{off}]")
         else:
             t.pop("rcx")
             for off in range(0,size,8):
@@ -992,23 +1209,32 @@ class Gen:
         if is_agg(ty,s.types):
             # primary=src ptr, stack=dst
             t.push()          # src
-            if t.name=="riscv64": t.e("  ld a0, 16(sp)")
+            if t.arch=="riscv": t.e("  ld a0, 16(sp)")
+            elif t.arch=="arm64": t.e("  ldr x0, [sp, #16]")
             else: t.e("  mov rax, [rsp+8]")
             s.copy_mem(size)  # pops src, primary=dst
-            t.e("  addi sp, sp, 16" if t.name=="riscv64"
-                else "  add rsp, 8")  # drop pushed dst
+            if t.arch=="riscv": t.e("  addi sp, sp, 16")
+            elif t.arch=="arm64": t.e("  add sp, sp, #16")
+            else: t.e("  add rsp, 8")  # drop pushed dst
             return
         if is_slice(ty):
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.pop("t0"); t.e("  sd a0, 0(t0)"); t.e("  sd a1, 8(t0)")
+            elif t.arch=="arm64":
+                t.pop("x2"); t.e("  str x0, [x2]")
+                t.e("  str x1, [x2, #8]")
             else:
                 t.pop("rcx"); t.e("  mov [rcx], rax")
                 t.e("  mov [rcx+8], rdx")
             return
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             t.pop("t0")
             t.e({8:"  sd a0, 0(t0)",4:"  sw a0, 0(t0)",
                  1:"  sb a0, 0(t0)"}[size])
+        elif t.arch=="arm64":
+            t.pop("x2")
+            t.e({8:"  str x0, [x2]",4:"  str w0, [x2]",
+                 1:"  strb w0, [x2]"}[size])
         else:
             t.pop("rcx")
             if size==8: t.e("  mov [rcx], rax")
@@ -1019,18 +1245,25 @@ class Gen:
         slice). Stores value at dst."""
         t=s.t
         if is_slice(ty):
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.e("  ld t0, 16(sp)"); t.e("  ld t1, 0(sp)")
                 t.e("  sd a0, 16(sp)"); t.e("  mv a1, t1")
                 t.e("  mv a0, t0"); t.e("  addi sp, sp, 16")
+            elif t.arch=="arm64":
+                t.e("  ldr x2, [sp, #16]"); t.e("  ldr x3, [sp]")
+                t.e("  str x0, [sp, #16]"); t.e("  mov x1, x3")
+                t.e("  mov x0, x2"); t.e("  add sp, sp, #16")
             else:
                 t.e("  mov rcx, [rsp+8]"); t.e("  mov rdx, [rsp]")
                 t.e("  mov [rsp+8], rax"); t.e("  mov rax, rcx")
                 t.e("  add rsp, 8")
         else:
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.e("  ld t0, 0(sp)"); t.e("  sd a0, 0(sp)")
                 t.e("  mv a0, t0")
+            elif t.arch=="arm64":
+                t.e("  ldr x2, [sp]"); t.e("  str x0, [sp]")
+                t.e("  mov x0, x2")
             else:
                 t.e("  xchg rax, [rsp]")
         s.store_at(ty)
@@ -1039,15 +1272,20 @@ class Gen:
         t=s.t
         if is_agg(ty,s.types): return
         if is_slice(ty):
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
+            elif t.arch=="arm64":
+                t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
             else:
                 t.e("  mov rdx, [rax+8]"); t.e("  mov rax, [rax]")
             return
         size=s.esize(ty)
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             t.e({8:"  ld a0, 0(a0)",4:"  lw a0, 0(a0)",
                  1:"  lbu a0, 0(a0)"}[size])
+        elif t.arch=="arm64":
+            t.e({8:"  ldr x0, [x0]",4:"  ldrsw x0, [x0]",
+                 1:"  ldrb w0, [x0]"}[size])
         else:
             if size==8: t.e("  mov rax, [rax]")
             elif size==4: t.e("  movsxd rax, dword ptr [rax]")
@@ -1055,11 +1293,12 @@ class Gen:
 
     # ---- frame layout: one distinct slot per declaration, no reuse.
     # Predictable over compact: slot numbers follow source order.
-    CALLEE={"riscv64":["s1","s2","s3","s4","s5","s6"],
-            "x86_64":["rbx","r12","r13","r14","r15"]}
+    CALLEE={"riscv":["s1","s2","s3","s4","s5","s6"],
+            "x86":["rbx","r12","r13","r14","r15"],
+            "arm64":["x19","x20","x21","x22","x23","x24"]}
     def layout(s,fn):
         s.slots={}; s.next_off=16
-        s.free_regs=list(s.CALLEE[s.t.name]) if s.opt else []
+        s.free_regs=list(s.CALLEE[s.t.arch]) if s.opt else []
         s.used_regs=[]
         def scalar_slot():
             if s.free_regs:
@@ -1075,6 +1314,10 @@ class Gen:
         def walk_expr(e,env):
             if not isinstance(e,tuple): return
             if e[0] in ("structlit","variant","dotcall","match"):
+                s.temp_slots[id(e)]=alloc_slot()
+            if e[0]=="try":
+                s.temp_slots[id(e)]=(alloc_slot(),alloc_slot())
+            if e[0]=="call" and e[2] in ("ok","err"):
                 s.temp_slots[id(e)]=alloc_slot()
             if e[0]=="call" and e[2] in s.fns and \
                is_agg(s.fns[e[2]][4],s.types):
@@ -1118,7 +1361,7 @@ class Gen:
                     walk(st[-1],dict(env,**{st[2]:"i64"}))
                 elif tag=="forslice":
                     et=elem(s.type_of(st[3],env))
-                    s.slots[id(st)]=(alloc_slot(),alloc_slot(),alloc_slot(),
+                    s.slots[id(st)]=(alloc_slot(),alloc_slot(),scalar_slot(),
                                      slot_for(et))
                     walk(st[-1],dict(env,**{st[2]:et}))
                 elif tag=="if": walk(st[3],env); walk(st[4],env)
@@ -1148,6 +1391,7 @@ class Gen:
     def type_of(s,e,env):
         tag=e[0]
         if tag=="int": return "int"
+        if tag=="float": return "f64"
         if tag=="char": return "u8"
         if tag=="str": return "[]u8"
         if tag=="bool": return "bool"
@@ -1162,6 +1406,8 @@ class Gen:
             return dict(s.types[bt]["members"])[e[3]]
         if tag=="dotcall": return e[2][2]
         if tag=="structlit": return e[2]
+        if tag=="try":
+            return result_inner(s.type_of(e[2],env))
         if tag=="match":
             for arm in e[3]:
                 if not arm[3]:
@@ -1179,26 +1425,48 @@ class Gen:
             lt,rt=s.type_of(e[3],env),s.type_of(e[4],env)
             return rt if lt=="int" else lt
         if tag=="call":
-            if e[2] in INTS: return e[2]
+            if e[2] in INTS or e[2]=="f64": return e[2]
             if e[2] in ("len","addr","arena_mark"): return "i64"
             if e[2]=="alloc": return "[]"+e[3][0][2]
             if e[2] in ("print","eprint","exit","arena_reset"): return "void"
             if e[2] in ("readfile","arg"): return "[]u8"
+            if e[2]=="tryreadfile": return "![]u8"
+            if e[2]=="trywritefile": return "!bool"
             if e[2]=="writefile": return "bool"
             if e[2]=="nargs": return "i64"
             if e[2]=="sub": return s.type_of(e[3][0],env)
             return s.fns[e[2]][4]
         return "i64"
 
+    def sections(s):
+        # (text, rodata, bss, data) section directives per OS
+        if s.t.os=="macos":
+            return (".section __TEXT,__text",".section __TEXT,__const",
+                    ".section __DATA,__bss",".section __DATA,__data")
+        if s.t.os=="windows":
+            return (".section .text",".section .rdata",
+                    ".section .bss",".section .data")
+        return (".section .text",".section .rodata",
+                ".section .bss",".section .data")
+
     def generate(s):
         t=s.t
-        if t.name=="x86_64":
+        text,rodata,bss,data=s.sections()
+        if t.arch=="x86":
             t.e(".intel_syntax noprefix")
-        t.e(".section .text")
-        # With extern fn on x86-64 the C runtime owns _start and
-        # calls our main; bare-metal RISC-V keeps its own _start
-        # and extern symbols are the linker's problem (honestly).
-        if t.name=="x86_64" and s.has_extern:
+        t.e(text)
+        # Entry point per platform. Linux x86-64 with extern fn:
+        # the C runtime owns _start and calls our main; without
+        # externs we are _start ourselves. macOS: libSystem calls
+        # _main (argc,argv) either way. Windows: no CRT, the PE
+        # entry is tok_entry and the runtime parses the command
+        # line itself. Bare-metal RISC-V: _start, extern symbols
+        # are the linker's problem (honestly).
+        if t.os=="macos":
+            t.e(".globl _main")
+        elif t.os=="windows":
+            t.e(".globl tok_entry")
+        elif t.arch=="x86" and s.has_extern:
             t.e(".globl main")
         else:
             t.e(".globl _start")
@@ -1214,7 +1482,7 @@ class Gen:
             if f[6] is not None: s.gen_fn(f)
         s.runtime()
         # data
-        t.e(".section .rodata")
+        t.e(rodata)
         for i,(txt) in enumerate(s.strings):
             t.e(f".Lstr{i}:")
             bs=txt.encode()
@@ -1223,27 +1491,34 @@ class Gen:
             t.e(f".Lmsg_{name}:")
             t.e("  .byte "+",".join(str(b) for b in msg.encode()))
             t.e(f".Lmsg_{name}_len = {len(msg.encode())}")
-        t.e(".section .bss")
-        t.e(".align 16")
+        # Mach-O .align is a power of two, ELF/COFF a byte count
+        al16,al8=(".align 4",".align 3") if t.os=="macos" \
+            else (".align 16",".align 8")
+        t.e(bss)
+        t.e(al16)
         for g in s.globals:
             gt=s.global_types[g[2]]
             gsize=max(16,(s.esize(gt)+7)//8*8)
-            t.e(f".align 8"); t.e(f"__g_{g[2]}: .skip {gsize}")
+            t.e(al8); t.e(f"__g_{g[2]}: .skip {gsize}")
         t.e("__arena: .skip 67108864")  # 64 MiB bump arena
         t.e("__arena_end:")
         t.e("__stack: .skip 16777216")  # 16 MiB stack
         t.e("__stack_top:")
-        t.e(".section .data")
-        t.e(".align 8")
+        if t.os=="windows":
+            # command-line copy + parsed argv pointers (runtime)
+            t.e("__cmdline_buf: .skip 32768")
+            t.e("__argv_buf: .skip 8192")
+        t.e(data)
+        t.e(al8)
         t.e("__arena_ptr: .quad __arena")
         t.e("__out_fd: .quad 1")
         t.e("__argc: .quad 0")
         t.e("__argv: .quad 0")
-        if t.name=="x86_64" and s.has_extern:
+        if t.arch=="x86" and t.os in ("linux","macos"):
             t.e("__ext_saved_rsp: .quad 0")
-        if t.name=="x86_64" and s.has_extern:
+        if t.arch=="x86" and t.os=="linux" and s.has_extern:
             t.e('.section .note.GNU-stack,"",@progbits')
-        lines=peephole(t.out,t.name) if s.opt else t.out
+        lines=peephole(t.out,t.arch) if s.opt else t.out
         return "\n".join(lines)+"\n"
 
     def gen_fn(s,fn):
@@ -1252,10 +1527,18 @@ class Gen:
         s.env={**s.global_types,**dict(params)}; s.scopes=[dict(s.param_slots)]
         s.src_comment(line)
         t.label(name if name!="main" else "tok_main")
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             t.e(f"  addi sp, sp, -{frame+16}")
             t.e(f"  sd ra, {frame+8}(sp)"); t.e(f"  sd s0, {frame}(sp)")
             t.e(f"  addi s0, sp, {frame+16}")
+        elif t.arch=="arm64":
+            t.e("  stp x29, x30, [sp, #-16]!")
+            t.e("  mov x29, sp")
+            if frame<=4080: t.e(f"  sub sp, sp, #{frame}")
+            else:
+                t.const_reg("x16",frame); t.e("  sub sp, sp, x16")
+            for r in s.used_regs:
+                t._store_slot(s.save_slots[r],r)
         else:
             t.e("  push rbp"); t.e("  mov rbp, rsp")
             if frame: t.e(f"  sub rsp, {frame}")
@@ -1263,32 +1546,36 @@ class Gen:
             # them would overlap slots at [rbp-24] and below)
             for r in s.used_regs:
                 t.e(f"  mov [rbp{s.save_slots[r]:+d}], {r}")
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             for r in s.used_regs: t.e(f"  sd {r}, {s.save_slots[r]}(s0)")
         # spill params from arg registers to their slots
         # (>16-byte aggregate return: hidden sret pointer first)
         reg_i=0
         if s.sret_slot is not None:
-            src="a0" if t.name=="riscv64" else t.argregs[0]
+            src="a0" if t.arch=="riscv" else t.argregs[0]
             reg_i=1
-            if t.name=="riscv64": t.e(f"  sd {src}, {s.sret_slot}(s0)")
+            if t.arch=="riscv": t.e(f"  sd {src}, {s.sret_slot}(s0)")
+            elif t.arch=="arm64": t._store_slot(s.sret_slot,src)
             else: t.e(f"  mov [rbp{s.sret_slot:+d}], {src}")
         big_params=[]
         for pname,pty in params:
             off=s.param_slots[pname]
-            src=f"a{reg_i}" if t.name=="riscv64" else t.argregs[reg_i]
+            src=f"a{reg_i}" if t.arch=="riscv" else t.argregs[reg_i]
             reg_i+=1
             if isinstance(off,tuple) and off[0]=="r":
                 t.mov(off[1],src)
-            elif t.name=="riscv64":
+            elif t.arch=="riscv":
                 t.e(f"  sd {src}, {off}(s0)")
+            elif t.arch=="arm64":
+                t._store_slot(off,src)
             else:
                 t.e(f"  mov [rbp{off:+d}], {src}")
             if is_slice(pty) or (is_agg(pty,s.types)
                                  and s.esize(pty)<=16):
-                src2=f"a{reg_i}" if t.name=="riscv64" else t.argregs[reg_i]
+                src2=f"a{reg_i}" if t.arch=="riscv" else t.argregs[reg_i]
                 reg_i+=1
-                if t.name=="riscv64": t.e(f"  sd {src2}, {off+8}(s0)")
+                if t.arch=="riscv": t.e(f"  sd {src2}, {off+8}(s0)")
+                elif t.arch=="arm64": t._store_slot(off+8,src2)
                 else: t.e(f"  mov [rbp{off+8:+d}], {src2}")
             elif is_agg(pty,s.types):
                 # hidden pointer to caller's copy; copy into slot
@@ -1305,10 +1592,14 @@ class Gen:
 
     def teardown(s,frame):
         t=s.t
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             for r in s.used_regs: t.e(f"  ld {r}, {s.save_slots[r]}(s0)")
             t.e(f"  ld ra, {frame+8}(sp)"); t.e(f"  ld s0, {frame}(sp)")
             t.e(f"  addi sp, sp, {frame+16}")
+        elif t.arch=="arm64":
+            for r in s.used_regs: t._load_slot(s.save_slots[r],r)
+            t.e("  mov sp, x29")
+            t.e("  ldp x29, x30, [sp], #16")
         else:
             for r in s.used_regs:
                 t.e(f"  mov {r}, [rbp{s.save_slots[r]:+d}]")
@@ -1359,13 +1650,18 @@ class Gen:
                         return isinstance(x,tuple) and (
                             x[0]=="call" or
                             any(has_call(y) for y in x[2:] if isinstance(y,tuple)))
-                    if s.opt and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
+                    if s.opt and ty!="f64" and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
                         s.expr(val,ty)
-                        if t.name=="riscv64":
+                        if t.arch=="riscv":
                             m={"+":"add","-":"sub","*":"mul"}[op[0]]
                             t.e(f"  {m} {off[1]}, {off[1]}, a0")
                             if ty=="u8": t.e(f"  andi {off[1]}, {off[1]}, 255")
                             elif ty=="i32": t.e(f"  sext.w {off[1]}, {off[1]}")
+                        elif t.arch=="arm64":
+                            m={"+":"add","-":"sub","*":"mul"}[op[0]]
+                            t.e(f"  {m} {off[1]}, {off[1]}, x0")
+                            if ty=="u8": t.e(f"  and {off[1]}, {off[1]}, #255")
+                            elif ty=="i32": t.e(f"  sxtw {off[1]}, w{off[1][1:]}")
                         else:
                             m={"+":"add","-":"sub","*":"imul"}[op[0]]
                             t.e(f"  {m} {off[1]}, rax")
@@ -1399,7 +1695,7 @@ class Gen:
                     if is_slice(pt): t.push2()
                 regs=[pt for pn,pt in f[3] for _ in ([1,2] if is_slice(pt) else [1])]
                 for i in range(len(regs)-1,-1,-1):
-                    t.pop(f"a{i}" if t.name=="riscv64" else t.argregs[i])
+                    t.pop(t.argregs[i])
                 s.teardown(s._frame)
                 t.jmp(e[2] if e[2]!="main" else "tok_main")
                 return
@@ -1408,8 +1704,10 @@ class Gen:
                 rt=s.cur_ret()
                 if is_agg(rt,s.types):
                     if s.esize(rt)<=16:
-                        if t.name=="riscv64":
+                        if t.arch=="riscv":
                             t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
+                        elif t.arch=="arm64":
+                            t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
                         else:
                             t.e("  mov rdx, [rax+8]")
                             t.e("  mov rax, [rax]")
@@ -1436,9 +1734,13 @@ class Gen:
             ltop=s.new_label("for"); lcont=s.new_label("cont"); lend=s.new_label("endfor")
             t.label(ltop)
             if s.opt and isinstance(var_off,tuple) and var_off[0]=="r":
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.e(f"  ld t0, {hi_off}(s0)")
                     t.e(f"  bge {var_off[1]}, t0, {lend}")
+                elif t.arch=="arm64":
+                    t._load_slot(hi_off,"x16")
+                    t.e(f"  cmp {var_off[1]}, x16")
+                    t.e(f"  b.ge {lend}")
                 else:
                     t.e(f"  cmp {var_off[1]}, [rbp{hi_off:+d}]")
                     t.e(f"  jge {lend}")
@@ -1457,11 +1759,14 @@ class Gen:
             if proven: s.proven.pop()
             t.label(lcont)
             if s.opt and isinstance(var_off,tuple) and var_off[0]=="r":
-                t.e(f"  addi {var_off[1]}, {var_off[1]}, 1"
-                    if t.name=="riscv64" else f"  add {var_off[1]}, 1")
+                if t.arch=="riscv": t.e(f"  addi {var_off[1]}, {var_off[1]}, 1")
+                elif t.arch=="arm64": t.e(f"  add {var_off[1]}, {var_off[1]}, #1")
+                else: t.e(f"  add {var_off[1]}, 1")
             else:
                 t.load_local(var_off)
-                t.e("  addi a0, a0, 1" if t.name=="riscv64" else "  add rax, 1")
+                if t.arch=="riscv": t.e("  addi a0, a0, 1")
+                elif t.arch=="arm64": t.e("  add x0, x0, #1")
+                else: t.e("  add rax, 1")
                 t.store_local(var_off)
             t.jmp(ltop); t.label(lend); return
         if tag=="forslice":
@@ -1472,8 +1777,20 @@ class Gen:
             # element slot: reuse a temp slot below frame? use scopes slot
             ltop=s.new_label("for"); lcont=s.new_label("cont"); lend=s.new_label("endfor")
             t.label(ltop)
-            t.load_local(idx_off); t.push(); t.load_local(len_off)
-            s.binop("<","i64"); t.jmp_false(lend)
+            if isinstance(idx_off,tuple) and idx_off[0]=="r":
+                # index in a callee-saved register: compare directly
+                if t.arch=="riscv":
+                    t.e(f"  ld t0, {len_off}(s0)")
+                    t.e(f"  bge {idx_off[1]}, t0, {lend}")
+                elif t.arch=="arm64":
+                    t._load_slot(len_off,"x2")
+                    t.e(f"  cmp {idx_off[1]}, x2"); t.e(f"  b.ge {lend}")
+                else:
+                    t.e(f"  cmp {idx_off[1]}, [rbp{len_off:+d}]")
+                    t.e(f"  jge {lend}")
+            else:
+                t.load_local(idx_off); t.push(); t.load_local(len_off)
+                s.binop("<","i64"); t.jmp_false(lend)
             s.load_elem(ptr_off,idx_off,et)
             if is_agg(et,s.types):
                 t.push(); s.lea_slot(elem_off)
@@ -1487,10 +1804,17 @@ class Gen:
             for x in st[4]: s.stmt(x)
             s.loops.pop(); s.scopes.pop(); s.env=saved
             t.label(lcont)
-            t.load_local(idx_off)
-            if t.name=="riscv64": t.e("  addi a0, a0, 1")
-            else: t.e("  add rax, 1")
-            t.store_local(idx_off); t.jmp(ltop); t.label(lend); return
+            if isinstance(idx_off,tuple) and idx_off[0]=="r":
+                if t.arch=="riscv": t.e(f"  addi {idx_off[1]}, {idx_off[1]}, 1")
+                elif t.arch=="arm64": t.e(f"  add {idx_off[1]}, {idx_off[1]}, #1")
+                else: t.e(f"  add {idx_off[1]}, 1")
+            else:
+                t.load_local(idx_off)
+                if t.arch=="riscv": t.e("  addi a0, a0, 1")
+                elif t.arch=="arm64": t.e("  add x0, x0, #1")
+                else: t.e("  add rax, 1")
+                t.store_local(idx_off)
+            t.jmp(ltop); t.label(lend); return
         if tag=="break": t.jmp(s.loops[-1][0]); return
         if tag=="continue": t.jmp(s.loops[-1][1]); return
         raise Err(f"internal: bad stmt {tag}",line)
@@ -1502,16 +1826,31 @@ class Gen:
     def load_elem(s,ptr_off,idx_off,et):
         """primary = base[idx] (agg: ptr to element)"""
         t=s.t; size=s.esize(et)
-        if t.name=="riscv64":
-            t.e(f"  ld t0, {ptr_off}(s0)"); t.e(f"  ld t1, {idx_off}(s0)")
+        if t.arch=="riscv":
+            t.e(f"  ld t0, {ptr_off}(s0)")
+            if isinstance(idx_off,tuple) and idx_off[0]=="r":
+                t.e(f"  mv t1, {idx_off[1]}")
+            else: t.e(f"  ld t1, {idx_off}(s0)")
             if size==8: t.e("  slli t1, t1, 3")
             elif size==4: t.e("  slli t1, t1, 2")
             elif size!=1:
                 t.e(f"  li t2, {size}"); t.e("  mul t1, t1, t2")
             t.e("  add a0, t0, t1")
+        elif t.arch=="arm64":
+            t._load_slot(ptr_off,"x2")
+            if isinstance(idx_off,tuple) and idx_off[0]=="r":
+                t.e(f"  mov x0, {idx_off[1]}")
+            else: t._load_slot(idx_off,"x0")
+            if size==8: t.e("  lsl x0, x0, #3")
+            elif size==4: t.e("  lsl x0, x0, #2")
+            elif size!=1:
+                t.const_reg("x3",size); t.e("  mul x0, x0, x3")
+            t.e("  add x0, x2, x0")
         else:
             t.e(f"  mov rcx, [rbp{ptr_off:+d}]")
-            t.e(f"  mov rax, [rbp{idx_off:+d}]")
+            if isinstance(idx_off,tuple) and idx_off[0]=="r":
+                t.e(f"  mov rax, {idx_off[1]}")
+            else: t.e(f"  mov rax, [rbp{idx_off:+d}]")
             if size==1: t.e("  lea rax, [rcx+rax]")
             elif size in (4,8): t.e(f"  lea rax, [rcx+rax*{size}]")
             else:
@@ -1534,7 +1873,7 @@ class Gen:
                 n=len(target[2][2]) if target[2][0]=="str" else len(target[2][2])
                 if 0<=target[3][2]<n: skip_check=True
             if skip_check: t.comment("bounds check proven, omitted")
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             t.pop("t2"); t.pop("t0")         # t2=len t0=ptr, a0=idx
             if not skip_check: t.e("  bgeu a0, t2, __trap_bounds")
             if s.esize(et)==8: t.e("  slli a0, a0, 3")
@@ -1543,6 +1882,15 @@ class Gen:
                 t.e(f"  li t1, {s.esize(et)}")
                 t.e("  mul a0, a0, t1")
             t.e("  add a0, t0, a0")
+        elif t.arch=="arm64":
+            t.pop("x2"); t.pop("x3")         # x2=len x3=ptr, x0=idx
+            if not skip_check:
+                t.e("  cmp x0, x2"); t.e("  b.hs __trap_bounds")
+            if s.esize(et)==8: t.e("  lsl x0, x0, #3")
+            elif s.esize(et)==4: t.e("  lsl x0, x0, #2")
+            elif s.esize(et)!=1:
+                t.const_reg("x4",s.esize(et)); t.e("  mul x0, x0, x4")
+            t.e("  add x0, x3, x0")
         else:
             t.pop("rcx"); t.pop("rdx")       # rcx=len rdx=ptr, rax=idx
             if not skip_check:
@@ -1565,9 +1913,13 @@ class Gen:
         if op!="=":
             t.push()                 # value
             # load old: addr is below value
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.e("  ld t0, 16(sp)")
                 t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",1:"  lbu a0, 0(t0)"}[s.esize(et)])
+            elif t.arch=="arm64":
+                t.e("  ldr x2, [sp, #16]")
+                t.e({8:"  ldr x0, [x2]",4:"  ldrsw x0, [x2]",
+                     1:"  ldrb w0, [x2]"}[s.esize(et)])
             else:
                 t.e("  mov rcx, [rsp+8]")
                 if s.esize(et)==8: t.e("  mov rax, [rcx]")
@@ -1576,16 +1928,22 @@ class Gen:
             t.push()                 # old
             # stack: addr, value, old -> want old op value:
             # pop old to primary is already there; rearrange via regs
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.pop("a0"); t.pop("t1")     # a0=old? see below
+            elif t.arch=="arm64":
+                t.pop("x0"); t.pop("x2")
             else:
                 t.pop("rax"); t.pop("rcx")
             # primary=old, secondary-reg=value is NOT set up; do it manually:
             s.binop_regs(op[0],et)
         # store primary to address on stack top
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             t.pop("t0")
             t.e({8:"  sd a0, 0(t0)",4:"  sw a0, 0(t0)",1:"  sb a0, 0(t0)"}[s.esize(et)])
+        elif t.arch=="arm64":
+            t.pop("x2")
+            t.e({8:"  str x0, [x2]",4:"  str w0, [x2]",
+                 1:"  strb w0, [x2]"}[s.esize(et)])
         else:
             t.pop("rcx")
             if s.esize(et)==8: t.e("  mov [rcx], rax")
@@ -1599,8 +1957,12 @@ class Gen:
         off=s.types[bt]["offsets"][name]
         s.expr(base)                 # agg ptr
         if off:
-            t.e(f"  addi a0, a0, {off}" if t.name=="riscv64"
-                else f"  add rax, {off}")
+            if t.arch=="riscv": t.e(f"  addi a0, a0, {off}")
+            elif t.arch=="arm64":
+                if off<=4095: t.e(f"  add x0, x0, #{off}")
+                else:
+                    t.const_reg("x16",off); t.e("  add x0, x0, x16")
+            else: t.e(f"  add rax, {off}")
         return dict(s.types[bt]["members"])[name]
 
     def field_store(s,target,op,val):
@@ -1609,7 +1971,8 @@ class Gen:
         if op=="=":
             s.expr(val,ft); s.store_at(ft); return
         # compound scalar: load old, op, store
-        if t.name=="riscv64": t.e("  ld a0, 0(sp)")
+        if t.arch=="riscv": t.e("  ld a0, 0(sp)")
+        elif t.arch=="arm64": t.e("  ldr x0, [sp]")
         else: t.e("  mov rax, [rsp]")
         s.load_at(ft); t.push()
         s.expr(val,ft); s.binop(op[0],ft)
@@ -1629,10 +1992,14 @@ class Gen:
             lnext=s.new_label("matchnext")
             if variant is not None:
                 t.load_local(tmp)
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.e("  ld a0, 0(a0)")
                     t.e(f"  li t1, {info['tags'][variant]}")
                     t.e(f"  bne a0, t1, {lnext}")
+                elif t.arch=="arm64":
+                    t.e("  ldr x0, [x0]")
+                    t.e(f"  cmp x0, #{info['tags'][variant]}")
+                    t.e(f"  b.ne {lnext}")
                 else:
                     t.e("  mov rax, [rax]")
                     t.e(f"  cmp rax, {info['tags'][variant]}")
@@ -1641,7 +2008,8 @@ class Gen:
             if binding is not None:
                 pty=variants[variant]; off=s.arm_slots[id(arm)]
                 t.load_local(tmp)
-                if t.name=="riscv64": t.e("  addi a0, a0, 8")
+                if t.arch=="riscv": t.e("  addi a0, a0, 8")
+                elif t.arch=="arm64": t.e("  add x0, x0, #8")
                 else: t.e("  add rax, 8")
                 s.load_at(pty)
                 if is_agg(pty,s.types):
@@ -1663,9 +2031,13 @@ class Gen:
     def binop_regs(s,op,ty):
         """primary = primary op (t1 / rcx). Used by compound index assign."""
         t=s.t
-        if t.name=="riscv64":
+        if t.arch=="riscv":
             # a0=old, t1=value
             t.e("  mv t2, a0"); t.e("  mv a0, t1"); t.e("  mv t1, t2")
+            s.binop(op,ty,left_in_t1=True)
+        elif t.arch=="arm64":
+            # x0=old, x2=value
+            t.e("  mov x3, x0"); t.e("  mov x0, x2"); t.e("  mov x2, x3")
             s.binop(op,ty,left_in_t1=True)
         else:
             # rax=old, rcx=value
@@ -1675,14 +2047,87 @@ class Gen:
     def wrap(s,ty):
         t=s.t
         if ty=="u8":
-            t.e("  andi a0, a0, 255" if t.name=="riscv64" else "  and rax, 255")
+            if t.arch=="riscv": t.e("  andi a0, a0, 255")
+            elif t.arch=="arm64": t.e("  and x0, x0, #255")
+            else: t.e("  and rax, 255")
         elif ty=="i32":
-            t.e("  sext.w a0, a0" if t.name=="riscv64" else "  movsxd rax, eax")
+            if t.arch=="riscv": t.e("  sext.w a0, a0")
+            elif t.arch=="arm64": t.e("  sxtw x0, w0")
+            else: t.e("  movsxd rax, eax")
 
     def binop(s,op,ty,left_in_t1=False):
         """primary = left op primary. Left is popped (or in t1/rcx)."""
         t=s.t
-        if t.name=="riscv64":
+        if ty=="f64":
+            # bits in integer regs -> hardware FP -> bits back.
+            # IEEE-754 double, round-to-nearest, no traps: x/0.0
+            # is inf/nan, never a trap (unlike integer division).
+            if t.arch=="riscv":
+                if not left_in_t1: t.pop("t1")
+                t.e("  fmv.d.x fa1, t1"); t.e("  fmv.d.x fa0, a0")
+                if op in ("+","-","*","/"):
+                    m={"+":"fadd","-":"fsub","*":"fmul","/":"fdiv"}[op]
+                    t.e(f"  {m}.d fa0, fa1, fa0")
+                    t.e("  fmv.x.d a0, fa0")
+                else:
+                    m={"==":"feq","<":"flt","<=":"fle"} 
+                    if op in m:
+                        t.e(f"  {m[op]}.d a0, fa1, fa0")
+                    elif op=="!=":
+                        t.e("  feq.d a0, fa1, fa0")
+                        t.e("  xori a0, a0, 1")
+                    elif op==">":
+                        t.e("  flt.d a0, fa0, fa1")
+                    else:  # >=
+                        t.e("  fle.d a0, fa0, fa1")
+            elif t.arch=="arm64":
+                if not left_in_t1: t.pop("x2")
+                t.e("  fmov d1, x2"); t.e("  fmov d0, x0")
+                if op in ("+","-","*","/"):
+                    m={"+":"fadd","-":"fsub","*":"fmul","/":"fdiv"}[op]
+                    t.e(f"  {m} d0, d1, d0")
+                    t.e("  fmov x0, d0")
+                else:
+                    t.e("  fcmp d1, d0")
+                    cc={"==":"eq","!=":"ne","<":"mi","<=":"ls",
+                        ">":"gt",">=":"ge"}[op]
+                    t.e(f"  cset x0, {cc}")
+            else:
+                if not left_in_t1: t.pop("rcx")
+                t.e("  movq xmm1, rcx"); t.e("  movq xmm0, rax")
+                if op in ("+","-","*","/"):
+                    m={"+":"addsd","-":"subsd","*":"mulsd",
+                       "/":"divsd"}[op]
+                    t.e(f"  {m} xmm1, xmm0")
+                    t.e("  movq rax, xmm1")
+                else:
+                    # ucomisd sets CF/PF/ZF like unsigned compare;
+                    # unordered (nan) sets all three, so <,<=,==
+                    # come out false and != true, as IEEE wants.
+                    # > and >= swap operands to reuse that.
+                    if op in (">",">="):
+                        # left>right <=> right<left (setb);
+                        # left>=right <=> right<=left (setbe);
+                        # nan sets CF so both come out false
+                        t.e("  ucomisd xmm0, xmm1")
+                        cc="setb" if op==">" else "setbe"
+                    else:
+                        t.e("  ucomisd xmm1, xmm0")
+                        cc={"==":"sete","!=":"setne","<":"setb",
+                            "<=":"setbe"}[op]
+                        if op=="==":
+                            # sete alone is true for nan (ZF=1);
+                            # require PF=0 too
+                            t.e("  sete al"); t.e("  setnp ah")
+                            t.e("  and al, ah")
+                            t.e("  movzx rax, al"); return
+                        if op=="!=":
+                            t.e("  setne al"); t.e("  setp ah")
+                            t.e("  or al, ah")
+                            t.e("  movzx rax, al"); return
+                    t.e(f"  {cc} al"); t.e("  movzx rax, al")
+            return
+        if t.arch=="riscv":
             if not left_in_t1: t.pop("t1")
             if op in ("/","%"):
                 t.e("  beqz a0, __trap_div0")
@@ -1694,6 +2139,23 @@ class Gen:
             elif op=="<=": t.e("  slt a0, a0, t1"); t.e("  xori a0, a0, 1")
             elif op==">=": t.e("  slt a0, t1, a0"); t.e("  xori a0, a0, 1")
             else: raise Err(f"internal binop {op}")
+        elif t.arch=="arm64":
+            if not left_in_t1: t.pop("x2")    # x2=left, x0=right
+            if op in ("/","%"):
+                t.e("  cbz x0, __trap_div0")
+                # sdiv wraps on i64-min / -1, as Tok defines
+                if op=="/": t.e("  sdiv x0, x2, x0")
+                else:
+                    t.e("  sdiv x3, x2, x0")
+                    t.e("  msub x0, x3, x0, x2")
+            elif op in ("+","-","*"):
+                m={"+":"add","-":"sub","*":"mul"}[op]
+                t.e(f"  {m} x0, x2, x0")
+            else:
+                t.e("  cmp x2, x0")
+                cc={"==":"eq","!=":"ne","<":"lt","<=":"le",
+                    ">":"gt",">=":"ge"}[op]
+                t.e(f"  cset x0, {cc}")
         else:
             if not left_in_t1: t.pop("rcx")   # rcx=left, rax=right
             if op in ("/","%"):
@@ -1726,14 +2188,27 @@ class Gen:
 
     def expr(s,e,want=None):
         t=s.t; tag,line=e[0],e[1]
-        if tag=="int": t.const(e[2]); return
+        if tag=="int":
+            if want=="f64":
+                t.const(struct.unpack("<q",struct.pack("<d",float(e[2])))[0])
+            else:
+                t.const(e[2])
+            return
+        if tag=="float":
+            # f64 value travels as its bits in the primary register
+            t.const(struct.unpack("<q",struct.pack("<d",e[2]))[0])
+            return
         if tag=="char": t.const(e[2]); return
         if tag=="bool": t.const(1 if e[2] else 0); return
         if tag=="str":
             if e[2] not in s.strings: s.strings.append(e[2])
             i=s.strings.index(e[2])
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.e(f"  la a0, .Lstr{i}"); t.e(f"  li a1, {len(e[2].encode())}")
+            elif t.arch=="arm64":
+                t.e(f"  adrp x0, .Lstr{i}@PAGE")
+                t.e(f"  add x0, x0, .Lstr{i}@PAGEOFF")
+                t.const_reg("x1",len(e[2].encode()))
             else:
                 t.e(f"  lea rax, [rip+.Lstr{i}]")
                 t.e(f"  mov rdx, {len(e[2].encode())}")
@@ -1750,9 +2225,12 @@ class Gen:
                 # enum variant without payload
                 info=s.types[e[2][2]]
                 t.const(info["size"]); t.call("__alloc")
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.e(f"  li t1, {info['tags'][e[3]]}")
                     t.e("  sd t1, 0(a0)")
+                elif t.arch=="arm64":
+                    t.const_reg("x2",info['tags'][e[3]])
+                    t.e("  str x2, [x0]")
                 else:
                     t.e(f"  mov qword ptr [rax], {info['tags'][e[3]]}")
                 return
@@ -1762,15 +2240,19 @@ class Gen:
             pty=dict(info["members"])[variant]
             t.const(info["size"]); t.call("__alloc")
             tmp=s.temp_slots[id(e)]; t.store_local(tmp)
-            if t.name=="riscv64":
+            if t.arch=="riscv":
                 t.e(f"  li t1, {info['tags'][variant]}")
                 t.e("  sd t1, 0(a0)")
+            elif t.arch=="arm64":
+                t.const_reg("x2",info['tags'][variant])
+                t.e("  str x2, [x0]")
             else:
                 t.e(f"  mov qword ptr [rax], {info['tags'][variant]}")
             s.expr(e[4][0],pty); t.push()
             if is_slice(pty): t.push2()
             t.load_local(tmp)
-            if t.name=="riscv64": t.e("  addi a0, a0, 8")
+            if t.arch=="riscv": t.e("  addi a0, a0, 8")
+            elif t.arch=="arm64": t.e("  add x0, x0, #8")
             else: t.e("  add rax, 8")
             s.rotate_store(pty)
             t.load_local(tmp); return
@@ -1785,8 +2267,13 @@ class Gen:
                 t.load_local(tmp)
                 off=info["offsets"][fname]
                 if off:
-                    t.e(f"  addi a0, a0, {off}" if t.name=="riscv64"
-                        else f"  add rax, {off}")
+                    if t.arch=="riscv": t.e(f"  addi a0, a0, {off}")
+                    elif t.arch=="arm64":
+                        if off<=4095: t.e(f"  add x0, x0, #{off}")
+                        else:
+                            t.const_reg("x16",off)
+                            t.e("  add x0, x0, x16")
+                    else: t.e(f"  add rax, {off}")
                 s.rotate_store(fields[fname])
             t.load_local(tmp); return
         if tag=="match":
@@ -1801,40 +2288,54 @@ class Gen:
                     t.push()
                     if is_slice(et): t.push2()
                     depth=16 if is_slice(et) else 0
-                    if t.name=="riscv64":
+                    if t.arch=="riscv":
                         # array ptr is below pushed value(s):
                         # stack: arrptr, val[, len]
                         t.e(f"  ld a0, {depth+16}(sp)")
+                    elif t.arch=="arm64":
+                        t.e(f"  ldr x0, [sp, #{depth+16}]")
                     else:
                         t.e(f"  mov rax, [rsp+{(8 if is_slice(et) else 0)+8}]")
                     if i*s.esize(et):
-                        t.e(f"  addi a0, a0, {i*s.esize(et)}"
-                            if t.name=="riscv64"
-                            else f"  add rax, {i*s.esize(et)}")
+                        if t.arch=="riscv":
+                            t.e(f"  addi a0, a0, {i*s.esize(et)}")
+                        elif t.arch=="arm64":
+                            if i*s.esize(et)<=4095:
+                                t.e(f"  add x0, x0, #{i*s.esize(et)}")
+                            else:
+                                t.const_reg("x16",i*s.esize(et))
+                                t.e("  add x0, x0, x16")
+                        else:
+                            t.e(f"  add rax, {i*s.esize(et)}")
                     s.rotate_store(et)
                     continue
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.e("  ld t0, 0(sp)")
                     t.e({8:f"  sd a0, {i*8}(t0)",4:f"  sw a0, {i*4}(t0)",
                          1:f"  sb a0, {i}(t0)"}[s.esize(et)])
+                elif t.arch=="arm64":
+                    t.e("  ldr x2, [sp]")
+                    t.e({8:f"  str x0, [x2, #{i*8}]",
+                         4:f"  str w0, [x2, #{i*4}]",
+                         1:f"  strb w0, [x2, #{i}]"}[s.esize(et)])
                 else:
                     t.e("  mov rcx, [rsp]")
                     if s.esize(et)==8: t.e(f"  mov [rcx+{i*8}], rax")
                     elif s.esize(et)==4: t.e(f"  mov [rcx+{i*4}], eax")
                     else: t.e(f"  mov [rcx+{i}], al")
-            if t.name=="riscv64": t.pop("a0")
-            else: t.pop("rax")
-            if t.name=="riscv64": t.e(f"  li a1, {n}")
+            t.pop(t.argregs[0] if t.arch!="x86" else "rax")
+            if t.arch=="riscv": t.e(f"  li a1, {n}")
+            elif t.arch=="arm64": t.const_reg("x1",n)
             else: t.e(f"  mov rdx, {n}")
             return
         if tag=="index":
             if s.opt and e[2][0]=="var" and \
                isinstance(s.lookup_slot(e[2][2]),int) and \
-               elem(s.env[e[2][2]]) in INTS|{"bool"}:
+               elem(s.env[e[2][2]]) in INTS|{"bool","f64"}:
                 et=elem(s.env[e[2][2]]); off=s.lookup_slot(e[2][2])
                 s.expr(e[3],"i64")          # idx in primary
                 proven=e[3][0]=="var" and (e[2][2],e[3][2]) in s.proven
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     if not proven:
                         t.e(f"  ld t2, {off+8}(s0)")
                         t.e("  bgeu a0, t2, __trap_bounds")
@@ -1844,6 +2345,16 @@ class Gen:
                     t.e("  add t0, t0, a0")
                     t.e({8:"  ld a0, 0(t0)",4:"  lw a0, 0(t0)",
                          1:"  lbu a0, 0(t0)"}[s.esize(et)])
+                elif t.arch=="arm64":
+                    t.e("  mov x2, x0")          # idx
+                    if not proven:
+                        t._load_slot(off+8,"x16")
+                        t.e("  cmp x2, x16"); t.e("  b.hs __trap_bounds")
+                    t._load_slot(off,"x0")       # ptr
+                    if s.esize(et)==8: t.e("  lsl x2, x2, #3")
+                    elif s.esize(et)==4: t.e("  lsl x2, x2, #2")
+                    t.e("  add x0, x0, x2")
+                    s.load_at(et)
                 else:
                     if not proven:
                         t.e(f"  cmp rax, [rbp{off+8:+d}]")
@@ -1854,16 +2365,36 @@ class Gen:
                     else: t.e("  movzx rax, byte ptr [rcx+rax]")
                 return
             et=s.index_addr(e)              # addr pushed
-            t.pop("a0" if t.name=="riscv64" else "rax")
+            t.pop("rax" if t.arch=="x86" else t.argregs[0])
             s.load_at(et)
             return
         if tag=="un":
-            s.expr(e[3])
+            if e[2]=="-" and want=="f64" and e[3][0]=="int":
+                t.const(struct.unpack(
+                    "<q",struct.pack("<d",-float(e[3][2])))[0])
+                return
+            s.expr(e[3],want)
             if e[2]=="-":
-                t.e("  neg a0, a0" if t.name=="riscv64" else "  neg rax")
-                s.wrap(s.type_of(e,s.env) if s.type_of(e,s.env) in INTS else "i64")
+                if s.type_of(e[3],s.env)=="f64":
+                    # flip the sign bit: exact, also for -0.0/nan
+                    if t.arch=="riscv":
+                        t.e("  li t1, -9223372036854775808")
+                        t.e("  xor a0, a0, t1")
+                    elif t.arch=="arm64":
+                        t.const_reg("x2",1<<63)
+                        t.e("  eor x0, x0, x2")
+                    else:
+                        t.e("  mov rcx, -9223372036854775808")
+                        t.e("  xor rax, rcx")
+                elif t.arch=="riscv": t.e("  neg a0, a0")
+                elif t.arch=="arm64": t.e("  neg x0, x0")
+                else: t.e("  neg rax")
+                if s.type_of(e,s.env) in INTS:
+                    s.wrap(s.type_of(e,s.env))
             else:
-                t.e("  xori a0, a0, 1" if t.name=="riscv64" else "  xor rax, 1")
+                if t.arch=="riscv": t.e("  xori a0, a0, 1")
+                elif t.arch=="arm64": t.e("  eor x0, x0, #1")
+                else: t.e("  xor rax, 1")
             return
         if tag=="bin":
             op=e[2]
@@ -1875,7 +2406,8 @@ class Gen:
                     t.label(lfalse); t.const(0); t.label(lend)
                 else:
                     ltrue=s.new_label("logic")
-                    if t.name=="riscv64": t.e(f"  bnez a0, {ltrue}")
+                    if t.arch=="riscv": t.e(f"  bnez a0, {ltrue}")
+                    elif t.arch=="arm64": t.e(f"  cbnz x0, {ltrue}")
                     else: t.e("  test rax, rax"); t.e(f"  jnz {ltrue}")
                     s.expr(e[4]); t.jmp(lend)
                     t.label(ltrue); t.const(1); t.label(lend)
@@ -1883,38 +2415,137 @@ class Gen:
             lt=s.type_of(e[3],s.env); rt=s.type_of(e[4],s.env)
             ty=rt if lt=="int" else lt
             if ty=="int": ty="i64"
-            if s.opt and op=="*":
+            if s.opt and op=="*" and ty in INTS:
                 for const_side,other in ((e[4],e[3]),(e[3],e[4])):
                     if const_side[0]=="int" and const_side[2]>1 and \
                        const_side[2]&(const_side[2]-1)==0:
                         s.expr(other,ty)
                         k=const_side[2].bit_length()-1
                         t.comment(f"strength: *{const_side[2]} as shift")
-                        t.e(f"  slli a0, a0, {k}" if t.name=="riscv64"
-                            else f"  shl rax, {k}")
+                        if t.arch=="riscv": t.e(f"  slli a0, a0, {k}")
+                        elif t.arch=="arm64": t.e(f"  lsl x0, x0, #{k}")
+                        else: t.e(f"  shl rax, {k}")
                         s.wrap(ty); return
             if s.opt and op in ("/","%") and ty=="u8" and \
                e[4][0]=="int" and e[4][2]>1 and e[4][2]&(e[4][2]-1)==0:
                 s.expr(e[3],ty); k=e[4][2].bit_length()-1
                 t.comment(f"strength: {op}{e[4][2]} on u8 as shift/mask")
                 if op=="/":
-                    t.e(f"  srli a0, a0, {k}" if t.name=="riscv64"
-                        else f"  shr rax, {k}")
+                    if t.arch=="riscv": t.e(f"  srli a0, a0, {k}")
+                    elif t.arch=="arm64": t.e(f"  lsr x0, x0, #{k}")
+                    else: t.e(f"  shr rax, {k}")
                 else:
-                    t.e(f"  andi a0, a0, {e[4][2]-1}" if t.name=="riscv64"
-                        else f"  and rax, {e[4][2]-1}")
+                    if t.arch=="riscv": t.e(f"  andi a0, a0, {e[4][2]-1}")
+                    elif t.arch=="arm64": t.e(f"  and x0, x0, #{e[4][2]-1}")
+                    else: t.e(f"  and rax, {e[4][2]-1}")
                 return
             s.expr(e[3],ty); t.push()
             s.expr(e[4],ty)
             s.binop(op,ty)
             return
+        if tag=="try":
+            # expr? : Ok(v) -> v; Err(code) -> ret err(code) from
+            # the enclosing !T function. One tag test on Ok path.
+            inner=result_inner(s.type_of(e[2],s.env))
+            s.expr(e[2])
+            tmp,tmp2=s.temp_slots[id(e)]
+            t.store_local(tmp)
+            lok=s.new_label("tryok")
+            t.load_local(tmp); s.load_at("i64")
+            if t.arch=="riscv": t.e(f"  beqz a0, {lok}")
+            elif t.arch=="arm64": t.e(f"  cbz x0, {lok}")
+            else: t.e("  test rax, rax"); t.e(f"  jz {lok}")
+            t.const(s.esize(s.cur_ret())); t.call("__alloc")
+            t.store_local(tmp2)
+            t.const(1); t.push(); t.load_local(tmp2)
+            s.rotate_store("i64")
+            t.load_local(tmp)
+            if t.arch=="riscv": t.e("  addi a0, a0, 8")
+            elif t.arch=="arm64": t.e("  add x0, x0, #8")
+            else: t.e("  add rax, 8")
+            s.load_at("i64"); t.push()
+            t.load_local(tmp2)
+            if t.arch=="riscv": t.e("  addi a0, a0, 8")
+            elif t.arch=="arm64": t.e("  add x0, x0, #8")
+            else: t.e("  add rax, 8")
+            s.rotate_store("i64")
+            t.load_local(tmp2)
+            if s.esize(s.cur_ret())<=16:
+                if t.arch=="riscv":
+                    t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
+                elif t.arch=="arm64":
+                    t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
+                else:
+                    t.e("  mov rdx, [rax+8]"); t.e("  mov rax, [rax]")
+            else:
+                t.push(); t.load_local(s.sret_slot)
+                s.copy_mem(s.esize(s.cur_ret()))
+            t.jmp(s.ret_label)
+            t.label(lok)
+            t.load_local(tmp)
+            if t.arch=="riscv": t.e("  addi a0, a0, 8")
+            elif t.arch=="arm64": t.e("  add x0, x0, #8")
+            else: t.e("  add rax, 8")
+            s.load_at(inner)
+            return
         if tag=="call":
             name,args=e[2],e[3]
+            if name in ("ok","err"):
+                if not want or not is_result(want):
+                    raise Err(f"{name}(x) needs a !T context",line)
+                info=s.types[want]
+                tagv=0 if name=="ok" else 1
+                pty=result_inner(want) if name=="ok" else "i64"
+                t.const(info["size"]); t.call("__alloc")
+                tmp=s.temp_slots[id(e)]; t.store_local(tmp)
+                if t.arch=="riscv":
+                    t.e(f"  li t1, {tagv}"); t.e("  sd t1, 0(a0)")
+                elif t.arch=="arm64":
+                    t.const_reg("x2",tagv); t.e("  str x2, [x0]")
+                else:
+                    t.e(f"  mov qword ptr [rax], {tagv}")
+                s.expr(args[0],pty); t.push()
+                if is_slice(pty): t.push2()
+                t.load_local(tmp)
+                if t.arch=="riscv": t.e("  addi a0, a0, 8")
+                elif t.arch=="arm64": t.e("  add x0, x0, #8")
+                else: t.e("  add rax, 8")
+                s.rotate_store(pty)
+                t.load_local(tmp); return
+            if name=="f64":
+                at=s.type_of(args[0],s.env)
+                if at=="f64":
+                    s.expr(args[0]); return
+                s.expr(args[0],"i64")
+                if t.arch=="riscv":
+                    t.e("  fcvt.d.l fa0, a0")
+                    t.e("  fmv.x.d a0, fa0")
+                elif t.arch=="arm64":
+                    t.e("  scvtf d0, x0"); t.e("  fmov x0, d0")
+                else:
+                    t.e("  cvtsi2sd xmm0, rax")
+                    t.e("  movq rax, xmm0")
+                return
             if name in INTS:
+                at=s.type_of(args[0],s.env)
+                if at=="f64":
+                    # truncating conversion; out-of-range/nan give
+                    # the hardware result (documented, defined)
+                    s.expr(args[0])
+                    if t.arch=="riscv":
+                        t.e("  fmv.d.x fa0, a0")
+                        t.e("  fcvt.l.d a0, fa0, rtz")
+                    elif t.arch=="arm64":
+                        t.e("  fmov d0, x0"); t.e("  fcvtzs x0, d0")
+                    else:
+                        t.e("  movq xmm0, rax")
+                        t.e("  cvttsd2si rax, xmm0")
+                    s.wrap(name); return
                 s.expr(args[0]); s.wrap(name); return
             if name=="len":
                 s.expr(args[0])
-                if t.name=="riscv64": t.e("  mv a0, a1")
+                if t.arch=="riscv": t.e("  mv a0, a1")
+                elif t.arch=="arm64": t.e("  mov x0, x1")
                 else: t.e("  mov rax, rdx")
                 return
             if name=="addr":
@@ -1923,7 +2554,7 @@ class Gen:
                     s.field_addr(a); return
                 if a[0]=="index":
                     s.index_addr(a)
-                    t.pop("a0" if t.name=="riscv64" else "rax")
+                    t.pop("rax" if t.arch=="x86" else t.argregs[0])
                     return
                 s.expr(a)  # slice/agg primary is already the address
                 return
@@ -1932,7 +2563,7 @@ class Gen:
                 s.expr(args[0]); t.push(); t.push2()
                 s.expr(args[1],"i64"); t.push()
                 s.expr(args[2],"i64")  # hi in primary
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.pop("t1"); t.pop("t2"); t.pop("t0")  # lo,len,ptr
                     t.e("  bgtu t1, t2, __trap_bounds")
                     t.e("  bgtu a0, t2, __trap_bounds")
@@ -1944,6 +2575,18 @@ class Gen:
                         t.e(f"  li t3, {s.esize(et)}")
                         t.e("  mul t1, t1, t3")
                     t.e("  add a0, t0, t1")
+                elif t.arch=="arm64":
+                    t.pop("x2"); t.pop("x3"); t.pop("x4")  # lo,len,ptr
+                    t.e("  cmp x2, x3"); t.e("  b.hi __trap_bounds")
+                    t.e("  cmp x0, x3"); t.e("  b.hi __trap_bounds")
+                    t.e("  cmp x0, x2"); t.e("  b.lo __trap_bounds")
+                    t.e("  sub x1, x0, x2")
+                    if s.esize(et)==8: t.e("  lsl x2, x2, #3")
+                    elif s.esize(et)==4: t.e("  lsl x2, x2, #2")
+                    elif s.esize(et)!=1:
+                        t.const_reg("x5",s.esize(et))
+                        t.e("  mul x2, x2, x5")
+                    t.e("  add x0, x4, x2")
                 else:
                     t.pop("rcx"); t.pop("r8"); t.pop("r9")  # lo,len,ptr
                     t.e("  cmp rcx, r8"); t.e("  ja __trap_bounds")
@@ -1961,12 +2604,15 @@ class Gen:
                 et=args[0][2]
                 s.expr(args[1],"i64")       # count
                 t.push()                    # save count
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.e(f"  li t0, {s.esize(et)}"); t.e("  mul a0, a0, t0")
+                elif t.arch=="arm64":
+                    t.const_reg("x2",s.esize(et)); t.e("  mul x0, x0, x2")
                 else:
                     t.e(f"  imul rax, rax, {s.esize(et)}")
                 t.call("__alloc")           # ptr in primary
-                if t.name=="riscv64": t.pop("a1")
+                if t.arch=="riscv": t.pop("a1")
+                elif t.arch=="arm64": t.pop("x1")
                 else: t.pop("rdx")
                 return
             if name in ("print","eprint"):
@@ -1975,6 +2621,11 @@ class Gen:
                 pre="__print" if name=="print" else "__eprint"
                 if ty=="[]u8": t.call(pre+"_str")
                 elif ty=="bool": t.call(pre+"_bool")
+                elif ty=="f64":
+                    # prelude is a Tok fn: arg in first arg reg
+                    if t.arch=="x86": t.e("  mov rdi, rax")
+                    t.call("__tok_print_f64" if name=="print"
+                           else "__tok_eprint_f64")
                 else: t.call(pre+"_i64")
                 return
             if name=="exit":
@@ -1989,79 +2640,201 @@ class Gen:
                 s.expr(args[0],"i64"); t.call("__arg"); return
             if name=="readfile":
                 s.expr(args[0]); t.call("__readfile"); return
+            if name=="tryreadfile":
+                s.expr(args[0]); t.call("__tryreadfile"); return
             if name=="writefile":
                 s.expr(args[0]); t.push(); t.push2()
                 s.expr(args[1]); t.push(); t.push2()
-                if t.name=="riscv64":
+                if t.arch=="riscv":
                     t.pop("a3"); t.pop("a2"); t.pop("a1"); t.pop("a0")
+                elif t.arch=="arm64":
+                    t.pop("x3"); t.pop("x2"); t.pop("x1"); t.pop("x0")
                 else:
                     t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
                 t.call("__writefile"); return
+            if name=="trywritefile":
+                s.expr(args[0]); t.push(); t.push2()
+                s.expr(args[1]); t.push(); t.push2()
+                if t.arch=="riscv":
+                    t.pop("a3"); t.pop("a2"); t.pop("a1"); t.pop("a0")
+                elif t.arch=="arm64":
+                    t.pop("x3"); t.pop("x2"); t.pop("x1"); t.pop("x0")
+                else:
+                    t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
+                t.call("__trywritefile"); return
             f=s.fns[name]
             if f[6] is None:
-                # extern fn: same register convention as a Tok fn
-                # (slice = ptr,len in two registers), which is the
-                # platform C ABI. x86-64 additionally needs rsp
-                # 16-byte aligned at the call and al=0 (no vector
-                # args, for variadic callees); Tok's push/pop
-                # expression stack does not guarantee alignment,
-                # so align around the call, saving rsp via rbp
-                # (callee-saved in C, restored after).
+                # extern fn: the platform C ABI. A slice crosses
+                # as two words (ptr,len). RISC-V/ARM64: a0-a7 /
+                # x0-x7 then stack. x86-64 SysV (Linux/macOS):
+                # rdi,rsi,rdx,rcx,r8,r9 then stack, rsp 16-aligned
+                # at the call, al=0 (no vector args). x86-64
+                # Windows (Win64): rcx,rdx,r8,r9, 32-byte shadow
+                # space always reserved, further args at
+                # [rsp+32...], rsp 16-aligned at the call. Tok's
+                # push/pop expression stack does not guarantee
+                # alignment, so x86 aligns around the call, saving
+                # rsp via rbp (callee-saved in C, restored after).
+                # Mach-O C symbols carry a leading underscore.
+                # Note: variadic callees (printf) work on SysV/
+                # Win64/RISC-V as declared; on arm64-macos AAPCS64
+                # puts variadic args on the stack, so declare
+                # only non-variadic externs there.
                 for a,(pn,pt) in zip(args,f[3]):
                     s.expr(a,pt); t.push()
                     if is_slice(pt): t.push2()
-                regs=[pt for pn,pt in f[3]
-                      for _ in ([1,2] if is_slice(pt) else [1])]
-                nreg=len(t.argregs)
-                if len(regs)<=nreg:
-                    for i in range(len(regs)-1,-1,-1):
-                        if t.name=="riscv64": t.pop(f"a{i}")
-                        else: t.pop(t.argregs[i])
-                    if t.name=="x86_64":
-                        t.e("  push rbp"); t.e("  mov rbp, rsp")
-                        t.e("  and rsp, -16"); t.e("  xor eax, eax")
-                        t.call(name)
-                        t.e("  mov rsp, rbp"); t.e("  pop rbp")
-                    else:
-                        t.call(name)
-                elif t.name=="x86_64":
-                    # More args than registers (XCreateSimpleWindow
-                    # takes nine): SysV passes the rest on the
-                    # stack, first stack arg at [rsp], rsp
-                    # 16-aligned at the call. The pushed arg values
-                    # are addressed via rbp while the stack-arg
-                    # area is built below them.
-                    R=len(regs); K=((R-nreg)*8+15)//16*16
+                words=[w for pn,pt in f[3]
+                       for w in (["i64","i64"] if is_slice(pt)
+                                 else [pt])]
+                R=len(words); sym=t.csym(name)
+                nf=sum(1 for w in words if w=="f64")
+                ni=R-nf
+                if t.arch=="x86" and t.os=="windows":
+                    winregs=["rcx","rdx","r8","r9"]
+                    K=(32+max(0,R-4)*8+15)//16*16
                     t.e("  push rbp"); t.e("  mov rbp, rsp")
                     t.e("  and rsp, -16"); t.e(f"  sub rsp, {K}")
-                    for i in range(nreg,R):
+                    for i in range(4,R):
                         t.e(f"  mov rax, [rbp+{8+(R-1-i)*8}]")
-                        t.e(f"  mov [rsp+{(i-nreg)*8}], rax")
-                    for i in range(nreg):
-                        t.e(f"  mov {t.argregs[i]}, [rbp+{8+(R-1-i)*8}]")
-                    t.e("  xor eax, eax"); t.call(name)
+                        t.e(f"  mov [rsp+{32+(i-4)*8}], rax")
+                    for i in range(min(R,4)):
+                        if words[i]=="f64":
+                            # Win64: position i float goes in xmm i
+                            t.e(f"  movq xmm{i}, [rbp+{8+(R-1-i)*8}]")
+                        else:
+                            t.e(f"  mov {winregs[i]}, "
+                                f"[rbp+{8+(R-1-i)*8}]")
+                    t.call(sym)
                     t.e("  mov rsp, rbp"); t.e("  pop rbp")
-                    t.e(f"  add rsp, {R*8}")
+                    if R: t.e(f"  add rsp, {R*8}")
+                elif t.arch=="x86":
+                    nreg=6
+                    if nf:
+                        # SysV: integer and xmm registers counted
+                        # separately; al = number of vector args
+                        # (variadic printf %f works as declared)
+                        if ni>6 or nf>8:
+                            raise Err("extern fn with f64 stack "
+                                      "arguments is not in the "
+                                      "subset on this target",line)
+                        t.e("  push rbp"); t.e("  mov rbp, rsp")
+                        t.e("  and rsp, -16")
+                        ii=fi=0
+                        for i,w in enumerate(words):
+                            off=8+(R-1-i)*8
+                            if w=="f64":
+                                t.e(f"  movq xmm{fi}, [rbp+{off}]")
+                                fi+=1
+                            else:
+                                t.e(f"  mov {t.argregs[ii]}, "
+                                    f"[rbp+{off}]")
+                                ii+=1
+                        t.e(f"  mov eax, {nf}"); t.call(sym)
+                        t.e("  mov rsp, rbp"); t.e("  pop rbp")
+                        if R: t.e(f"  add rsp, {R*8}")
+                    elif R<=nreg:
+                        for i in range(R-1,-1,-1):
+                            t.pop(t.argregs[i])
+                        t.e("  push rbp"); t.e("  mov rbp, rsp")
+                        t.e("  and rsp, -16"); t.e("  xor eax, eax")
+                        t.call(sym)
+                        t.e("  mov rsp, rbp"); t.e("  pop rbp")
+                    else:
+                        K=((R-nreg)*8+15)//16*16
+                        t.e("  push rbp"); t.e("  mov rbp, rsp")
+                        t.e("  and rsp, -16"); t.e(f"  sub rsp, {K}")
+                        for i in range(nreg,R):
+                            t.e(f"  mov rax, [rbp+{8+(R-1-i)*8}]")
+                            t.e(f"  mov [rsp+{(i-nreg)*8}], rax")
+                        for i in range(nreg):
+                            t.e(f"  mov {t.argregs[i]}, "
+                                f"[rbp+{8+(R-1-i)*8}]")
+                        t.e("  xor eax, eax"); t.call(sym)
+                        t.e("  mov rsp, rbp"); t.e("  pop rbp")
+                        t.e(f"  add rsp, {R*8}")
+                elif nf:
+                    # AAPCS64 / RISC-V lp64d: integer and FP
+                    # registers counted separately
+                    if ni>8 or nf>8:
+                        raise Err("extern fn with f64 stack "
+                                  "arguments is not in the "
+                                  "subset on this target",line)
+                    if t.arch=="arm64":
+                        t.e("  str x29, [sp, #-16]!")
+                        t.e("  mov x29, sp")
+                        ii=fi=0
+                        for i,w in enumerate(words):
+                            off=16+(R-1-i)*16
+                            if w=="f64":
+                                t.e(f"  ldr d{fi}, [x29, #{off}]")
+                                fi+=1
+                            else:
+                                t.e(f"  ldr x{ii}, [x29, #{off}]")
+                                ii+=1
+                        t.call(sym)
+                        t.e("  mov sp, x29")
+                        t.e("  ldr x29, [sp], #16")
+                        t.e(f"  add sp, sp, #{R*16}")
+                    else:
+                        t.e("  addi sp, sp, -16")
+                        t.e("  sd s0, 0(sp)"); t.e("  mv s0, sp")
+                        ii=fi=0
+                        for i,w in enumerate(words):
+                            off=16+(R-1-i)*16
+                            if w=="f64":
+                                t.e(f"  fld fa{fi}, {off}(s0)")
+                                fi+=1
+                            else:
+                                t.e(f"  ld a{ii}, {off}(s0)")
+                                ii+=1
+                        t.call(sym)
+                        t.e("  mv sp, s0"); t.e("  ld s0, 0(sp)")
+                        t.e(f"  addi sp, sp, {16+R*16}")
+                elif R<=8:
+                    for i in range(R-1,-1,-1):
+                        t.pop(t.argregs[i])
+                    t.call(sym)
+                elif t.arch=="arm64":
+                    # x0-x7, rest on stack at [sp], sp 16-aligned;
+                    # pushed slots are 16 bytes.
+                    K=((R-8)*8+15)//16*16
+                    t.e("  str x29, [sp, #-16]!")
+                    t.e("  mov x29, sp"); t.e(f"  sub sp, sp, #{K}")
+                    for i in range(8,R):
+                        t.e(f"  ldr x16, [x29, #{16+(R-1-i)*16}]")
+                        t.e(f"  str x16, [sp, #{(i-8)*8}]")
+                    for i in range(8):
+                        t.e(f"  ldr x{i}, [x29, #{16+(R-1-i)*16}]")
+                    t.call(sym)
+                    t.e("  mov sp, x29"); t.e("  ldr x29, [sp], #16")
+                    t.e(f"  add sp, sp, #{R*16}")
                 else:
                     # RISC-V: a0-a7, rest on the stack at [sp],
                     # sp 16-aligned; pushed slots are 16 bytes.
-                    R=len(regs); K=((R-nreg)*8+15)//16*16
+                    K=((R-8)*8+15)//16*16
                     t.e("  addi sp, sp, -16"); t.e("  sd s0, 0(sp)")
                     t.e("  mv s0, sp"); t.e(f"  addi sp, sp, -{K}")
-                    for i in range(nreg,R):
+                    for i in range(8,R):
                         t.e(f"  ld t0, {16+(R-1-i)*16}(s0)")
-                        t.e(f"  sd t0, {(i-nreg)*8}(sp)")
-                    for i in range(nreg):
+                        t.e(f"  sd t0, {(i-8)*8}(sp)")
+                    for i in range(8):
                         t.e(f"  ld a{i}, {16+(R-1-i)*16}(s0)")
-                    t.call(name)
+                    t.call(sym)
                     t.e("  mv sp, s0"); t.e("  ld s0, 0(sp)")
                     t.e(f"  addi sp, sp, {16+R*16}")
+                if f[4]=="f64":
+                    # C returns double in xmm0/d0/fa0; Tok
+                    # carries the bits in the primary register
+                    if t.arch=="riscv": t.e("  fmv.x.d a0, fa0")
+                    elif t.arch=="arm64": t.e("  fmov x0, d0")
+                    else: t.e("  movq rax, xmm0")
                 # C leaves narrow returns in the low bits only;
                 # restore Tok's sign/zero-extended invariant.
                 if f[4] in ("i32","u8"): s.wrap(f[4])
                 elif f[4]=="bool":
-                    t.e("  andi a0, a0, 1" if t.name=="riscv64"
-                        else "  and rax, 1")
+                    if t.arch=="riscv": t.e("  andi a0, a0, 1")
+                    elif t.arch=="arm64": t.e("  and x0, x0, #1")
+                    else: t.e("  and rax, 1")
                 return
             # evaluate args left-to-right, push each register
             # word, pop into arg regs. Aggregate <=16 bytes: two
@@ -2076,9 +2849,11 @@ class Gen:
                 s.expr(a,pt)
                 if is_agg(pt,s.types):
                     if s.esize(pt)<=16:
-                        if t.name=="riscv64":
+                        if t.arch=="riscv":
                             t.e("  ld t1, 8(a0)"); t.e("  ld a0, 0(a0)")
                             t.e("  mv a1, t1")
+                        elif t.arch=="arm64":
+                            t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
                         else:
                             t.e("  mov rdx, [rax+8]")
                             t.e("  mov rax, [rax]")
@@ -2092,18 +2867,21 @@ class Gen:
                     t.push(); nregs+=1
                     if is_slice(pt): t.push2(); nregs+=1
             for i in range(nregs-1,-1,-1):
-                if t.name=="riscv64": t.pop(f"a{i}")
-                else: t.pop(t.argregs[i])
+                t.pop(t.argregs[i])
             t.call(name if name!="main" else "tok_main")
             if is_agg(f[4],s.types):
                 if s.esize(f[4])<=16:
                     # materialise pair into arena storage
                     t.push(); t.push2()
                     t.const(16); t.call("__alloc")
-                    if t.name=="riscv64":
+                    if t.arch=="riscv":
                         t.e("  ld t1, 16(sp)"); t.e("  sd t1, 0(a0)")
                         t.e("  ld t1, 0(sp)"); t.e("  sd t1, 8(a0)")
                         t.e("  addi sp, sp, 32")
+                    elif t.arch=="arm64":
+                        t.e("  ldr x2, [sp, #16]"); t.e("  str x2, [x0]")
+                        t.e("  ldr x2, [sp]"); t.e("  str x2, [x0, #8]")
+                        t.e("  add sp, sp, #32")
                     else:
                         t.e("  mov rcx, [rsp+8]")
                         t.e("  mov [rax], rcx")
@@ -2118,13 +2896,117 @@ class Gen:
     # ------------------------------------------------------------ runtime
     def runtime(s):
         t=s.t
-        if t.name=="riscv64": s.runtime_riscv()
+        if t.arch=="riscv": s.runtime_riscv()
+        elif t.arch=="arm64": s.runtime_arm64()
+        elif t.os=="windows": s.runtime_x86_windows()
+        elif t.os=="macos": s.runtime_x86_macos()
         else: s.runtime_x86()
+        s.runtime_try_files()
+
+    def runtime_try_files(s):
+        # tryreadfile -> ![]u8, trywritefile -> !bool: err(1) on
+        # failure (empty file counts as failure, as readfile's
+        # empty-slice convention cannot tell them apart)
+        t=s.t
+        t.comment("host builtins: tryreadfile/trywritefile (!T)")
+        if t.arch=="x86":
+            t.label("__tryreadfile")
+            t.e("  push rbx"); t.e("  push r12")
+            t.e("  call __readfile")
+            t.e("  mov rbx, rax"); t.e("  mov r12, rdx")
+            t.e("  mov rax, 24"); t.e("  call __alloc")
+            t.e("  test r12, r12"); t.e("  jz .Ltrf_err")
+            t.e("  mov qword ptr [rax], 0")
+            t.e("  mov [rax+8], rbx"); t.e("  mov [rax+16], r12")
+            t.e("  jmp .Ltrf_store")
+            t.label(".Ltrf_err")
+            t.e("  mov qword ptr [rax], 1")
+            t.e("  mov qword ptr [rax+8], 1")
+            t.e("  mov qword ptr [rax+16], 0")
+            t.label(".Ltrf_store")
+            t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
+            t.label("__trywritefile")
+            t.e("  push rbx")
+            t.e("  call __writefile")
+            t.e("  mov rbx, rax")
+            t.e("  mov rax, 16"); t.e("  call __alloc")
+            t.e("  test rbx, rbx"); t.e("  jz .Ltwf_err")
+            t.e("  mov qword ptr [rax], 0")
+            t.e("  mov qword ptr [rax+8], 1"); t.e("  jmp .Ltwf_out")
+            t.label(".Ltwf_err")
+            t.e("  mov qword ptr [rax], 1")
+            t.e("  mov qword ptr [rax+8], 1")
+            t.label(".Ltwf_out")
+            t.e("  pop rbx"); t.e("  ret")
+        elif t.arch=="arm64":
+            t.label("__tryreadfile")
+            t.e("  stp x19, x30, [sp, #-32]!")
+            t.e("  str x20, [sp, #16]")
+            t.e("  bl __readfile")
+            t.e("  mov x19, x0"); t.e("  mov x20, x1")
+            t.e("  mov x0, #24"); t.e("  bl __alloc")
+            t.e("  cbz x20, .Ltrf_err")
+            t.e("  str xzr, [x0]")
+            t.e("  str x19, [x0, #8]"); t.e("  str x20, [x0, #16]")
+            t.e("  b .Ltrf_store")
+            t.label(".Ltrf_err")
+            t.e("  mov x2, #1"); t.e("  str x2, [x0]")
+            t.e("  str x2, [x0, #8]"); t.e("  str xzr, [x0, #16]")
+            t.label(".Ltrf_store")
+            t.e("  ldr x20, [sp, #16]")
+            t.e("  ldp x19, x30, [sp], #32"); t.e("  ret")
+            t.label("__trywritefile")
+            t.e("  stp x19, x30, [sp, #-16]!")
+            t.e("  bl __writefile")
+            t.e("  mov x19, x0")
+            t.e("  mov x0, #16"); t.e("  bl __alloc")
+            t.e("  cbz x19, .Ltwf_err")
+            t.e("  str xzr, [x0]"); t.e("  b .Ltwf_store")
+            t.label(".Ltwf_err")
+            t.e("  mov x2, #1"); t.e("  str x2, [x0]")
+            t.label(".Ltwf_store")
+            t.e("  mov x2, #1"); t.e("  str x2, [x0, #8]")
+            t.e("  ldp x19, x30, [sp], #16"); t.e("  ret")
+        else:  # riscv bare metal: defined failure, err(1)
+            t.label("__tryreadfile")
+            t.e("  addi sp, sp, -32"); t.e("  sd ra, 24(sp)")
+            t.e("  sd s1, 16(sp)"); t.e("  sd s2, 8(sp)")
+            t.e("  call __readfile")
+            t.e("  mv s1, a0"); t.e("  mv s2, a1")
+            t.e("  li a0, 24"); t.e("  call __alloc")
+            t.e("  beqz s2, .Ltrf_err")
+            t.e("  sd zero, 0(a0)")
+            t.e("  sd s1, 8(a0)"); t.e("  sd s2, 16(a0)")
+            t.e("  j .Ltrf_store")
+            t.label(".Ltrf_err")
+            t.e("  li t0, 1"); t.e("  sd t0, 0(a0)")
+            t.e("  sd t0, 8(a0)"); t.e("  sd zero, 16(a0)")
+            t.label(".Ltrf_store")
+            t.e("  ld s2, 8(sp)"); t.e("  ld s1, 16(sp)")
+            t.e("  ld ra, 24(sp)"); t.e("  addi sp, sp, 32")
+            t.e("  ret")
+            t.label("__trywritefile")
+            t.e("  addi sp, sp, -32"); t.e("  sd ra, 24(sp)")
+            t.e("  sd s1, 16(sp)")
+            t.e("  call __writefile")
+            t.e("  mv s1, a0")
+            t.e("  li a0, 16"); t.e("  call __alloc")
+            t.e("  beqz s1, .Ltwf_err")
+            t.e("  sd zero, 0(a0)"); t.e("  j .Ltwf_store")
+            t.label(".Ltwf_err")
+            t.e("  li t0, 1"); t.e("  sd t0, 0(a0)")
+            t.label(".Ltwf_store")
+            t.e("  li t0, 1"); t.e("  sd t0, 8(a0)")
+            t.e("  ld s1, 16(sp)"); t.e("  ld ra, 24(sp)")
+            t.e("  addi sp, sp, 32"); t.e("  ret")
 
     def runtime_riscv(s):
         t=s.t
         t.comment("runtime: _start, UART print, arena, traps")
         t.label("_start")
+        # enable the FPU (mstatus.FS=Initial) so f64 code runs
+        # on bare metal; harmless when no float is used
+        t.e("  li t0, 0x6000"); t.e("  csrs mstatus, t0")
         t.e("  la sp, __stack_top")
         t.e("  call __init_globals")
         t.e("  call tok_main")
@@ -2357,6 +3239,549 @@ class Gen:
         t.e("  add rsp, 1032"); t.e("  pop r14"); t.e("  pop r13")
         t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
 
+    # ------------------------------------------------ macOS x86-64
+    def runtime_x86_macos(s):
+        t=s.t; text,rodata,bss,data=s.sections()
+        t.comment("runtime: _main, libSystem write/stdio, arena, traps")
+        t.label("_main")
+        t.e("  movsxd rax, edi"); t.e("  mov [rip+__argc], rax")
+        t.e("  mov [rip+__argv], rsi")
+        t.e("  mov [rip+__ext_saved_rsp], rsp")
+        t.e("  lea rsp, [rip+__stack_top]")
+        t.e("  call __init_globals")
+        t.e("  call tok_main")
+        t.e("  mov rsp, [rip+__ext_saved_rsp]")
+        t.e("  ret")
+        # __print_str(rax=ptr, rdx=len) via write(fd,ptr,len)
+        t.label("__print_str")
+        t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
+        t.e("  mov rsi, rax"); t.e("  mov rdi, [rip+__out_fd]")
+        t.e("  call _write")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  ret")
+        for nm in ("str","i64","bool"):
+            t.label(f"__eprint_{nm}")
+            t.e("  mov qword ptr [rip+__out_fd], 2")
+            t.e(f"  call __print_{nm}")
+            t.e("  mov qword ptr [rip+__out_fd], 1")
+            t.e("  ret")
+        s._x86_print_i64_bool_alloc()
+        for name in ("bounds","div0","alloc","arena"):
+            t.label(f"__trap_{name}")
+            t.e(f"  lea rax, [rip+.Lmsg_{name}]")
+            t.e(f"  mov rdx, {len(MSGS[name])}")
+            t.e("  call __print_str")
+            t.e("  mov edi, 1")
+            t.e("  push rbp"); t.e("  mov rbp, rsp")
+            t.e("  and rsp, -16"); t.e("  call _exit")
+        t.comment("host builtins: exit/nargs/arg/readfile/writefile")
+        t.label("__exit")
+        t.e("  mov rdi, rax")
+        t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
+        t.e("  call _exit")
+        s._x86_nargs_arg()
+        s._x86_stdio_files()
+        t.e(rodata)
+        t.label(".Lmode_rb"); t.e("  .byte 114,98,0")
+        t.label(".Lmode_wb"); t.e("  .byte 119,98,0")
+        t.e(text)
+
+    def _x86_print_i64_bool_alloc(s):
+        # shared by Linux/macOS/Windows x86 runtimes: printing
+        # integers/bools and the arena, all through __print_str
+        t=s.t; text,rodata,bss,data=s.sections()
+        t.label("__print_i64")
+        t.e("  sub rsp, 64"); t.e("  mov rcx, rax")
+        t.e("  lea rsi, [rsp+48]")
+        t.e("  test rcx, rcx"); t.e("  jns .Lpi_pos")
+        t.e("  push rcx"); t.e("  push rsi")
+        t.e("  lea rax, [rip+.Lminus]"); t.e("  mov rdx, 1")
+        t.e("  call __print_str"); t.e("  pop rsi"); t.e("  pop rcx")
+        t.e("  neg rcx")
+        t.label(".Lpi_pos")
+        t.e("  test rcx, rcx"); t.e("  jnz .Lpi_loop")
+        t.e("  dec rsi"); t.e("  mov byte ptr [rsi], 48"); t.e("  jmp .Lpi_out")
+        t.label(".Lpi_loop"); t.e("  test rcx, rcx"); t.e("  jz .Lpi_out")
+        t.e("  mov rax, rcx"); t.e("  xor rdx, rdx"); t.e("  mov r8, 10")
+        t.e("  div r8"); t.e("  add rdx, 48")
+        t.e("  dec rsi"); t.e("  mov [rsi], dl"); t.e("  mov rcx, rax")
+        t.e("  jmp .Lpi_loop")
+        t.label(".Lpi_out")
+        t.e("  lea rdx, [rsp+48]"); t.e("  sub rdx, rsi"); t.e("  mov rax, rsi")
+        t.e("  call __print_str"); t.e("  add rsp, 64"); t.e("  ret")
+        t.e(rodata); t.label(".Lminus"); t.e("  .byte 45")
+        t.e(text)
+        t.label("__print_bool")
+        t.e("  test rax, rax"); t.e("  jz .Lpb_f")
+        t.e("  lea rax, [rip+.Lmsg_true]"); t.e("  mov rdx, 4")
+        t.e("  jmp __print_str")
+        t.label(".Lpb_f")
+        t.e("  lea rax, [rip+.Lmsg_false]"); t.e("  mov rdx, 5")
+        t.e("  jmp __print_str")
+        t.label("__alloc")
+        t.e("  test rax, rax"); t.e("  js __trap_alloc")
+        t.e("  add rax, 15"); t.e("  and rax, -16")
+        t.e("  mov rcx, [rip+__arena_ptr]")
+        t.e("  lea rdx, [rcx+rax]"); t.e("  lea r8, [rip+__arena_end]")
+        t.e("  cmp rdx, r8"); t.e("  ja __trap_alloc")
+        t.e("  mov [rip+__arena_ptr], rdx"); t.e("  mov rax, rcx"); t.e("  ret")
+        t.label("__arena_mark")
+        t.e("  mov rax, [rip+__arena_ptr]")
+        t.e("  lea rcx, [rip+__arena]"); t.e("  sub rax, rcx"); t.e("  ret")
+        t.label("__arena_reset")
+        t.e("  test rax, rax"); t.e("  js __trap_arena")
+        t.e("  lea rcx, [rip+__arena]"); t.e("  lea rdx, [rcx+rax]")
+        t.e("  cmp rdx, [rip+__arena_ptr]"); t.e("  ja __trap_arena")
+        t.e("  mov [rip+__arena_ptr], rdx"); t.e("  ret")
+
+    def _x86_nargs_arg(s):
+        t=s.t
+        t.label("__nargs"); t.e("  mov rax, [rip+__argc]"); t.e("  ret")
+        t.label("__arg")  # rax=index -> rax=ptr rdx=len
+        t.e("  cmp rax, [rip+__argc]"); t.e("  jae .Larg_empty")
+        t.e("  mov rcx, [rip+__argv]"); t.e("  mov rax, [rcx+rax*8]")
+        t.e("  xor rdx, rdx")
+        t.label(".Larg_len"); t.e("  cmp byte ptr [rax+rdx], 0")
+        t.e("  je .Larg_done"); t.e("  inc rdx"); t.e("  jmp .Larg_len")
+        t.label(".Larg_done"); t.e("  ret")
+        t.label(".Larg_empty")
+        t.e("  xor rax, rax"); t.e("  xor rdx, rdx"); t.e("  ret")
+
+    def _x86_stdio_files(s):
+        # macOS readfile/writefile through libSystem stdio
+        # (fopen/fseek/ftell/fread/fwrite/fclose): no syscall
+        # numbers, no struct stat layout to get wrong.
+        t=s.t
+        t.label("__readfile")
+        t.e("  push rbx"); t.e("  push r12"); t.e("  push r13")
+        t.e("  push r14"); t.e("  push rbp"); t.e("  mov rbp, rsp")
+        t.e("  and rsp, -16"); t.e("  sub rsp, 1232")
+        t.e("  cmp rdx, 1024"); t.e("  jae .Lrf_fail")
+        t.e("  xor rcx, rcx")
+        t.label(".Lrf_copy"); t.e("  cmp rcx, rdx"); t.e("  jae .Lrf_copied")
+        t.e("  mov r8b, [rax+rcx]"); t.e("  mov [rsp+rcx], r8b")
+        t.e("  inc rcx"); t.e("  jmp .Lrf_copy")
+        t.label(".Lrf_copied"); t.e("  mov byte ptr [rsp+rcx], 0")
+        t.e("  mov rdi, rsp"); t.e("  lea rsi, [rip+.Lmode_rb]")
+        t.e("  call _fopen"); t.e("  test rax, rax"); t.e("  jz .Lrf_fail")
+        t.e("  mov rbx, rax")
+        t.e("  mov rdi, rbx"); t.e("  xor esi, esi"); t.e("  mov edx, 2")
+        t.e("  call _fseek")
+        t.e("  mov rdi, rbx"); t.e("  call _ftell")
+        t.e("  mov r12, rax"); t.e("  cmp r12, 0"); t.e("  jle .Lrf_closefail")
+        t.e("  mov rax, r12"); t.e("  call __alloc"); t.e("  mov r13, rax")
+        t.e("  mov rdi, rbx"); t.e("  xor esi, esi"); t.e("  xor edx, edx")
+        t.e("  call _fseek")
+        t.e("  mov rdi, r13"); t.e("  mov rsi, 1"); t.e("  mov rdx, r12")
+        t.e("  mov rcx, rbx"); t.e("  call _fread"); t.e("  mov r14, rax")
+        t.e("  mov rdi, rbx"); t.e("  call _fclose")
+        t.e("  mov rax, r13"); t.e("  mov rdx, r14"); t.e("  jmp .Lrf_out")
+        t.label(".Lrf_closefail")
+        t.e("  mov rdi, rbx"); t.e("  call _fclose")
+        t.label(".Lrf_fail"); t.e("  xor rax, rax"); t.e("  xor rdx, rdx")
+        t.label(".Lrf_out")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  pop r14")
+        t.e("  pop r13"); t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
+        # __writefile(rdi=path,rsi=len,rdx=data,rcx=len) -> rax bool
+        t.label("__writefile")
+        t.e("  push rbx"); t.e("  push r12"); t.e("  push r13")
+        t.e("  push rbp"); t.e("  mov rbp, rsp")
+        t.e("  and rsp, -16"); t.e("  sub rsp, 1232")
+        t.e("  mov r12, rdx"); t.e("  mov r13, rcx")
+        t.e("  cmp rsi, 1024"); t.e("  jae .Lwf_fail")
+        t.e("  xor rcx, rcx")
+        t.label(".Lwf_copy"); t.e("  cmp rcx, rsi"); t.e("  jae .Lwf_copied")
+        t.e("  mov r8b, [rdi+rcx]"); t.e("  mov [rsp+rcx], r8b")
+        t.e("  inc rcx"); t.e("  jmp .Lwf_copy")
+        t.label(".Lwf_copied"); t.e("  mov byte ptr [rsp+rcx], 0")
+        t.e("  mov rdi, rsp"); t.e("  lea rsi, [rip+.Lmode_wb]")
+        t.e("  call _fopen"); t.e("  test rax, rax"); t.e("  jz .Lwf_fail")
+        t.e("  mov rbx, rax")
+        t.e("  mov rdi, r12"); t.e("  mov rsi, 1"); t.e("  mov rdx, r13")
+        t.e("  mov rcx, rbx"); t.e("  call _fwrite")
+        t.e("  cmp rax, r13"); t.e("  jne .Lwf_closefail")
+        t.e("  mov rdi, rbx"); t.e("  call _fclose")
+        t.e("  mov rax, 1"); t.e("  jmp .Lwf_out")
+        t.label(".Lwf_closefail")
+        t.e("  mov rdi, rbx"); t.e("  call _fclose")
+        t.label(".Lwf_fail"); t.e("  xor rax, rax")
+        t.label(".Lwf_out")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  pop r13")
+        t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
+
+    # ------------------------------------------------ Windows x86-64
+    def runtime_x86_windows(s):
+        t=s.t
+        t.comment("runtime: tok_entry (no CRT), Win32 console/file "
+                  "I/O, arena, traps")
+        t.label("tok_entry")
+        t.e("  lea rsp, [rip+__stack_top]")
+        t.e("  call __win_init")
+        t.e("  call __init_globals")
+        t.e("  call tok_main")
+        t.e("  mov rcx, rax")
+        t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
+        t.e("  sub rsp, 32"); t.e("  call ExitProcess")
+        # __win_init: parse GetCommandLineA into __argc/__argv.
+        # Simple rules, stated plainly: split on space/tab, double
+        # quotes group (and are stripped), backslash is literal.
+        # At most 1024 args, command line copied up to 32767 bytes.
+        t.label("__win_init")
+        t.e("  push rbx"); t.e("  push r12"); t.e("  push r13")
+        t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
+        t.e("  sub rsp, 32"); t.e("  call GetCommandLineA")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp")
+        t.e("  mov rsi, rax"); t.e("  lea rdi, [rip+__cmdline_buf]")
+        t.e("  xor rcx, rcx")
+        t.label(".Lwi_copy")
+        t.e("  cmp rcx, 32767"); t.e("  jae .Lwi_copied")
+        t.e("  mov al, [rsi+rcx]"); t.e("  mov [rdi+rcx], al")
+        t.e("  test al, al"); t.e("  jz .Lwi_copied")
+        t.e("  inc rcx"); t.e("  jmp .Lwi_copy")
+        t.label(".Lwi_copied")
+        t.e("  mov byte ptr [rdi+rcx], 0")
+        t.e("  lea rsi, [rip+__cmdline_buf]")   # read ptr
+        t.e("  lea rdi, [rip+__cmdline_buf]")   # write ptr (compacts)
+        t.e("  lea rbx, [rip+__argv_buf]"); t.e("  xor r12, r12")
+        t.label(".Lwi_next")
+        t.e("  mov al, [rsi]")
+        t.e("  cmp al, 32"); t.e("  je .Lwi_skip")
+        t.e("  cmp al, 9"); t.e("  jne .Lwi_tok")
+        t.label(".Lwi_skip"); t.e("  inc rsi"); t.e("  jmp .Lwi_next")
+        t.label(".Lwi_tok")
+        t.e("  test al, al"); t.e("  jz .Lwi_done")
+        t.e("  cmp r12, 1024"); t.e("  jae .Lwi_done")
+        t.e("  mov [rbx+r12*8], rdi"); t.e("  xor r13, r13")
+        t.label(".Lwi_char")
+        t.e("  mov al, [rsi]"); t.e("  test al, al"); t.e("  jz .Lwi_endtok")
+        t.e("  cmp al, 34"); t.e("  jne .Lwi_notquote")
+        t.e("  xor r13, 1"); t.e("  inc rsi"); t.e("  jmp .Lwi_char")
+        t.label(".Lwi_notquote")
+        t.e("  test r13, r13"); t.e("  jnz .Lwi_keep")
+        t.e("  cmp al, 32"); t.e("  je .Lwi_endtok")
+        t.e("  cmp al, 9"); t.e("  je .Lwi_endtok")
+        t.label(".Lwi_keep")
+        t.e("  mov [rdi], al"); t.e("  inc rdi"); t.e("  inc rsi")
+        t.e("  jmp .Lwi_char")
+        t.label(".Lwi_endtok")
+        t.e("  mov byte ptr [rdi], 0"); t.e("  inc rdi"); t.e("  inc r12")
+        t.e("  cmp byte ptr [rsi], 0"); t.e("  je .Lwi_done")
+        t.e("  inc rsi"); t.e("  jmp .Lwi_next")
+        t.label(".Lwi_done")
+        t.e("  mov [rip+__argc], r12")
+        t.e("  lea rax, [rip+__argv_buf]"); t.e("  mov [rip+__argv], rax")
+        t.e("  pop r13"); t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
+        # __print_str(rax=ptr, rdx=len) via WriteFile(GetStdHandle)
+        t.label("__print_str")
+        t.e("  push rbx"); t.e("  push r12"); t.e("  push rbp")
+        t.e("  mov rbp, rsp"); t.e("  and rsp, -16"); t.e("  sub rsp, 48")
+        t.e("  mov rbx, rax"); t.e("  mov r12, rdx")
+        t.e("  mov rcx, [rip+__out_fd]"); t.e("  cmp rcx, 2")
+        t.e("  je .Lps_err"); t.e("  mov rcx, -11"); t.e("  jmp .Lps_go")
+        t.label(".Lps_err"); t.e("  mov rcx, -12")
+        t.label(".Lps_go"); t.e("  call GetStdHandle")
+        t.e("  mov rcx, rax"); t.e("  mov rdx, rbx"); t.e("  mov r8, r12")
+        t.e("  lea r9, [rsp+40]"); t.e("  mov qword ptr [rsp+32], 0")
+        t.e("  call WriteFile")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  pop r12")
+        t.e("  pop rbx"); t.e("  ret")
+        for nm in ("str","i64","bool"):
+            t.label(f"__eprint_{nm}")
+            t.e("  mov qword ptr [rip+__out_fd], 2")
+            t.e(f"  call __print_{nm}")
+            t.e("  mov qword ptr [rip+__out_fd], 1")
+            t.e("  ret")
+        s._x86_print_i64_bool_alloc()
+        for name in ("bounds","div0","alloc","arena"):
+            t.label(f"__trap_{name}")
+            t.e(f"  lea rax, [rip+.Lmsg_{name}]")
+            t.e(f"  mov rdx, {len(MSGS[name])}")
+            t.e("  call __print_str")
+            t.e("  mov ecx, 1")
+            t.e("  push rbp"); t.e("  mov rbp, rsp")
+            t.e("  and rsp, -16"); t.e("  sub rsp, 32")
+            t.e("  call ExitProcess")
+        t.comment("host builtins: exit/nargs/arg/readfile/writefile")
+        t.label("__exit")
+        t.e("  mov rcx, rax")
+        t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
+        t.e("  sub rsp, 32"); t.e("  call ExitProcess")
+        s._x86_nargs_arg()
+        # __readfile(rax=path,rdx=len) -> rax=ptr rdx=len
+        t.label("__readfile")
+        t.e("  push rbx"); t.e("  push r12"); t.e("  push r13")
+        t.e("  push r14"); t.e("  push rbp"); t.e("  mov rbp, rsp")
+        t.e("  and rsp, -16"); t.e("  sub rsp, 1232")
+        t.e("  cmp rdx, 1024"); t.e("  jae .Lrf_fail")
+        t.e("  xor rcx, rcx")
+        t.label(".Lrf_copy"); t.e("  cmp rcx, rdx"); t.e("  jae .Lrf_copied")
+        t.e("  mov r8b, [rax+rcx]"); t.e("  mov [rsp+rcx], r8b")
+        t.e("  inc rcx"); t.e("  jmp .Lrf_copy")
+        t.label(".Lrf_copied"); t.e("  mov byte ptr [rsp+rcx], 0")
+        t.e("  lea rcx, [rsp+64]")  # path buf above shadow/stack args
+        t.e("  xor rcx, rcx")
+        # copy again into the offset buffer (args live at rsp+32..)
+        t.label(".Lrf_copy2"); t.e("  cmp rcx, rdx"); t.e("  jae .Lrf_copied2")
+        t.e("  mov r8b, [rsp+rcx]"); t.e("  mov [rsp+rcx+64], r8b")
+        t.e("  inc rcx"); t.e("  jmp .Lrf_copy2")
+        t.label(".Lrf_copied2"); t.e("  mov byte ptr [rsp+rcx+64], 0")
+        t.e("  lea rcx, [rsp+64]"); t.e("  mov edx, 2147483648")
+        t.e("  mov r8, 1"); t.e("  xor r9, r9")
+        t.e("  mov qword ptr [rsp+32], 3")    # OPEN_EXISTING
+        t.e("  mov qword ptr [rsp+40], 128")  # FILE_ATTRIBUTE_NORMAL
+        t.e("  mov qword ptr [rsp+48], 0")
+        t.e("  call CreateFileA")
+        t.e("  cmp rax, -1"); t.e("  je .Lrf_fail")
+        t.e("  mov rbx, rax")
+        t.e("  mov rcx, rbx"); t.e("  lea rdx, [rsp+1152]")
+        t.e("  call GetFileSizeEx")
+        t.e("  test eax, eax"); t.e("  jz .Lrf_closefail")
+        t.e("  mov r12, [rsp+1152]")
+        t.e("  cmp r12, 0"); t.e("  jle .Lrf_closefail")
+        t.e("  mov rax, r12"); t.e("  call __alloc"); t.e("  mov r13, rax")
+        t.e("  xor r14, r14")
+        t.label(".Lrf_read"); t.e("  cmp r14, r12"); t.e("  jae .Lrf_done")
+        t.e("  mov rcx, rbx"); t.e("  lea rdx, [r13+r14]")
+        t.e("  mov r8, r12"); t.e("  sub r8, r14")
+        t.e("  lea r9, [rsp+1160]"); t.e("  mov qword ptr [rsp+32], 0")
+        t.e("  call ReadFile")
+        t.e("  test eax, eax"); t.e("  jz .Lrf_done")
+        t.e("  mov eax, [rsp+1160]"); t.e("  test rax, rax")
+        t.e("  jle .Lrf_done"); t.e("  add r14, rax"); t.e("  jmp .Lrf_read")
+        t.label(".Lrf_done")
+        t.e("  mov rcx, rbx"); t.e("  call CloseHandle")
+        t.e("  mov rax, r13"); t.e("  mov rdx, r14"); t.e("  jmp .Lrf_out")
+        t.label(".Lrf_closefail")
+        t.e("  mov rcx, rbx"); t.e("  call CloseHandle")
+        t.label(".Lrf_fail"); t.e("  xor rax, rax"); t.e("  xor rdx, rdx")
+        t.label(".Lrf_out")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  pop r14")
+        t.e("  pop r13"); t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
+        # __writefile(rdi=path,rsi=len,rdx=data,rcx=len) -> rax bool
+        t.label("__writefile")
+        t.e("  push rbx"); t.e("  push r12"); t.e("  push r13")
+        t.e("  push r14"); t.e("  push rbp"); t.e("  mov rbp, rsp")
+        t.e("  and rsp, -16"); t.e("  sub rsp, 1232")
+        t.e("  mov r12, rdx"); t.e("  mov r13, rcx"); t.e("  xor r14, r14")
+        t.e("  cmp rsi, 1024"); t.e("  jae .Lwf_fail")
+        t.e("  xor rcx, rcx")
+        t.label(".Lwf_copy"); t.e("  cmp rcx, rsi"); t.e("  jae .Lwf_copied")
+        t.e("  mov r8b, [rdi+rcx]"); t.e("  mov [rsp+rcx+64], r8b")
+        t.e("  inc rcx"); t.e("  jmp .Lwf_copy")
+        t.label(".Lwf_copied"); t.e("  mov byte ptr [rsp+rcx+64], 0")
+        t.e("  lea rcx, [rsp+64]"); t.e("  mov edx, 1073741824")
+        t.e("  xor r8, r8"); t.e("  xor r9, r9")
+        t.e("  mov qword ptr [rsp+32], 2")    # CREATE_ALWAYS
+        t.e("  mov qword ptr [rsp+40], 128")
+        t.e("  mov qword ptr [rsp+48], 0")
+        t.e("  call CreateFileA")
+        t.e("  cmp rax, -1"); t.e("  je .Lwf_fail")
+        t.e("  mov rbx, rax")
+        t.label(".Lwf_write"); t.e("  cmp r14, r13"); t.e("  jae .Lwf_done")
+        t.e("  mov rcx, rbx"); t.e("  lea rdx, [r12+r14]")
+        t.e("  mov r8, r13"); t.e("  sub r8, r14")
+        t.e("  lea r9, [rsp+1160]"); t.e("  mov qword ptr [rsp+32], 0")
+        t.e("  call WriteFile")
+        t.e("  test eax, eax"); t.e("  jz .Lwf_closefail")
+        t.e("  mov eax, [rsp+1160]"); t.e("  test rax, rax")
+        t.e("  jle .Lwf_closefail"); t.e("  add r14, rax")
+        t.e("  jmp .Lwf_write")
+        t.label(".Lwf_done")
+        t.e("  mov rcx, rbx"); t.e("  call CloseHandle")
+        t.e("  mov rax, 1"); t.e("  jmp .Lwf_out")
+        t.label(".Lwf_closefail")
+        t.e("  mov rcx, rbx"); t.e("  call CloseHandle")
+        t.label(".Lwf_fail"); t.e("  xor rax, rax")
+        t.label(".Lwf_out")
+        t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  pop r14")
+        t.e("  pop r13"); t.e("  pop r12"); t.e("  pop rbx"); t.e("  ret")
+
+    # ------------------------------------------------ macOS arm64
+    def runtime_arm64(s):
+        t=s.t; text,rodata,bss,data=s.sections()
+        t.comment("runtime: _main, libSystem write/stdio, arena, traps")
+        t.label("_main")
+        t.e("  adrp x2, __argc@PAGE"); t.e("  add x2, x2, __argc@PAGEOFF")
+        t.e("  str x0, [x2]")
+        t.e("  adrp x2, __argv@PAGE"); t.e("  add x2, x2, __argv@PAGEOFF")
+        t.e("  str x1, [x2]")
+        t.e("  mov x28, sp")  # saved for return to libSystem
+        t.e("  adrp x2, __stack_top@PAGE")
+        t.e("  add x2, x2, __stack_top@PAGEOFF"); t.e("  mov sp, x2")
+        t.e("  bl __init_globals")
+        t.e("  bl tok_main")
+        t.e("  mov sp, x28"); t.e("  ret")
+        # __print_str(x0=ptr, x1=len) via write(fd,ptr,len)
+        t.label("__print_str")
+        t.e("  str x30, [sp, #-16]!")
+        t.e("  mov x2, x1"); t.e("  mov x1, x0")
+        t.e("  adrp x0, __out_fd@PAGE")
+        t.e("  ldr x0, [x0, __out_fd@PAGEOFF]")
+        t.e("  bl _write")
+        t.e("  ldr x30, [sp], #16"); t.e("  ret")
+        for nm in ("str","i64","bool"):
+            t.label(f"__eprint_{nm}")
+            t.e("  str x30, [sp, #-16]!")
+            t.e("  adrp x2, __out_fd@PAGE")
+            t.e("  add x2, x2, __out_fd@PAGEOFF")
+            t.e("  mov x3, #2"); t.e("  str x3, [x2]")
+            t.e(f"  bl __print_{nm}")
+            t.e("  adrp x2, __out_fd@PAGE")
+            t.e("  add x2, x2, __out_fd@PAGEOFF")
+            t.e("  mov x3, #1"); t.e("  str x3, [x2]")
+            t.e("  ldr x30, [sp], #16"); t.e("  ret")
+        t.label("__print_i64")
+        t.e("  stp x29, x30, [sp, #-112]!"); t.e("  mov x29, sp")
+        t.e("  str x19, [x29, #16]"); t.e("  str x20, [x29, #24]")
+        t.e("  mov x19, x0"); t.e("  add x20, x29, #80")
+        t.e("  cmp x19, #0"); t.e("  b.ge .Lpi_pos")
+        t.e("  adrp x0, .Lminus@PAGE"); t.e("  add x0, x0, .Lminus@PAGEOFF")
+        t.e("  mov x1, #1"); t.e("  bl __print_str")
+        t.e("  neg x19, x19")
+        t.label(".Lpi_pos")
+        t.e("  cbnz x19, .Lpi_loop")
+        t.e("  sub x20, x20, #1"); t.e("  mov w3, #48")
+        t.e("  strb w3, [x20]"); t.e("  b .Lpi_out")
+        t.label(".Lpi_loop"); t.e("  cbz x19, .Lpi_out")
+        t.e("  mov x3, #10"); t.e("  udiv x4, x19, x3")
+        t.e("  msub x5, x4, x3, x19"); t.e("  add x5, x5, #48")
+        t.e("  sub x20, x20, #1"); t.e("  strb w5, [x20]")
+        t.e("  mov x19, x4"); t.e("  b .Lpi_loop")
+        t.label(".Lpi_out")
+        t.e("  mov x0, x20"); t.e("  add x1, x29, #80")
+        t.e("  sub x1, x1, x20"); t.e("  bl __print_str")
+        t.e("  ldr x19, [x29, #16]"); t.e("  ldr x20, [x29, #24]")
+        t.e("  ldp x29, x30, [sp], #112"); t.e("  ret")
+        t.e(rodata); t.label(".Lminus"); t.e("  .byte 45")
+        t.e(text)
+        t.label("__print_bool")
+        t.e("  cbz x0, .Lpb_f")
+        t.e("  adrp x0, .Lmsg_true@PAGE")
+        t.e("  add x0, x0, .Lmsg_true@PAGEOFF"); t.e("  mov x1, #4")
+        t.e("  b __print_str")
+        t.label(".Lpb_f")
+        t.e("  adrp x0, .Lmsg_false@PAGE")
+        t.e("  add x0, x0, .Lmsg_false@PAGEOFF"); t.e("  mov x1, #5")
+        t.e("  b __print_str")
+        t.label("__alloc")
+        t.e("  cmp x0, #0"); t.e("  b.lt __trap_alloc")
+        t.e("  add x0, x0, #15"); t.e("  and x0, x0, #-16")
+        t.e("  adrp x2, __arena_ptr@PAGE")
+        t.e("  add x2, x2, __arena_ptr@PAGEOFF")
+        t.e("  ldr x3, [x2]"); t.e("  add x4, x3, x0")
+        t.e("  adrp x5, __arena_end@PAGE")
+        t.e("  add x5, x5, __arena_end@PAGEOFF")
+        t.e("  cmp x4, x5"); t.e("  b.hi __trap_alloc")
+        t.e("  str x4, [x2]"); t.e("  mov x0, x3"); t.e("  ret")
+        t.label("__arena_mark")
+        t.e("  adrp x2, __arena_ptr@PAGE")
+        t.e("  ldr x0, [x2, __arena_ptr@PAGEOFF]")
+        t.e("  adrp x2, __arena@PAGE"); t.e("  add x2, x2, __arena@PAGEOFF")
+        t.e("  sub x0, x0, x2"); t.e("  ret")
+        t.label("__arena_reset")
+        t.e("  cmp x0, #0"); t.e("  b.lt __trap_arena")
+        t.e("  adrp x2, __arena@PAGE"); t.e("  add x2, x2, __arena@PAGEOFF")
+        t.e("  add x3, x2, x0")
+        t.e("  adrp x2, __arena_ptr@PAGE")
+        t.e("  add x2, x2, __arena_ptr@PAGEOFF")
+        t.e("  ldr x4, [x2]"); t.e("  cmp x3, x4"); t.e("  b.hi __trap_arena")
+        t.e("  str x3, [x2]"); t.e("  ret")
+        for name in ("bounds","div0","alloc","arena"):
+            t.label(f"__trap_{name}")
+            t.e("  str x30, [sp, #-16]!")
+            t.e(f"  adrp x0, .Lmsg_{name}@PAGE")
+            t.e(f"  add x0, x0, .Lmsg_{name}@PAGEOFF")
+            t.e(f"  mov x1, #{len(MSGS[name])}")
+            t.e("  bl __print_str")
+            t.e("  mov x0, #1"); t.e("  bl _exit")
+        t.comment("host builtins: exit/nargs/arg/readfile/writefile")
+        t.label("__exit"); t.e("  b _exit")
+        t.label("__nargs")
+        t.e("  adrp x2, __argc@PAGE"); t.e("  ldr x0, [x2, __argc@PAGEOFF]")
+        t.e("  ret")
+        t.label("__arg")
+        t.e("  adrp x2, __argc@PAGE"); t.e("  ldr x3, [x2, __argc@PAGEOFF]")
+        t.e("  cmp x0, x3"); t.e("  b.hs .Larg_empty")
+        t.e("  adrp x2, __argv@PAGE"); t.e("  ldr x2, [x2, __argv@PAGEOFF]")
+        t.e("  ldr x0, [x2, x0, lsl #3]"); t.e("  mov x1, #0")
+        t.label(".Larg_len"); t.e("  ldrb w3, [x0, x1]")
+        t.e("  cbz w3, .Larg_done"); t.e("  add x1, x1, #1")
+        t.e("  b .Larg_len")
+        t.label(".Larg_done"); t.e("  ret")
+        t.label(".Larg_empty")
+        t.e("  mov x0, #0"); t.e("  mov x1, #0"); t.e("  ret")
+        # __readfile(x0=path,x1=len) via stdio
+        t.label("__readfile")
+        t.e("  stp x29, x30, [sp, #-16]!"); t.e("  mov x29, sp")
+        t.e("  sub sp, sp, #1232")
+        t.e("  str x19, [sp, #1168]"); t.e("  str x20, [sp, #1176]")
+        t.e("  str x21, [sp, #1184]"); t.e("  str x22, [sp, #1192]")
+        t.e("  cmp x1, #1024"); t.e("  b.hs .Lrf_fail")
+        t.e("  mov x2, #0")
+        t.label(".Lrf_copy"); t.e("  cmp x2, x1"); t.e("  b.hs .Lrf_copied")
+        t.e("  ldrb w3, [x0, x2]"); t.e("  strb w3, [sp, x2]")
+        t.e("  add x2, x2, #1"); t.e("  b .Lrf_copy")
+        t.label(".Lrf_copied"); t.e("  strb wzr, [sp, x2]")
+        t.e("  mov x0, sp")
+        t.e("  adrp x1, .Lmode_rb@PAGE")
+        t.e("  add x1, x1, .Lmode_rb@PAGEOFF")
+        t.e("  bl _fopen"); t.e("  cbz x0, .Lrf_fail")
+        t.e("  mov x19, x0")
+        t.e("  mov x0, x19"); t.e("  mov x1, #0"); t.e("  mov x2, #2")
+        t.e("  bl _fseek")
+        t.e("  mov x0, x19"); t.e("  bl _ftell")
+        t.e("  mov x20, x0"); t.e("  cmp x20, #0"); t.e("  b.le .Lrf_closefail")
+        t.e("  mov x0, x20"); t.e("  bl __alloc"); t.e("  mov x21, x0")
+        t.e("  mov x0, x19"); t.e("  mov x1, #0"); t.e("  mov x2, #0")
+        t.e("  bl _fseek")
+        t.e("  mov x0, x21"); t.e("  mov x1, #1"); t.e("  mov x2, x20")
+        t.e("  mov x3, x19"); t.e("  bl _fread"); t.e("  mov x22, x0")
+        t.e("  mov x0, x19"); t.e("  bl _fclose")
+        t.e("  mov x0, x21"); t.e("  mov x1, x22"); t.e("  b .Lrf_out")
+        t.label(".Lrf_closefail")
+        t.e("  mov x0, x19"); t.e("  bl _fclose")
+        t.label(".Lrf_fail"); t.e("  mov x0, #0"); t.e("  mov x1, #0")
+        t.label(".Lrf_out")
+        t.e("  ldr x19, [sp, #1168]"); t.e("  ldr x20, [sp, #1176]")
+        t.e("  ldr x21, [sp, #1184]"); t.e("  ldr x22, [sp, #1192]")
+        t.e("  mov sp, x29"); t.e("  ldp x29, x30, [sp], #16")
+        t.e("  ret")
+        # __writefile(x0=path,x1=len,x2=data,x3=len) -> x0 bool
+        t.label("__writefile")
+        t.e("  stp x29, x30, [sp, #-16]!"); t.e("  mov x29, sp")
+        t.e("  sub sp, sp, #1232")
+        t.e("  str x19, [sp, #1168]"); t.e("  str x20, [sp, #1176]")
+        t.e("  str x21, [sp, #1184]")
+        t.e("  mov x20, x2"); t.e("  mov x21, x3")
+        t.e("  cmp x1, #1024"); t.e("  b.hs .Lwf_fail")
+        t.e("  mov x2, #0")
+        t.label(".Lwf_copy"); t.e("  cmp x2, x1"); t.e("  b.hs .Lwf_copied")
+        t.e("  ldrb w3, [x0, x2]"); t.e("  strb w3, [sp, x2]")
+        t.e("  add x2, x2, #1"); t.e("  b .Lwf_copy")
+        t.label(".Lwf_copied"); t.e("  strb wzr, [sp, x2]")
+        t.e("  mov x0, sp")
+        t.e("  adrp x1, .Lmode_wb@PAGE")
+        t.e("  add x1, x1, .Lmode_wb@PAGEOFF")
+        t.e("  bl _fopen"); t.e("  cbz x0, .Lwf_fail")
+        t.e("  mov x19, x0")
+        t.e("  mov x0, x20"); t.e("  mov x1, #1"); t.e("  mov x2, x21")
+        t.e("  mov x3, x19"); t.e("  bl _fwrite")
+        t.e("  cmp x0, x21"); t.e("  b.ne .Lwf_closefail")
+        t.e("  mov x0, x19"); t.e("  bl _fclose")
+        t.e("  mov x0, #1"); t.e("  b .Lwf_out")
+        t.label(".Lwf_closefail")
+        t.e("  mov x0, x19"); t.e("  bl _fclose")
+        t.label(".Lwf_fail"); t.e("  mov x0, #0")
+        t.label(".Lwf_out")
+        t.e("  ldr x19, [sp, #1168]"); t.e("  ldr x20, [sp, #1176]")
+        t.e("  ldr x21, [sp, #1184]")
+        t.e("  mov sp, x29"); t.e("  ldp x29, x30, [sp], #16")
+        t.e("  ret")
+        t.e(rodata)
+        t.label(".Lmode_rb"); t.e("  .byte 114,98,0")
+        t.label(".Lmode_wb"); t.e("  .byte 119,98,0")
+        t.e(text)
+
+
 # ---------------------------------------------------------------- driver
 LINK_RISCV="""ENTRY(_start)
 SECTIONS { . = 0x80000000;
@@ -2364,14 +3789,114 @@ SECTIONS { . = 0x80000000;
   .data : { *(.data) } .bss : { *(.bss) } }
 """
 
-def compile_source(src,target_name,opt=True):
+# Win32 imports the runtime uses; user externs not in this set are
+# assumed to live in msvcrt.dll when cross-linking (see build_exe).
+KERNEL32={"GetStdHandle","WriteFile","ReadFile","CreateFileA",
+          "CloseHandle","GetFileSizeEx","ExitProcess",
+          "GetCommandLineA","GetTickCount","Sleep","GetLastError",
+          "SetConsoleOutputCP","QueryPerformanceCounter",
+          "QueryPerformanceFrequency","GetModuleHandleA",
+          "LoadLibraryA","GetProcAddress","VirtualAlloc",
+          "VirtualFree","HeapAlloc","GetProcessHeap"}
+
+def expand_uses(src,base_dir=".",seen=None,stack=None,name="<main>"):
+    """Modules: leading `use "path.tok"` lines include another
+    file's declarations (one namespace, include-once, cycles are
+    an error). Paths resolve relative to the importing file.
+    Only the leading block (blank/comment/use lines) is scanned,
+    so a `use` line inside code is a parse error, not magic."""
+    if seen is None: seen=set()
+    if stack is None: stack=[]
+    out=[]; leading=True
+    for line in src.splitlines():
+        stripped=line.strip()
+        m=re.match(r'use\s+"([^"]+)"\s*(//.*)?$',stripped)
+        if leading and m:
+            path=os.path.normpath(os.path.join(base_dir,m.group(1)))
+            if path in stack:
+                raise Err("use cycle: "+" -> ".join(stack+[path]))
+            if path in seen:
+                out.append(f'// use "{m.group(1)}" (already included)')
+                continue
+            try:
+                text=open(path).read()
+            except OSError:
+                raise Err(f'use: cannot read {path} (from {name})')
+            seen.add(path)
+            out.append(f'// ---- use "{m.group(1)}" ({path})')
+            out.append(expand_uses(text,os.path.dirname(path) or ".",
+                                   seen,stack+[path],path))
+            out.append(f'// ---- end use "{m.group(1)}"')
+            continue
+        if stripped and not stripped.startswith("//"):
+            leading=False
+        out.append(line)
+    return "\n".join(out)+"\n"
+
+
+FLOAT_PRELUDE = """
+// ---- float printing prelude (injected by tokc) ----
+fn __tok_out_s(s:[]u8, err:bool) !io {
+  if err { eprint(s) } else { print(s) }
+}
+fn __tok_out_i(v:i64, err:bool) !io {
+  if err { eprint(v) } else { print(v) }
+}
+fn __tok_print_fixed(x:f64, err:bool) !io {
+  ip := i64(x)
+  frac := i64((x - f64(ip)) * 1000000.0 + 0.5)
+  if frac == 1000000 { ip += 1; frac = 0 }
+  __tok_out_i(ip, err)
+  __tok_out_s(".", err)
+  if frac == 0 { __tok_out_s("0", err); ret }
+  buf := alloc(u8, 6)
+  d := 100000
+  for i in 0..6 {
+    buf[i] = u8(48 + frac / d)
+    frac = frac % d
+    d = d / 10
+  }
+  n := 6
+  for n > 1 && buf[n - 1] == '0' { n -= 1 }
+  __tok_out_s(sub(buf, 0, n), err)
+}
+fn __tok_print_f64(x:f64) !io { __tok_f64(x, false) }
+fn __tok_eprint_f64(x:f64) !io { __tok_f64(x, true) }
+fn __tok_f64(x:f64, err:bool) !io {
+  if x != x { __tok_out_s("nan", err); ret }
+  if x == 0.0 {
+    if 1.0 / x < 0.0 { __tok_out_s("-0.0", err) }
+    else { __tok_out_s("0.0", err) }
+    ret
+  }
+  if x < 0.0 { __tok_out_s("-", err); x = 0.0 - x }
+  if x / 2.0 == x { __tok_out_s("inf", err); ret }
+  e := 0
+  if x >= 1000000000000000.0 || x < 0.0001 {
+    for x >= 10.0 { x = x / 10.0; e += 1 }
+    for x < 1.0 { x = x * 10.0; e -= 1 }
+    __tok_print_fixed(x, err)
+    __tok_out_s("e", err)
+    __tok_out_i(e, err)
+    ret
+  }
+  __tok_print_fixed(x, err)
+}
+"""
+def _needs_float_prelude(src):
+    return re.search(r"\bf64\b|\d\.\d|\d[eE][+-]?\d",src) is not None
+
+def compile_source(src,target_name,opt=True,base_dir="."):
+    src=expand_uses(src,base_dir)
+    if _needs_float_prelude(src):
+        src=src.rstrip()+"\n"+FLOAT_PRELUDE
     lines=src.splitlines()
     fns=Parser(lex(src),lines).parse_program()
     Checker(fns).run()
     # argument-register budget differs per target; check BEFORE
     # optimisation so inlining/dead-function elimination cannot
     # make an over-budget function compile in one mode only
-    tgt=RiscV() if target_name=="riscv64" else X86()
+    tgt=make_target(target_name)
     for f in fns:
         if f[0]!="fn": continue
         types=build_types(fns)
@@ -2388,32 +3913,113 @@ def compile_source(src,target_name,opt=True):
     if opt: fns=optimise(fns)
     return Gen(fns,tgt,lines,opt=opt).generate()
 
-def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
+def _tool(name):
+    import shutil, glob
+    p=shutil.which(name)
+    if p: return p
+    for cand in sorted(glob.glob(f"/usr/lib/llvm*/bin/{name}")):
+        return cand
+    return name  # let subprocess raise a clear FileNotFoundError
+
+def _undefined_calls(asm):
+    defined=set(re.findall(r"^([A-Za-z_][\w]*):",asm,re.M))
+    called=set(re.findall(r"^\s+(?:call|bl)\s+([A-Za-z_][\w]*)",asm,re.M))
+    return sorted(called-defined)
+
+def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
+    """Assemble+link for the target. Cross-linking Windows/macOS
+    from Linux generates import stubs: Windows externs are assumed
+    in kernel32.dll (runtime + common) or msvcrt.dll (the rest);
+    macOS externs in libSystem. On the real platform, clang/MSVC
+    with the real libraries is the canonical route; --link NAME
+    adds NAME.lib (Windows, if present) / -lNAME (Linux/macOS
+    SDK route) / libNAME.tbd if present in the working directory.
+    """
     obj=asm_path+".o"
+    asm=open(asm_path).read()
     if target_name=="riscv64":
-        subprocess.run(["clang","--target=riscv64","-march=rv64im",
-                        "-mabi=lp64","-c",asm_path,"-o",obj],check=True)
+        subprocess.run([_tool("clang"),"--target=riscv64",
+                        "-march=rv64imfd","-mabi=lp64","-c",asm_path,
+                        "-o",obj],check=True)
         ld=asm_path+".ld"
         open(ld,"w").write(LINK_RISCV)
-        subprocess.run(["ld.lld","-T",ld,obj,"-o",elf_path],check=True)
-    else:
-        subprocess.run(["clang","-c",asm_path,"-o",obj],check=True)
+        subprocess.run([_tool("ld.lld"),"-T",ld,obj,"-o",exe_path],
+                       check=True)
+    elif target_name=="x86_64-windows":
+        subprocess.run([_tool("clang"),
+                        "--target=x86_64-pc-windows-msvc","-c",
+                        asm_path,"-o",obj],check=True)
+        undef=_undefined_calls(asm)
+        link=[_tool("lld-link"),"/entry:tok_entry",
+              "/subsystem:console",f"/out:{exe_path}",obj]
+        for dll,names in (("kernel32",[n for n in undef
+                                       if n in KERNEL32]),
+                          ("msvcrt",[n for n in undef
+                                     if n not in KERNEL32])):
+            if not names: continue
+            deff=f"{asm_path}.{dll}.def"
+            open(deff,"w").write(f"LIBRARY {dll}.dll\nEXPORTS\n"+
+                                 "\n".join(names)+"\n")
+            libf=f"{asm_path}.{dll}.lib"
+            subprocess.run([_tool("llvm-dlltool"),"-m","i386:x86-64",
+                            "-d",deff,"-l",libf],check=True)
+            link.append(libf)
+        for lib in libs:
+            link.append(lib if lib.endswith(".lib") else lib+".lib")
+        subprocess.run(link,check=True)
+    elif target_name in ("x86_64-macos","arm64-macos"):
+        arch="x86_64" if target_name.startswith("x86") else "arm64"
+        triple=f"{arch}-apple-darwin"
+        subprocess.run([_tool("clang"),f"--target={triple}","-c",
+                        asm_path,"-o",obj],check=True)
+        undef=_undefined_calls(asm)
+        syms=sorted(set(undef+["dyld_stub_binder"]))
+        tbd=asm_path+".libSystem.tbd"
+        open(tbd,"w").write(
+            "--- !tapi-tbd\ntbd-version: 4\n"
+            f"targets: [ {arch}-macos ]\n"
+            "uuids:\n"
+            f"  - target: {arch}-macos\n"
+            "    value: 00000000-0000-0000-0000-000000000000\n"
+            "install-name: '/usr/lib/libSystem.B.dylib'\n"
+            "current-version: 1351\ncompatibility-version: 1\n"
+            "exports:\n"
+            f"  - targets: [ {arch}-macos ]\n"
+            "    symbols: [ "+", ".join(syms)+" ]\n...\n")
+        link=[_tool("ld64.lld"),"-arch",arch,"-platform_version",
+              "macos","11.0","11.0","-o",exe_path,obj,tbd]
+        for lib in libs:
+            cand=f"lib{lib}.tbd"
+            link.append(cand if os.path.exists(cand) else f"-l{lib}")
+        subprocess.run(link,check=True)
+    else:  # x86_64 Linux
+        subprocess.run([_tool("clang"),"-c",asm_path,"-o",obj],
+                       check=True)
         if extern or libs:
             # C runtime + libc (and any --link libraries): the
             # generated main is called by crt, which initialises
             # libc before any extern fn runs.
-            subprocess.run(["clang",obj,"-o",elf_path]+
+            subprocess.run([_tool("clang"),obj,"-o",exe_path]+
                            [f"-l{lib}" for lib in libs],check=True)
         else:
-            subprocess.run(["ld","-o",elf_path,obj],check=True)
+            subprocess.run(["ld","-o",exe_path,obj],check=True)
+
+def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
+    # back-compat name (tests import it); --elf is an alias of --exe
+    return build_exe(asm_path,elf_path,target_name,libs=libs,
+                     extern=extern)
 
 def main(argv):
-    args=[]; target="riscv64"; elf=False; out=None; opt=True; libs=[]
+    args=[]; target="riscv64"; exe=False; out=None; opt=True; libs=[]
     i=1
     while i<len(argv):
         a=argv[i]
-        if a=="--target": target=argv[i+1]; i+=2; continue
-        if a=="--elf": elf=True
+        if a=="--target":
+            if i+1>=len(argv):
+                print("tokc: --target needs a value",file=sys.stderr)
+                return 2
+            target=argv[i+1]; i+=2; continue
+        if a in ("--exe","--elf"): exe=True
         elif a=="--no-opt": opt=False
         elif a=="-o": out=argv[i+1]; i+=1
         elif a=="--link": libs.append(argv[i+1]); i+=1
@@ -2421,12 +4027,13 @@ def main(argv):
             print(f"tokc: unknown option {a}",file=sys.stderr); return 2
         else: args.append(a)
         i+=1
-    if len(args)!=1 or target not in ("riscv64","x86_64"):
+    if len(args)!=1 or target not in TARGETS:
         print(__doc__); return 2
     src_path=args[0]
     src=open(src_path).read()
     try:
-        asm=compile_source(src,target,opt=opt)
+        asm=compile_source(src,target,opt=opt,
+                           base_dir=os.path.dirname(src_path) or ".")
     except Err as ex:
         print(f"tokc: {src_path}: {ex}",file=sys.stderr); return 1
     except RecursionError:
@@ -2436,15 +4043,22 @@ def main(argv):
         print(f"tokc: {src_path}: internal error: {ex}",
               file=sys.stderr); return 1
     base=out or os.path.splitext(src_path)[0]
-    if base.endswith(".elf") or base.endswith(".s"):
-        base=os.path.splitext(base)[0]
+    for ext in (".elf",".exe",".s"):
+        if base.endswith(ext):
+            base=base[:-len(ext)]; break
     asm_path=base+".s"; open(asm_path,"w").write(asm)
     print(f"wrote {asm_path} ({len(asm)} bytes, {target})")
-    if elf:
-        elf_path=base+".elf"
-        build_elf(asm_path,elf_path,target,libs=libs,
-                  extern="\n.globl main\n" in asm)
-        print(f"wrote {elf_path} ({os.path.getsize(elf_path)} bytes)")
+    if exe:
+        if target=="x86_64-windows": exe_path=base+".exe"
+        elif target.endswith("-macos"): exe_path=base
+        else: exe_path=base+".elf"
+        try:
+            build_exe(asm_path,exe_path,target,libs=libs,
+                      extern="\n.globl main\n" in asm)
+        except (subprocess.CalledProcessError,FileNotFoundError) as ex:
+            print(f"tokc: assemble/link failed for {target}: {ex}",
+                  file=sys.stderr); return 1
+        print(f"wrote {exe_path} ({os.path.getsize(exe_path)} bytes)")
     return 0
 
 
@@ -2516,7 +4130,7 @@ def optimise(fns):
         if tag=="call" and e[2] in inline:
             f=inline[e[2]]; args=[expr(a) for a in e[3]]
             body=f[6][0][2]
-            ok=all(_uses(body,p)<=1 or a[0] in ("var","int","char","bool")
+            ok=all(_uses(body,p)<=1 or a[0] in ("var","int","char","bool","float")
                    for a,(p,_) in zip(args,f[3]))
             if ok:
                 return expr(_subst(body,{p:a for a,(p,_) in zip(args,f[3])}))
@@ -2549,6 +4163,8 @@ def optimise(fns):
                       is_block) for v,b,body,is_block in e[3]])
         if tag=="un":
             x=expr(e[3])
+            if x[0]=="float" and e[2]=="-":
+                return ("float",e[1],-x[2])
             if x[0]=="int" and e[2]=="-": return ("int",e[1],_wrap64(-x[2]))
             if x[0]=="bool" and e[2]=="!": return ("bool",e[1],not x[2])
             return (e[0],e[1],e[2],x)
@@ -2560,17 +4176,35 @@ def optimise(fns):
                     return ("bool",e[1],False)
             if op=="||":
                 if l[0]=="bool": return ("bool",e[1],True) if l[2] else r
+            if l[0]=="float" and r[0]=="float":
+                a,b=l[2],r[2]
+                if op=="+": return ("float",e[1],a+b)
+                if op=="-": return ("float",e[1],a-b)
+                if op=="*": return ("float",e[1],a*b)
+                if op=="/":
+                    v=(a/b if b!=0 else
+                       float("nan") if a==0 or a!=a else
+                       float("inf") if (a>0)==(str(b)[0]!="-")
+                       else float("-inf"))
+                    return ("float",e[1],v)
+                if op in ("==","!=","<","<=",">",">="):
+                    v={"==":a==b,"!=":a!=b,"<":a<b,"<=":a<=b,
+                       ">":a>b,">=":a>=b}[op]
+                    return ("bool",e[1],v)
             # identities that keep evaluation of the other side
-            if op=="+" and r==("int",r[1],0): return l
-            if op=="+" and l[0]=="int" and l[2]==0: return r
-            if op=="-" and r[0]=="int" and r[2]==0: return l
-            if op=="*" and r[0]=="int" and r[2]==1: return l
-            if op=="*" and l[0]=="int" and l[2]==1: return r
+            # (int literal 0/1 only: never when the other side is
+            # a float literal, where -0.0 + 0 would lose the sign)
+            if op=="+" and r==("int",r[1],0) and l[0]!="float":
+                return l
+            if op=="+" and l[0]=="int" and l[2]==0 and r[0]!="float": return r
+            if op=="-" and r[0]=="int" and r[2]==0 and l[0]!="float": return l
+            if op=="*" and r[0]=="int" and r[2]==1 and l[0]!="float": return l
+            if op=="*" and l[0]=="int" and l[2]==1 and r[0]!="float": return r
             if op=="*" and r[0]=="int" and r[2]==0 and l[0]=="int":
                 # not for a narrow variable: a bare int literal
                 # would lose the u8/i32 type of the result
                 return ("int",e[1],0)
-            if op=="/" and r[0]=="int" and r[2]==1: return l
+            if op=="/" and r[0]=="int" and r[2]==1 and l[0]!="float": return l
             if l[0]=="int" and r[0]=="int":
                 a,b=l[2],r[2]
                 if op=="+": return ("int",e[1],_wrap64(a+b))
@@ -2626,6 +4260,10 @@ def optimise(fns):
     def calls_in(x,acc):
         if isinstance(x,tuple):
             if x and x[0]=="call" and x[2] in by: acc.add(x[2])
+            if x and x[0]=="call" and x[2] in ("print","eprint"):
+                # may be print(f64): keep the prelude if present
+                for nm in ("__tok_print_f64","__tok_eprint_f64"):
+                    if nm in by: acc.add(nm)
             for y in x: calls_in(y,acc)
         elif isinstance(x,list):
             for y in x: calls_in(y,acc)
@@ -2645,7 +4283,7 @@ def peephole(lines,target_name):
     while changed:
         changed=False; out=[]; i=0
         while i<len(lines):
-            if target_name=="riscv64" and i+3<len(lines) and \
+            if target_name=="riscv" and i+3<len(lines) and \
                lines[i]=="  addi sp, sp, -16" and \
                re.match(r"  sd (a[01]), 0\(sp\)$",lines[i+1]) and \
                lines[i+3]=="  addi sp, sp, 16":
@@ -2654,16 +4292,23 @@ def peephole(lines,target_name):
                 if m:
                     if m.group(1)!=src: out.append(f"  mv {m.group(1)}, {src}")
                     i+=4; changed=True; continue
-            if target_name=="x86_64" and i+1<len(lines):
+            if target_name=="x86" and i+1<len(lines):
                 m1=re.match(r"  push (\w+)$",lines[i])
                 m2=re.match(r"  pop (\w+)$",lines[i+1])
                 if m1 and m2:
                     if m1.group(1)!=m2.group(1):
                         out.append(f"  mov {m2.group(1)}, {m1.group(1)}")
                     i+=2; changed=True; continue
+            if target_name=="arm64" and i+1<len(lines):
+                m1=re.match(r"  str (x\d+), \[sp, #-16\]!$",lines[i])
+                m2=re.match(r"  ldr (x\d+), \[sp\], #16$",lines[i+1])
+                if m1 and m2:
+                    if m1.group(1)!=m2.group(1):
+                        out.append(f"  mov {m2.group(1)}, {m1.group(1)}")
+                    i+=2; changed=True; continue
             if re.match(r"  (mv|mov) (\w+), \2$",lines[i]):
                 i+=1; changed=True; continue
-            m=re.match(r"  (?:j|jmp) (\.L\w+)$",lines[i])
+            m=re.match(r"  (?:j|jmp|b) (\.L\w+)$",lines[i])
             if m and i+1<len(lines) and lines[i+1]==m.group(1)+":":
                 i+=1; changed=True; continue
             out.append(lines[i]); i+=1

@@ -1,0 +1,3 @@
+// math helpers, included with use
+fn square(n:i64) -> i64 { ret n * n }
+fn cube(n:i64) -> i64 { ret n * square(n) }

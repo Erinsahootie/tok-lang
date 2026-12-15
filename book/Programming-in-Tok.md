@@ -4,11 +4,14 @@
 does one thing one way, and compiles to assembly you can actually read.*
 
 Tok is a small systems programming language. It compiles the same source
-file to pure assembly for two targets: **RISC-V (RV64IM)**, where it runs
-bare-metal in the risky emulator, and **x86-64**, where it runs natively
-on Linux. There is no libc on either target, no runtime library to speak
-of, and no hidden machinery between your code and the instructions the
-processor executes.
+file to pure assembly for five targets: **RISC-V (RV64IM)**, where it runs
+bare-metal in the risky emulator, **x86-64 Linux**, where it runs
+natively, and **x86-64 Windows** plus **x86-64/arm64 macOS**, which are
+implemented and cross-built but — honestly — not yet run on real Windows
+or a real Mac (Chapter 2 has the full matrix). The proven targets have
+no libc and no runtime library to speak of (Windows uses Win32 directly,
+no CRT; macOS links libSystem), and there is no hidden machinery between
+your code and the instructions the processor executes.
 
 This book assumes you have seen some code before — perhaps a little C,
 Python, Rust, or JavaScript — but it explains every Tok-specific idea in
@@ -38,7 +41,7 @@ block into a file and compile it, it will work.
 9. Memory: the arena
 10. Printing, files, and command-line arguments
 11. Errors and traps
-12. One file, no modules
+12. Modules: `use`
 13. Optimisation and reading the assembly
 14. The self-hosting story
 15. Patterns and idioms
@@ -70,7 +73,7 @@ the rest of the book is really just these principles applied over and
 over:
 
 **Few tokens, no ceremony.** There are no header files, no `#include`,
-no imports to write for the basics, no semicolons required at the end of
+no imports needed for the basics, no semicolons required at the end of
 statements, and no format strings for printing. Printing a number is
 `print(n)`, not `printf("%lld\n", n)`. Declaring a variable is
 `x := 5`, with the type worked out from the value. A function signature
@@ -175,11 +178,43 @@ best tokens you can spend.
 
 The compiler, `tokc.py`, is a single Python 3 program with no other
 dependencies. To turn Tok source into assembly text you need nothing
-else. To go further and produce a runnable executable (an ELF file),
-you need an assembler and linker: `clang` plus `ld.lld` for the RISC-V
-target, and `clang` plus `ld` for x86-64. Assembly-only mode needs
-neither, which makes it a good way to explore the language on any
-machine with Python 3.
+else. To go further and produce a runnable executable, you need an
+assembler and linker: `clang` plus `ld.lld` for RISC-V, `clang` plus
+`ld` for x86-64 Linux, `clang` plus `lld-link` to cross-build a
+Windows `.exe` from Linux, and `clang` plus `ld64.lld` to cross-build
+for macOS (on a real Mac, Xcode clang assembles the `.s` directly).
+Assembly-only mode needs none of them, which makes it a good way to
+explore the language on any machine with Python 3.
+
+Here is the whole target picture, honestly labelled. `--exe` builds
+an executable as well as assembly (`--elf` is kept as an alias for
+it); without either flag you get assembly only.
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
+| `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable as well as assembly; `--elf` is kept as
+an alias for it. Without either flag, only assembly (`.s`) is
+written. Honest status: only `riscv64` and `x86_64` (Linux) are
+proven by running; the Windows and macOS targets are
+cross-assembled and linked but have not yet run on real Windows or
+a real Mac, and `arm64-macos` is `tokc.py`-only for now
+(`tokc.tok` does not emit arm64 yet).
+
+Cross-compiling notes: on a real Mac with Xcode clang, the emitted
+`.s` also assembles directly with `clang hello.s -o hello`. On
+Windows the `.s` needs clang + lld-link — MSVC's `ml64` does **not**
+accept GAS Intel syntax. An unsigned Windows `.exe` may trigger
+SmartScreen. On macOS, an ad-hoc-signed arm64 binary runs locally,
+but distributing to other Macs needs Developer ID signing +
+notarisation, or users must right-click-open / run
+`xattr -dr com.apple.quarantine` on it.
+
 
 ### Your first program
 
@@ -206,12 +241,13 @@ occasionally what you want and often a small surprise. We will meet
 ### Compiling for x86-64 (native Linux)
 
 ```sh
-python3 tokc.py examples/hello.tok --target x86_64 --elf -o build/hello-x86.elf
+python3 tokc.py examples/hello.tok --target x86_64 --exe -o build/hello-x86.elf
 ./build/hello-x86.elf
 ```
 
-The `--target x86_64` flag chooses the target (the default is RISC-V).
-`--elf` asks for a runnable executable as well as assembly. `-o` names
+The `--target x86_64` flag chooses the target (the default is RISC-V;
+`x86_64-linux` is an alias). `--exe` asks for a runnable executable as
+well as assembly (`--elf` means the same). `-o` names
 the output; the compiler writes the assembly to the same name with a
 `.s` extension and the executable with `.elf`, and tells you what it
 wrote and how big it is. The result is a static Linux ELF with no libc:
@@ -221,7 +257,7 @@ with the `exit` system call.
 ### Compiling for RISC-V (risky)
 
 ```sh
-python3 tokc.py examples/fib.tok --elf -o build/fib-rv.elf
+python3 tokc.py examples/fib.tok --exe -o build/fib-rv.elf
 ~/workspace/infektedpc/risky-riscv-emulator/target/release/rv64-emu \
     --system build/fib-rv.elf
 # 0 1 1 2 3 5 8 13 21 34 55
@@ -235,9 +271,34 @@ a UART (a simple serial device) at `0x10000000`, and the program halts
 with an `ebreak` instruction. There is no operating system underneath
 — your Tok program *is* the software running on the machine, which is
 exactly the setting Tok was built for. The same source, compiled for
-x86-64 and run natively, prints exactly the same output. That is a
-design promise: one source, both targets, identical behaviour,
-including identical trap messages when something goes wrong.
+x86-64 Linux and run natively, prints exactly the same output. That is
+a design promise, proven on those two targets: one source, identical
+behaviour, including identical trap messages when something goes
+wrong. The Windows and macOS targets aim at the same promise but have
+only been cross-assembled and linked so far — nobody has run them on
+real Windows or a real Mac yet, so this book does not claim it for
+them.
+
+### Compiling for Windows and macOS (cross-built, unproven)
+
+From Linux:
+
+```sh
+python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello
+# writes hello.s and hello.exe (PE32+, Win32 console/file I/O, no CRT,
+# custom entry). Run hello.exe on Windows; unsigned, it may trigger
+# SmartScreen. The .s needs clang + lld-link — MSVC's ml64 does NOT
+# accept GAS Intel syntax.
+python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello
+python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello
+# writes hello.s and ./hello (Mach-O, libSystem, _main entry). Run it
+# on a Mac. arm64-macos is tokc.py-only in this stage (tokc.tok does
+# not emit arm64 yet) and is ad-hoc signed, so it runs locally;
+# distributing to other Macs needs Developer ID signing +
+# notarisation, or users right-click-open / run
+# xattr -dr com.apple.quarantine on it. On a real Mac with Xcode
+# clang, clang hello.s -o hello assembles the .s directly.
+```
 
 ### Assembly-only mode
 
@@ -250,7 +311,7 @@ python3 tokc.py examples/fib.tok --target x86_64 # x86-64 .s (GAS Intel syntax)
 python3 tokc.py examples/fib.tok --no-opt        # naive mapping, for comparison
 ```
 
-Without `--elf`, the compiler writes just the `.s` file, with your
+Without `--exe`/`--elf`, the compiler writes just the `.s` file, with your
 source lines as comments above the instructions they produced. This
 needs no assembler or linker. Chapter 13 is devoted to reading this
 output; for now, just know that it is always there, always annotated,
@@ -302,7 +363,8 @@ there are exactly these:
 | `[]T` | a slice of `T`: a pointer and a length, always together |
 | `void` | no value; only as a return type, and usually omitted |
 
-Plus your own struct/enum types (Chapter 8). There are no floats yet, and no
+Plus your own struct/enum types (Chapter 8), `f64` floats, and error
+values `!T`. There is no
 raw pointers yet — those are designed but not implemented, and Chapter
 17 explains the plan for each. What exists is enough to write real
 programs, including, as we will see, a compiler for Tok itself.
@@ -414,7 +476,7 @@ short-circuit: in `a && b`, if `a` is false, `b` is not evaluated.
 Division truncates toward zero, and `%` takes the sign of the
 dividend, so `-7 / 2` is `-3` and `-7 % 2` is `-1`.
 
-Arithmetic overflow **wraps**, by definition, on both targets,
+Arithmetic overflow **wraps**, by definition, on every target,
 optimised or not. Adding 1 to the largest `i64` gives the most
 negative `i64`. This is not undefined behaviour and not a trap; it is
 simply what the arithmetic means, exactly as the hardware does it.
@@ -988,7 +1050,7 @@ pair, not the elements, so `ys[0] = 9` also changes `xs[0]`.
 Indexing is where Tok's "no undefined behaviour" promise is most
 visible. In C, `xs[1000]` on a four-element array reads whatever
 memory happens to be there. In Tok it stops the program with a message
-and exit code 1, every time, on both targets, optimised or not —
+and exit code 1, every time, on every target, optimised or not —
 unless the optimiser can *prove* the index is in range, in which case
 the check is removed because it could never fire. Chapter 11 shows
 the trap happening and discusses the philosophy.
@@ -1295,7 +1357,7 @@ For a compiler reading a source file, that is exactly the right
 amount of machinery: an empty result means "nothing to compile", and
 the program prints usage and exits. Chapter 15 returns to this
 error-by-empty-slice pattern, and Chapter 18 describes the designed
-error values (`!T` and the `?` operator) that will eventually give
+error values (`!T` and the `?` operator) that give
 finer distinctions.
 
 ### Command-line arguments: nargs and arg
@@ -1365,7 +1427,7 @@ Tok draws a sharp line between two kinds of "something went wrong":
 
 - A **bug** — indexing out of bounds, dividing by zero, exhausting
   the arena — *traps*: the program prints a message and exits with
-  code 1, immediately, on both targets. There is no catching a trap
+  code 1, immediately, on every target. There is no catching a trap
   and no unwinding. A trap means the program was wrong, and the kind
   thing to do is stop loudly at the exact point of wrongness.
 - An **expected failure** — a file that does not exist, an argument
@@ -1509,9 +1571,11 @@ follow-on errors to wade through, because the compiler stops at the
 first real problem. For an AI author iterating quickly, one precise
 error at a time is worth more than a page of diagnostics.
 
-## Chapter 12: One file, no modules
+## Chapter 12: Modules
 
-A Tok program is one file. There are no imports, no modules, no header
+A Tok program can span files: leading `use "file.tok"` lines
+include another file once, in one namespace, paths relative to
+the importing file; cycles are compile errors. There are no header
 files, no separate compilation, and no package manager. Everything —
 globals, functions, `main` — lives in a single `.tok` file, and the
 compiler reads that file and produces assembly.
@@ -1529,7 +1593,7 @@ one `grep`.
 
 The evidence that one file can go a long way is the Tok compiler
 itself: roughly 2,800 lines of Tok in a single file, lexer to code
-generator for both targets (Chapter 14). The working style that makes
+generators for every target except arm64-macos (Chapter 14). The working style that makes
 this manageable is the one the language nudges you toward anyway:
 globals at the top where everyone can see them, small functions with
 descriptive names, `!io` marking the boundary with the outside world,
@@ -1565,7 +1629,7 @@ what and why, such as `# bounds check proven, omitted` or
 
 ### Reading the assembly
 
-Compile any program without `--elf` and open the `.s` file. Your
+Compile any program without `--exe`/`--elf` and open the `.s` file. Your
 source lines appear as comments above the instructions they produced,
 so you can follow the correspondence line by line. Scalars live in the
 primary register during expression evaluation (`a0` on RISC-V, `rax`
@@ -1632,7 +1696,10 @@ can read to see why — is the optimiser in one sentence.
 A language's traditional rite of passage is compiling itself: writing
 the compiler in the language it compiles. Tok has done this.
 `tokc.tok` is the Tok compiler written in Tok — lexer, parser,
-checker, optimiser, and code generators for both targets — at 2,806
+checker, optimiser, and code generators for RISC-V, x86-64 Linux,
+x86-64 Windows and x86-64 macOS (not arm64-macos: that codegen is
+`tokc.py`-only in this stage, and `tokc.tok` does not emit arm64 yet,
+so compiler parity does not cover it) — at 2,806
 lines and 18,424 lexical tokens. The original Python compiler,
 `tokc.py`, is 1,743 lines and 20,047 tokens. The Tok version has more
 lines (one statement per line, and the runtime emitted line by line)
@@ -1646,7 +1713,7 @@ stage 1); that binary compiles `tokc.tok` again (stage 2); and the
 assembly produced by stage 1 and stage 2 is byte-identical:
 
 ```sh
-python3 tokc.py tokc.tok --target x86_64 --elf -o A.elf  # stage 0
+python3 tokc.py tokc.tok --target x86_64 --exe -o A.elf  # stage 0
 ./A.elf tokc.tok --target x86_64 -o B.s                  # stage 1
 clang -c B.s -o B.o && ld -o B.elf B.o
 ./B.elf tokc.tok --target x86_64 -o C.s                  # stage 2
@@ -1660,8 +1727,8 @@ itself, generates exactly the code the Python-compiled version
 generates — no drift, no "mostly works". Each stage compiles
 `tokc.tok` in about 0.02 seconds.
 
-Two honest qualifications. First, the self-hosted compiler is
-assembly-only: it has no `--elf` flag, so you assemble and link its
+Three honest qualifications. First, the self-hosted compiler is
+assembly-only: it has no `--exe`/`--elf` flag, so you assemble and link its
 output with `clang` and `ld` as in the commands above. Second, it
 implements the same optimiser list minus inlining, register
 allocation, and peephole cleanup; its locals are frame slots, so its
@@ -1669,7 +1736,8 @@ output is correct and deterministic — determinism is what makes the
 fixpoint byte-identical — but slower on hot loops than the Python
 compiler's output. It does do constant folding, dead-function and
 dead-branch elimination, strength reduction, provable bounds-check
-removal, and tail calls.
+removal, and tail calls. Third, it does not emit `arm64-macos` yet:
+that target is `tokc.py`-only in this stage.
 
 And the bare-metal coda from Chapter 10: the RISC-V build of the
 compiler runs in risky, finds no filesystem and no arguments there,
@@ -1818,7 +1886,10 @@ fully visible, no magic.
 
 ### Errors as empty slices and false
 
-Until error values arrive, expected failure is reported in-band: an
+Expected failure is an error value: `!T` is Ok(T) or Err(code),
+built with context-typed `ok(v)`/`err(code)`, propagated with
+postfix `?`, handled by exhaustive `match`. In-band reporting
+also remains possible: an
 empty slice, `false`, or a sentinel like `-1` where negative values
 are otherwise impossible. The convention works because the check is
 unmissable and the failure shape is the same one the host builtins
@@ -1852,7 +1923,8 @@ no data; carrying on
 Choose the sentinel so it cannot be confused with a real result:
 `-1` for an index, empty for bytes, `false` for success. And check it
 immediately at the call site, while the context is fresh — the
-compiler cannot yet force you to, which is precisely what error values
+compiler forces you to handle `!T` exhaustively, which is what
+error values
 will fix.
 
 ### A few smaller idioms
@@ -2085,14 +2157,15 @@ waste an afternoon looking for a feature that does not exist yet.
 Anything described here is **[spec]** — designed, not implemented —
 and code fragments showing it will not compile today.
 
-- **Floats** (`f32`, `f64`, IEEE). Integer, bool, and slice only, for
-  now. There are no float literals; `1.5` is a compile error.
+- **Floats** (`f32`, `f64`, IEEE). Integer, bool, slice, and
+  struct/enum only, for now. There are no float literals; `1.5` is a
+  compile error.
 - **Raw pointers** (`ptr T`), for C interop and memory-mapped
   hardware. Slices are the only way to refer to memory in the subset.
 - **Structs and enums with `match` — now implemented**
   (Chapter 8): C layout, value copies, exhaustive match.
 - **Error values**: `!T` meaning "T or an error code", with `x := f()?`
-  propagating failure. Traps are for bugs; error values will be for
+  propagating failure. Traps are for bugs; error values are for
   expected failure, replacing the empty-slice/false conventions.
 - **`extern fn` C interop — now implemented** (this chapter
   originally listed it as future work; it landed with the native
@@ -2110,14 +2183,14 @@ and code fragments showing it will not compile today.
   (offset, length) pairs into one buffer.
 - **Named arenas with lifetimes**: allocate an arena, allocate from
   it, free the whole arena at scope exit. The subset has the one
-  global 64 MiB arena that never frees.
+  global 64 MiB arena (mark/reset reclaim, no per-object free).
 - **Modules and imports.** One file, for now (Chapter 12).
 - **String interpolation.** Print in pieces.
 - **More argument registers** than the target provides, and
   **user-defined effects** beyond `!io` (such as `!alloc`), using the
   same signature syntax.
 
-The stated next step is error values. (Structs/`match` and
+Modules, error values and floats have landed. (Structs/`match` and
 `extern fn` C interop have since landed — Chapter 8 and SPEC §9.) And some things are absent
 forever, not merely pending: garbage collection, a borrow checker,
 exceptions, classes and inheritance, macros, operator overloading,
@@ -2223,24 +2296,28 @@ them — they cost two tokens and remove all doubt.
 ### Compiler CLI
 
 ```
-python3 tokc.py FILE.tok [--target riscv64|x86_64] [--elf] [--no-opt] [-o OUT]
+python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [-o OUT]
 ```
 
 | Flag | Meaning |
 |---|---|
-| (default target) | `riscv64` — bare-metal ELF for risky with `--elf` |
-| `--target x86_64` | native Linux x86-64 |
-| `--elf` | also assemble and link an executable (needs `clang` + `ld.lld` for RISC-V, `clang` + `ld` for x86-64) |
+| (default target) | `riscv64` — bare-metal ELF for risky with `--exe` (proven) |
+| `--target x86_64` | native Linux x86-64, alias `x86_64-linux` (proven) |
+| `--target x86_64-windows` | Windows PE32+ `.exe`; both compilers, cross-built only, not yet run on real Windows |
+| `--target x86_64-macos` | macOS x86-64 Mach-O; both compilers, cross-built only, not run on a real Mac |
+| `--target arm64-macos` | macOS arm64 Mach-O; `tokc.py` only (`tokc.tok` emits no arm64 yet), cross-built only |
+| `--exe` | also assemble and link an executable (`--elf` alias; needs `clang` + `ld.lld` RISC-V, `clang` + `ld` Linux, `clang` + `lld-link` Windows, `clang` + `ld64.lld` macOS) |
 | `--no-opt` | naive reference mapping instead of the optimiser |
-| `-o OUT` | output base name; assembly goes to `OUT.s`, executable to `OUT.elf` |
+| `-o OUT` | output base name; assembly to `OUT.s`, executable to `OUT.elf` (Linux/RISC-V), `OUT.exe` (Windows), `OUT` (macOS) |
 
-Without `--elf`, only assembly is written and no assembler or linker
+Without `--exe`/`--elf`, only assembly is written and no assembler or linker
 is needed — just Python 3. The compiler reports what it wrote and its
 size. Compile errors exit with code 1 and name the file and line;
 usage errors (unknown option, wrong number of files) exit with code
 2. The self-hosted compiler, `tokc.tok`, accepts the same source and
-target flags but is assembly-only: assemble and link its output with
-`clang` and `ld` yourself (Chapter 14).
+target flags except `arm64-macos` (which it does not emit yet) but is
+assembly-only: assemble and link its output with `clang` and `ld`
+yourself (Chapter 14).
 
 ---
 

@@ -3,7 +3,8 @@
 ## Easiest: install the package
 
 One `tok` package installs the whole family (compiler, tokpack/
-tokindex/tokdigest, MCP server, native IDE, web IDE). Download
+tokindex/tokdigest/tokpatch/tokproof/tokbrief/tokdiag, MCP server
+with 10 tools, native IDE, web IDE). Download
 from [GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases),
 check `SHA256SUMS`, then:
 
@@ -15,26 +16,60 @@ sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst   # Arch
 tar xzf tok-0.1.0-x86_64-linux.tar.gz && cd tok-0.1.0-x86_64-linux && sudo ./install.sh
 ```
 
-Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --elf -o hello && ./hello.elf`.
-The rest of this page is the from-source route.
+Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
+Note: the 0.1.0 packages predate Windows/macOS target support and
+the modules/error-values/floats work and
+were not rebuilt for it — use the from-source route below for
+those targets. The rest of this page is the from-source route.
 
 ## What you need (from source)
 
 - **Python 3** — runs the compiler, `tokc.py`. No other Python
   dependencies.
-- For x86-64 executables: `clang` and `ld`.
+- For x86-64 Linux executables: `clang` and `ld`.
 - For RISC-V executables: `clang` and `ld.lld`, plus the
   [risky](https://github.com/infektedpc/risky-riscv-emulator)
   emulator to run them.
+- To cross-build Windows `.exe`s from Linux: `clang` and
+  `lld-link`. To cross-build macOS binaries: `clang` and
+  `ld64.lld` (on a real Mac, Xcode clang assembles the `.s`
+  directly: `clang hello.s -o hello`).
 - Assembly-only mode needs neither clang nor a linker — useful
   just to read what the compiler made.
 
 Clone the repository, then from its root:
 
+## Targets
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
+| `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable as well as assembly; `--elf` is kept as
+an alias for it. Without either flag, only assembly (`.s`) is
+written. Honest status: only `riscv64` and `x86_64` (Linux) are
+proven by running; the Windows and macOS targets are
+cross-assembled and linked but have not yet run on real Windows or
+a real Mac, and `arm64-macos` is `tokc.py`-only for now
+(`tokc.tok` does not emit arm64 yet).
+
+Cross-compiling notes: on a real Mac with Xcode clang, the emitted
+`.s` also assembles directly with `clang hello.s -o hello`. On
+Windows the `.s` needs clang + lld-link — MSVC's `ml64` does **not**
+accept GAS Intel syntax. An unsigned Windows `.exe` may trigger
+SmartScreen. On macOS, an ad-hoc-signed arm64 binary runs locally,
+but distributing to other Macs needs Developer ID signing +
+notarisation, or users must right-click-open / run
+`xattr -dr com.apple.quarantine` on it.
+
 ## Hello, Tok (x86-64, native)
 
 ```sh
-python3 tokc.py examples/hello.tok --target x86_64 --elf -o build/hello.elf
+python3 tokc.py examples/hello.tok --target x86_64 --exe -o build/hello.elf
 ./build/hello.elf
 # hello from tok
 ```
@@ -42,7 +77,7 @@ python3 tokc.py examples/hello.tok --target x86_64 --elf -o build/hello.elf
 ## Hello, Tok (RISC-V, in risky)
 
 ```sh
-python3 tokc.py examples/fib.tok --elf -o build/fib-rv.elf
+python3 tokc.py examples/fib.tok --exe -o build/fib-rv.elf
 rv64-emu --system build/fib-rv.elf
 # 0 1 1 2 3 5 8 13 21 34 55
 # sum=42
@@ -50,6 +85,29 @@ rv64-emu --system build/fib-rv.elf
 
 (`rv64-emu` is risky's command-line emulator; adjust the path to
 wherever you built it.)
+
+## Hello, Tok (Windows / macOS, cross-built)
+
+From Linux:
+
+```sh
+python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello
+# -> hello.exe (PE32+, Win32 I/O, no CRT); run it on Windows.
+#    Unsigned: may trigger SmartScreen. The .s needs clang +
+#    lld-link; MSVC ml64 does NOT accept GAS Intel syntax.
+python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello
+python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello
+# -> ./hello (Mach-O, libSystem); run it on a Mac.
+#    arm64-macos is tokc.py-only for now (tokc.tok emits no arm64),
+#    ad-hoc signed so it runs locally; distributing to other Macs
+#    needs Developer ID signing + notarisation, or users
+#    right-click-open / xattr -dr com.apple.quarantine it.
+#    On a real Mac with Xcode clang, clang hello.s -o hello works too.
+```
+
+Honestly: these are cross-assembled and linked in the Linux
+sandbox and have **not yet run on real Windows or a real Mac**.
+RISC-V and x86-64 Linux above are the proven-by-running targets.
 
 ## Read the assembly
 

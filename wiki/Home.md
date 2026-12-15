@@ -4,9 +4,11 @@
 to write: every token earns its place, there is one way to do each
 thing, nothing is implicit, there is no undefined behaviour, and
 the assembly it compiles to is predictable enough to verify by
-reading. The same source compiles to **RISC-V assembly** (bare
-metal, runs in the [risky](https://github.com/infektedpc/risky-riscv-emulator)
-emulator) and **x86-64 assembly** (static Linux binary, no libc).
+reading. The same source compiles to assembly for five targets
+(see the matrix below): RISC-V bare-metal and x86-64 Linux are
+proven by running; x86-64 Windows and x86-64/arm64 macOS are
+implemented and cross-built, but not yet run on real Windows/a
+real Mac.
 
 The name is *tok*, as in token — the unit the language is designed
 to spend carefully.
@@ -23,10 +25,30 @@ fn main() !io {
 }
 ```
 
+## Targets
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable too (`--elf` is kept as an alias);
+without it you get assembly only. On a real Mac with Xcode clang
+the `.s` also assembles with `clang hello.s -o hello`; on Windows
+the `.s` needs clang + lld-link (MSVC `ml64` does not accept GAS
+Intel syntax), and an unsigned `.exe` may trigger SmartScreen.
+macOS: ad-hoc-signed arm64 runs locally; distributing to other
+Macs needs Developer ID signing + notarisation, or users
+right-click-open / `xattr -dr com.apple.quarantine` it.
+
 ## Start here
 
 - [[Getting Started]] — install requirements, compile and run your
-  first program on x86-64 and RISC-V.
+  first program on x86-64 Linux and RISC-V, and cross-build for
+  Windows/macOS.
 - [[Language Tour]] — the whole implemented language on a few pages.
 - [[Reference]] — types, builtins, traps, compiler flags.
 - [[Self-Hosting]] — Tok's compiler is written in Tok, with a
@@ -45,9 +67,16 @@ Two thorough books live in the repository under `book/`:
 
 ## Status, honestly
 
-The implemented subset is integer/bool/slice only, one file, one
-global arena that never frees. Floats,
-error values, raw pointers, C interop, shifts/bitwise operators,
-and named arenas are designed in the specification but **not yet
-implemented** — see [[FAQ]]. What is implemented is enough to
+The implemented subset is integer/bool/f64/slice plus
+structs/enums with exhaustive `match`, error values (`!T`,
+`ok`/`err`, `?`), multi-file modules (leading `use "file.tok"`),
+one global arena with `arena_mark`/`arena_reset` reclaim, and
+`extern fn` C interop (including f64 per platform ABI) — all in
+both compilers, except `arm64-macos` codegen, which is
+`tokc.py`-only in this stage (`tokc.tok` does not emit arm64 yet).
+Raw pointers, shifts/bitwise operators, and named arenas are
+designed in the specification but **not yet implemented** — see
+[[FAQ]]. Twin goals: fewest tokens, fastest compiled code;
+`bench/` measures both against C `clang -O2` and clang still
+wins the races (no vectoriser yet) while Tok wins tokens. What is implemented is enough to
 write real programs, including a compiler for Tok itself.

@@ -20,6 +20,9 @@ build() {
   python3 tokc.py tok-tools/pack.tok --target x86_64 --elf -o tokpack
   python3 tokc.py tok-tools/index.tok --target x86_64 --elf -o tokindex
   python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o tokdigest
+  python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o tokpatch
+  python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o tokproof
+  python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o tokbrief
   python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
     --link X11 -o tok-ide
 }
@@ -29,6 +32,9 @@ check() {
   ./tokpack.elf --selftest
   ./tokindex.elf --selftest
   ./tokdigest.elf --selftest
+  ./tokpatch.elf --selftest
+  ./tokproof.elf --selftest
+  ./tokbrief.elf --selftest
   ./tok-ide.elf --selftest
 }
 
@@ -38,6 +44,9 @@ package() {
   install -Dm755 tokpack.elf "$pkgdir/usr/bin/tokpack"
   install -Dm755 tokindex.elf "$pkgdir/usr/bin/tokindex"
   install -Dm755 tokdigest.elf "$pkgdir/usr/bin/tokdigest"
+  install -Dm755 tokpatch.elf "$pkgdir/usr/bin/tokpatch"
+  install -Dm755 tokproof.elf "$pkgdir/usr/bin/tokproof"
+  install -Dm755 tokbrief.elf "$pkgdir/usr/bin/tokbrief"
   install -Dm755 tok-ide.elf "$pkgdir/usr/bin/tok-ide"
   install -Dm755 packaging/tok-mcp.sh "$pkgdir/usr/bin/tok-mcp"
   install -Dm644 tokc.py "$pkgdir/usr/share/tok/tokc.py"
@@ -55,9 +64,11 @@ package() {
   cp examples/*.tok "$pkgdir/usr/share/doc/$pkgname/examples/"
   cp book/*.md "$pkgdir/usr/share/doc/$pkgname/book/"
   cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
+    tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
     "$pkgdir/usr/share/tok/tools/"
   cp tok-native-ide/ide.tok "$pkgdir/usr/share/tok/"
   cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
     tok-tools/tokindex.md tok-tools/tokdigest.md \
-    "$pkgdir/usr/share/doc/$pkgname/"
+    tok-tools/tokpatch.md tok-tools/tokproof.md \
+    tok-tools/tokbrief.md "$pkgdir/usr/share/doc/$pkgname/"
 }

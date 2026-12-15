@@ -3,7 +3,8 @@
 Tok is a one-file systems language for an AI author: few tokens, one way to
 do each thing, no implicit conversions, no undefined behaviour, effects in
 signatures, predictable source-annotated assembly. This file describes the
-**implemented subset** (`tokc.py` and self-hosted `tokc.tok`), not future
+**implemented subset** (`tokc.py` and self-hosted `tokc.tok` — except
+`arm64-macos` codegen, `tokc.py`-only in this stage), not future
 design. Every ```tok block below is a complete program; plain fences are
 fragments. Generate only what this file marks implemented.
 
@@ -25,24 +26,43 @@ Output: `42` then newline.
 
 ```
 python3 tokc.py prog.tok                         # RISC-V asm -> prog.s (default)
-python3 tokc.py prog.tok --target x86_64 --elf   # static x86-64 Linux ELF + .s
-python3 tokc.py prog.tok --elf -o out.elf        # writes out.s and out.elf
+python3 tokc.py prog.tok --target x86_64 --exe   # static x86-64 Linux ELF + .s (proven)
+python3 tokc.py prog.tok --exe -o out.elf        # writes out.s and out.elf
 python3 tokc.py prog.tok --no-opt                # naive reference mapping
 ```
 
-`-o` strips a trailing `.elf`/`.s`, then appends `.s` (and `.elf` with
-`--elf`). Assembly-only needs no assembler. `--elf` needs `clang`+`ld`
-(x86-64) or `clang --target=riscv64 -march=rv64im -mabi=lp64`+`ld.lld`
-(RISC-V). Compile errors: `tokc: prog.tok: line N: MESSAGE` on stderr,
-exit 1; bad CLI usage exits 2. Same source, both targets, unless §10 says
-otherwise. Default to writing code valid on **both**: that means the
-x86-64 argument-register budget (6) even when targeting RISC-V (8).
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable; `--elf` is kept as an alias. `-o` strips
+a trailing `.elf`/`.s`, then appends `.s` (and `.elf` with
+`--exe`/`--elf` on Linux/RISC-V, `.exe` on Windows, nothing on
+macOS). Assembly-only needs no assembler. `--exe` needs `clang`+`ld`
+(x86-64 Linux), `clang --target=riscv64 -march=rv64imfd -mabi=lp64`+
+`ld.lld` (RISC-V), `clang`+`lld-link` (Windows; MSVC `ml64` does NOT
+accept GAS Intel syntax; unsigned `.exe` may trigger SmartScreen),
+or `clang`+`ld64.lld` (macOS cross-build; on a real Mac Xcode
+`clang hello.s -o hello` works; ad-hoc-signed arm64 runs locally,
+distribution needs Developer ID signing + notarisation or
+right-click-open / `xattr -dr com.apple.quarantine`). Compile errors:
+`tokc: prog.tok: line N: MESSAGE` on stderr, exit 1; bad CLI usage
+exits 2. Same source, all targets, unless §9/§10 says otherwise —
+but only `riscv64` and `x86_64` Linux are proven by running;
+Windows/macOS are cross-assembled+linked only, and `arm64-macos` is
+`tokc.py`-only (`tokc.tok` does not emit arm64 yet). Default to
+writing code valid everywhere: that means the x86-64
+argument-register budget (6) even when targeting RISC-V (8).
 
 ### DO NOT EMIT — specified, not implemented
 
-Floats (`f32`/`f64`), `ptr T`, error values
-(`!T`, `?`), shifts `<<`/`>>`, bitwise `& | ^ ~`,
-nested slices (`[][]u8`), modules/imports, named arenas/`defer`/free,
+`f32`, `ptr T`, shifts `<<`/`>>`, bitwise `& | ^ ~`,
+nested slices (`[][]u8`), slices/arrays of `!T`,
+named arenas/`defer`/free,
 string interpolation, user effects other than `!io`. Also absent by
 design, forever: `++`/`--`, ternary, comma operator, macros, headers,
 classes, exceptions, GC, borrow checker, `goto`, format strings, implicit
@@ -50,8 +70,25 @@ conversions, operator overloading, function values/closures, stdin builtin,
 methods, type annotations on declarations, `const`.
 Workarounds: shifts/bitwise via `*`/`/`/`%` by powers of two;
 nested data via flat slice + index arithmetic;
-optional/error via sentinel + separate `bool`; string building via arena
-buffer (§13).
+string building via arena buffer (§13).
+
+> **Update — modules, error values, floats are implemented**
+> (both compilers, fixpoint intact). Modules: leading
+> `use "file.tok"` lines only, one namespace, include-once,
+> cycles are compile errors, paths relative to the importing
+> file. Error values: `!T` = Ok(T)/Err(i64); `ok(v)`/`err(code)`
+> are context-typed (bare `x := ok(1)` errors); `expr?`
+> propagates, enclosing fn must return `!U`; exhaustive
+> `match r { Ok(v) => ..., Err(e) => ... }`;
+> `tryreadfile(p) -> ![]u8`, `trywritefile(p, d) -> !bool`
+> (empty file = `err(1)`). Floats: `f64` literals `1.5`,
+> `1e10`, `1.5e-3`; `+ - * /` and comparisons, no `%`, no
+> implicit int/f64 mixing for variables but integer literals
+> adapt in f64 context; explicit `f64(x)` / `i64(x)`
+> (truncate); IEEE division by zero (inf/NaN, no trap);
+> `print(f64)` fixed-6-trimmed, scientific outside
+> `[1e-4, 1e15)`. Twin goals: fewest tokens, fastest compiled
+> code — `bench/` is the evidence; clang -O2 still wins.
 
 > **Update — `extern fn` is implemented** (both compilers,
 > fixpoint intact; SPEC §9). Emit it when C interop is wanted:
@@ -63,9 +100,13 @@ buffer (§13).
 > `alloc(u8, n)` byte buffers; aggregate by value in extern is
 > an error), arguments past
 > the registers spill to the stack (max 16 slots), `!io` only
-> if declared. x86-64 extern programs get a C `main` and link
-> via clang/libc (`tokc.py --elf --link X11`); RISC-V emits the
-> call with no libc to resolve it. No C callbacks into Tok.
+> if declared. x86-64 Linux extern programs get a C `main` and link
+> via clang/libc (`tokc.py --exe --link X11`; `--elf` alias); RISC-V
+> emits the call with no libc to resolve it. Windows externs use the
+> Win64 ABI (`rcx,rdx,r8,r9`, shadow space, stack args; cross-link
+> stubs assume `kernel32.dll`/`msvcrt.dll`); macOS externs resolve
+> against libSystem; variadic externs are NOT supported on
+> `arm64-macos` (non-variadic fine). No C callbacks into Tok.
 > Also implemented: `addr(x) -> i64`, structs/enums/`match` (§3). Worked
 > example: `ide.tok` in tok-native-ide (a GUI IDE in Tok over Xlib).
 
@@ -82,7 +123,9 @@ buffer (§13).
   are reserved`). Never name anything `i64`/`i32`/`u8` either: calls to
   those names always parse as conversions.
 - Integer literals: decimal or `0x` hex, `_` separators anywhere in the
-  digits (`1_000_000`, `0xff`). No suffixes, no binary/octal, no floats.
+  digits (`1_000_000`, `0xff`). No suffixes, no binary/octal.
+  Float literals `1.5`, `1e10`, `1.5e-3` are `f64` (a `.` joins
+  a number only if a digit follows, so `0..n` ranges lex).
   A literal is *untyped* until context types it (§4). Negative numbers are
   unary minus applied to a literal, not a literal.
 - Char literals `'a'`, `'\n'`: exactly one character/escape, type `u8`.
@@ -254,7 +297,7 @@ Precedence (low→high): `||`, `&&`, comparison, `+ -`, `* / %`, unary
 group; they cost nothing at runtime.
 
 - Arithmetic `+ - *` and unary `-` on `i64`/`i32`/`u8` **wrap** modulo
-  2ⁿ, defined on both targets, optimised or not. Compound `+= -= *=`
+  2ⁿ, defined on every target, optimised or not. Compound `+= -= *=`
   wraps the same way. No `/=`/`%=`.
 - `/` truncates toward zero; `%` takes the dividend's sign:
   `-7/2=-3`, `-7%2=-1`, `7%-2=1`. `u8` division is unsigned (values are
@@ -295,7 +338,7 @@ group; they cost nothing at runtime.
 Trap text goes to stdout on x86-64, the UART on RISC-V; output printed
 before the trap is already out (each `print` is its own write). There is
 no recovery, no stack trace, no error value. `i64` minimum `/ -1`
-wraps to `i64` minimum, `% -1` is 0, both targets (x86-64 codegen
+wraps to `i64` minimum, `% -1` is 0, every target (x86-64 codegen
 special-cases `idiv`).
 
 ```tok
@@ -517,17 +560,18 @@ Arity/type errors are exact: `print(x) takes one argument`,
 []u8(x))`. Each `!io` builtin used without the effect gives
 `<name> needs !io on the function signature`.
 
-Target differences (the only ones):
+Target differences (the only ones). Windows/macOS rows are
+implemented + cross-linked, not yet run on real hardware:
 
-| | x86-64 Linux | bare-metal RISC-V (risky) |
-|---|---|---|
-| `print` | `write(1,…)` syscall | bytes to UART `0x10000000` |
-| `eprint` | `write(2,…)` | UART, identical to `print` |
-| `readfile` | `openat`/`fstat`/`read`/`close` syscalls | always empty slice |
-| `writefile` | `openat(O_CREAT\|O_TRUNC\|O_WRONLY, 0644)`/write/close | always `false` |
-| `nargs()` | real argc (≥1) | `0` |
-| `arg(n)` | real argv slice | always empty slice |
-| `exit(c)` / main return | `exit` syscall | `ebreak`, `a0=0xdead`, `a1=code` |
+| | x86-64 Linux (proven) | bare-metal RISC-V (proven) | x86-64 Windows (cross-built) | macOS x86-64/arm64 (cross-built) |
+|---|---|---|---|---|
+| `print` | `write(1,…)` syscall | bytes to UART `0x10000000` | Win32 `WriteFile` to stdout handle | libSystem `write(1,…)` |
+| `eprint` | `write(2,…)` | UART, identical to `print` | Win32 `WriteFile` to stderr handle | libSystem `write(2,…)` |
+| `readfile` | `openat`/`fstat`/`read`/`close` syscalls | always empty slice | Win32 `CreateFileA` + read | libSystem stdio file I/O |
+| `writefile` | `openat(O_CREAT\|O_TRUNC\|O_WRONLY, 0644)`/write/close | always `false` | Win32 `CreateFileA` + write | libSystem stdio file I/O |
+| `nargs()` | real argc (≥1) | `0` | parsed from command line (incl. program name) | real argc (≥1) |
+| `arg(n)` | real argv slice | always empty slice | parsed command-line argument | real argv slice |
+| `exit(c)` / main return | `exit` syscall | `ebreak`, `a0=0xdead`, `a1=code` | Win32 exit, custom entry, no CRT | libSystem `exit`, `_main` entry |
 
 `readfile` details (x86-64): path must be <1024 bytes (longer → empty);
 missing, unreadable, directory, or **empty file** → empty slice, so
@@ -585,20 +629,39 @@ in order).
   on entry. `--no-opt` is exactly this naive mapping with push/pop
   expression evaluation and every bounds check present — the reference
   semantics.
-- x86-64: GAS Intel syntax (`.intel_syntax noprefix`), static ELF,
-  `_start`, no libc, no dynamic linking. Runtime switches to its own
-  16 MiB BSS stack, records argc/argv, runs `__init_globals`, calls
-  `tok_main`, exits via syscall 60. Print is syscall 1 (`write`);
-  file builtins use `openat` 257, `fstat` 5, `read` 0, `close` 3.
+- x86-64 Linux: GAS Intel syntax (`.intel_syntax noprefix`), static
+  ELF, `_start`, no libc unless `extern fn`, no dynamic linking
+  otherwise. Runtime switches to its own 16 MiB BSS stack, records
+  argc/argv, runs `__init_globals`, calls `tok_main`, exits via
+  syscall 60. Print is syscall 1 (`write`); file builtins use
+  `openat` 257, `fstat` 5, `read` 0, `close` 3. Proven natively.
+- x86-64 Windows: GAS Intel syntax, PE32+ `.exe`, Win32 console/file
+  I/O (`GetStdHandle`/`WriteFile`/`CreateFileA`), no CRT, custom
+  entry, simple command-line parsing for `nargs`/`arg`. Both
+  compilers; cross-assembled+linked in Linux sandbox (clang +
+  lld-link), NOT run on real Windows. `.s` needs clang + lld-link
+  (MSVC `ml64` rejects GAS Intel syntax); unsigned `.exe` may
+  trigger SmartScreen.
+- macOS x86-64 + arm64: Mach-O, libSystem (`write`/`exit`/stdio file
+  I/O), `_main` entry. x86-64: both compilers. arm64: `tokc.py`
+  ONLY (`tokc.tok` emits no arm64 yet), ad-hoc signature from lld,
+  variadic `extern fn` unsupported. Both cross-assembled+linked in
+  sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), NOT
+  run on a real Mac. Real Mac + Xcode clang: `clang hello.s -o
+  hello`. Distribution needs Developer ID signing + notarisation
+  or right-click-open / `xattr -dr com.apple.quarantine`.
 - RISC-V: RV64IM, lp64. Bare-metal ELF linked at `0x80000000`
   (`ENTRY(_start)`; `.text .rodata .data .bss` in that order), own
   16 MiB stack, UART at `0x10000000` (byte stores), halt via `ebreak`
   with `a0=0xdead` and exit code in `a1` (traps: `a1=1`). No interrupts,
   threads, or syscalls are used or available to Tok code.
-- Both: 64 MiB arena + 16 MiB stack in BSS, so binaries are small on
-  disk but reserve ~80 MiB of address space. Behaviour (output, traps,
-  exit codes) is identical across targets and optimisation levels, with
-  the documented exceptions: host builtins (§9), `eprint` destination.
+- All targets: 64 MiB arena + 16 MiB stack in BSS, so binaries are
+  small on disk but reserve ~80 MiB of address space. Behaviour
+  (output, traps, exit codes) is identical across the proven targets
+  (RISC-V, x86-64 Linux) and optimisation levels, with the documented
+  exceptions: host builtins (§9), `eprint` destination. Windows/macOS
+  aim at the same behaviour but are cross-built only — do not claim
+  identical output there until run on real hardware.
 
 ## 11. Optimiser
 
@@ -641,7 +704,7 @@ its output is slower on hot loops but byte-deterministic — §15).
 ## 12. Known quirks — write around these
 
 Old optimiser quirks fixed (2026-12-13): narrow wrap identical
-opt/`--no-opt` both targets, nested-slice literal clean error,
+opt/`--no-opt` on the proven targets, nested-slice literal clean error,
 `if`-shadowing does not leak, `i64`-min/`-1` wraps on x86-64,
 register budget checked pre-optimisation. Guarded by
 `tests/run_differential.py`. Remaining:
@@ -780,7 +843,7 @@ Errors are `tokc: FILE: line N: MESSAGE`, exit 1. Fix by the right column.
 | mix `i64`+`u8` | `+: i64 and u8 differ (no implicit conversion; write i64(x))` | convert one side explicitly |
 | assign wrong type | `assignment: expected i64, got u8 (no implicit conversion; write i64(x))` | `x = i64(y)` |
 | nested slice | `nested slices are not in the subset` | flat slice + offsets (§13) |
-| float/ptr/struct type | `unknown type 'f64' (subset: i64 i32 u8 bool []T)` | DO NOT EMIT list (§0) |
+| ptr type | `unknown type` | DO NOT EMIT list (§0) |
 | `-> void` | `unknown type 'void' (subset: i64 i32 u8 bool []T)` | omit the return type |
 | empty array literal | `empty array literal has no element type` | `alloc(T, 0)` |
 | `i32`/`u8` index | `index: expected i64, got i32 (no implicit conversion; write i64(x))` | `xs[i64(i)]` |
@@ -848,7 +911,7 @@ failure surface.
 
 1. One file, one `main` (no args; void/`i64`/`i32` return), every
    function/global defined once, no builtin/`__` names.
-2. Nothing from the DO NOT EMIT list; types only `i64 i32 u8 bool []T`.
+2. Nothing from the DO NOT EMIT list; types `i64 i32 u8 bool f64 []T !T` plus structs/enums.
 3. Every binary op: same types both sides, or a bare in-range literal on
    one side. Conversions explicit. Indices, range bounds, `alloc`/`sub`
    counts are `i64`.
@@ -867,18 +930,21 @@ failure surface.
     no `i64`-min/`-1`; wrap intended where overflow is possible.
 11. Narrow (`u8`/`i32`) wrap not dependent on folded literal
     declarations (§12); literals in range everywhere.
-12. Verify: compile `--target x86_64 --elf`, run, compare output/exit
-    code; compile `--target riscv64 --elf`; re-run `--no-opt` and
+12. Verify: compile `--target x86_64 --exe`, run, compare output/exit
+    code; compile `--target riscv64 --exe`; re-run `--no-opt` and
     require identical behaviour. Read the annotated `.s` if unsure.
 
 ## 17. Bootstrap / self-host facts
 
 `tokc.tok` is the whole compiler in Tok (lexer, parser, checker,
-optimiser, both codegens), bootstrapped by `tokc.py`. It implements the
-same subset, checker, and headline optimisations minus inlining,
-register allocation, and peephole (§11), emits assembly only (no
-`--elf`; assemble/link with clang+ld), and takes
-`tokc prog.tok [--target riscv64|x86_64] [--no-opt] [-o out.s]`
+optimiser, codegens for riscv64/x86_64/x86_64-windows/x86_64-macos),
+bootstrapped by `tokc.py`. It does NOT emit `arm64-macos` — that
+target is `tokc.py`-only in this stage, so parity claims exclude it.
+It implements the same subset, checker, and headline optimisations
+minus inlining, register allocation, and peephole (§11), emits
+assembly only (no `--exe`/`--elf`; assemble/link with clang+ld /
+lld-link / ld64.lld), and takes
+`tokc prog.tok [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [-o out.s]`
 (usage error: message on stderr, exit 2; its RISC-V build in risky has
 no filesystem/argv, so it prints usage and exits 2 — self-hosting runs
 natively). Bootstrap proof: stage 0 `tokc.py` compiles `tokc.tok` to
@@ -887,11 +953,13 @@ compiles `tokc.tok` to `C.s`; `B.s` and `C.s` are byte-identical,
 sha256 beginning `5589a365…` — the fixpoint. Sizes: `tokc.tok` 2 806
 lines / 76 971 chars / 18 424 lexical tokens; `tokc.py` 1 743 lines /
 77 346 chars / 20 047 tokens (Tok version: more lines, fewer tokens,
-both backends plus checker). Each stage compiles `tokc.tok` in ~0.02 s.
-Tests: `tests/run_tests.py` 120 passed, `tests/run_selfhost.py` 37
-passed; every run-case executes on both targets, optimised and not.
+the backends plus checker). Each stage compiles `tokc.tok` in ~0.02 s.
+Tests: `tests/run_tests.py` 234 passed, `tests/run_selfhost.py` 67
+passed; every run-case executes on both proven targets (RISC-V,
+x86-64 Linux), optimised and not.
 Examples in `examples/`: `hello`, `fib`, `fizzbuzz`, `primes`,
-`strings`, `bench` — all run identically on both targets. Design
+`strings`, `structs`, `bench` — all run identically on both proven
+targets (Windows/macOS cross-built only). Design
 rationale and the full future spec (structs, match, errors, extern,
 named arenas) are in `SPEC.md`; when SPEC and this file disagree about
 what compiles today, this file (the subset) wins.

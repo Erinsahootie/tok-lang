@@ -1,0 +1,14 @@
+fn main() !io {
+  n := 2000000
+  flags := alloc(u8, n)
+  for i in 0..n { flags[i] = 1 }
+  count := 0
+  for i in 2..n {
+    if flags[i] == 1 {
+      count += 1
+      j := i + i
+      for j < n { flags[j] = 0; j += i }
+    }
+  }
+  print(count); print("\n")
+}

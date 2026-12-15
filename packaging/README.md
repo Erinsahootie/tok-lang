@@ -1,8 +1,9 @@
 # Tok packaging
 
 One `tok` package, whole family: `tokc` compiler,
-`tokpack`/`tokindex`/`tokdigest`, `tok-mcp` MCP server,
-native `tok-ide` (X11), web IDE static files
+`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`,
+`tok-mcp` MCP server (9 tools), native `tok-ide` (X11),
+web IDE static files
 (`/usr/share/tok/web-ide`), examples, spec, both books, man page.
 
 ## Build everything
@@ -59,6 +60,18 @@ manager's remove command (`apt remove tok`, etc.).
 Native binaries make distro packages x86-64 only. The source
 tarball is architecture-independent (tokc.py runs anywhere
 Python 3 does; tools/IDE compile from Tok sources).
+
+## Windows / macOS (drafts only)
+
+`windows/` and `macos/` hold **drafts**: proposed zip/tarball
+layouts, a draft winget manifest, and a draft Homebrew formula,
+all with placeholder versions/URLs/checksums. Nothing there is
+built or released. The `dist/` 0.1.0 packages predate
+Windows/macOS target support and were not rebuilt for it; the
+Windows/macOS compiler targets are cross-assembled+linked in the
+Linux sandbox but have not yet run on real Windows/a real Mac
+(`arm64-macos` is `tokc.py`-only). See `windows/README.md` and
+`macos/README.md` before touching them.
 
 ## Releasing
 

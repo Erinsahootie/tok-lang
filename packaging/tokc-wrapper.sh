@@ -45,7 +45,7 @@ fi
 [ "$elf" = 1 ] || exit 0
 obj="$asm.o"; elf_path="$base.elf"
 if [ "$target" = riscv64 ]; then
-  clang --target=riscv64 -march=rv64im -mabi=lp64 -c "$asm" -o "$obj"
+  clang --target=riscv64 -march=rv64imfd -mabi=lp64 -c "$asm" -o "$obj"
   ldscript="$asm.ld"
   cat > "$ldscript" <<'LD'
 ENTRY(_start)

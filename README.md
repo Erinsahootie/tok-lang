@@ -3,9 +3,12 @@
 A small programming language designed for an AI to write: fewest
 tokens, one way to do each thing, no undefined behaviour, effects
 in the signature, and assembly you can predict and verify. It
-compiles the same source to **RISC-V assembly** (runs in
-[risky](https://github.com/infektedpc/risky-riscv-emulator)) and
-**x86-64 assembly** (runs natively on Linux). Full design in
+compiles the same source to assembly for five targets: RISC-V
+bare-metal (runs in
+[risky](https://github.com/infektedpc/risky-riscv-emulator)),
+x86-64 Linux (runs natively), x86-64 Windows, and x86-64/arm64
+macOS — the last three cross-built so far, not yet run on real
+Windows/a real Mac (see the target matrix below). Full design in
 [SPEC.md](SPEC.md).
 
 **Learn Tok:** [Programming in Tok](book/Programming-in-Tok.md)
@@ -18,7 +21,8 @@ GitHub wiki).
 ## Install (packages)
 
 One `tok` package installs the whole family: `tokc` compiler,
-`tokpack`/`tokindex`/`tokdigest`, the `tok-mcp` MCP server, the
+`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`,
+the `tok-mcp` MCP server (10 tools), the
 native `tok-ide`, and the web IDE as static files
 (`/usr/share/tok/web-ide/index.html`), plus examples, spec and
 books. Grab the file for your distro from the
@@ -34,7 +38,10 @@ sudo pacman -U ./tok-0.1.0-1-x86_64.pkg.tar.zst   # Arch
 tar xzf tok-0.1.0-x86_64-linux.tar.gz && cd tok-0.1.0-x86_64-linux && sudo ./install.sh
 ```
 
-Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --elf -o hello && ./hello.elf`.
+Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
+Note: the 0.1.0 packages in `dist/` predate Windows/macOS target
+support and the modules/error-values/floats/optimiser work, and
+were not rebuilt for it; use the from-source compiler for those.
 Uninstall with `apt remove tok` / `dnf remove tok` /
 `zypper remove tok` / `pacman -R tok`. Packaging sources and
 build script: [`packaging/`](packaging/README.md).
@@ -42,18 +49,48 @@ build script: [`packaging/`](packaging/README.md).
 ## Requirements
 
 - Python 3 (runs `tokc.py`; no other dependencies)
-- `clang` + `ld` for x86-64 executables
+- `clang` + `ld` for x86-64 Linux executables
 - `clang` + `ld.lld` for RISC-V executables, plus the
   [risky](https://github.com/infektedpc/risky-riscv-emulator)
   emulator to run them
+- `clang` + `lld-link` to cross-build Windows `.exe`s from Linux;
+  `clang` + `ld64.lld` to cross-build macOS Mach-O binaries
+  (on a real Mac, Xcode clang assembles the `.s` directly)
 - Assembly-only mode needs neither clang nor a linker
+
+## Targets
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
+| `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable as well as assembly; `--elf` is kept as
+an alias for it. Without either flag, only assembly (`.s`) is
+written. Honest status: only `riscv64` and `x86_64` (Linux) are
+proven by running; the Windows and macOS targets are
+cross-assembled and linked but have not yet run on real Windows or
+a real Mac, and `arm64-macos` is `tokc.py`-only for now
+(`tokc.tok` does not emit arm64 yet).
+
+Cross-compiling notes: on a real Mac with Xcode clang, the emitted
+`.s` also assembles directly with `clang hello.s -o hello`. On
+Windows the `.s` needs clang + lld-link — MSVC's `ml64` does **not**
+accept GAS Intel syntax. An unsigned Windows `.exe` may trigger
+SmartScreen. On macOS, an ad-hoc-signed arm64 binary runs locally,
+but distributing to other Macs needs Developer ID signing +
+notarisation, or users must right-click-open / run
+`xattr -dr com.apple.quarantine` on it.
 
 ## Compile and run
 
 RISC-V, in risky:
 
 ```sh
-python3 tokc.py examples/fib.tok --elf -o build/fib-rv.elf
+python3 tokc.py examples/fib.tok --exe -o build/fib-rv.elf
 rv64-emu --system build/fib-rv.elf   # risky's CLI emulator; adjust path
 # 0 1 1 2 3 5 8 13 21 34 55
 # sum=42
@@ -62,7 +99,7 @@ rv64-emu --system build/fib-rv.elf   # risky's CLI emulator; adjust path
 x86-64, natively:
 
 ```sh
-python3 tokc.py examples/fib.tok --target x86_64 --elf -o build/fib-x86.elf
+python3 tokc.py examples/fib.tok --target x86_64 --exe -o build/fib-x86.elf
 ./build/fib-x86.elf
 ```
 
@@ -74,15 +111,22 @@ python3 tokc.py examples/fib.tok --target x86_64 # x86-64 .s (GAS Intel syntax)
 python3 tokc.py examples/fib.tok --no-opt        # naive mapping, for comparison
 ```
 
-The compiler needs `clang` + `ld.lld` for RISC-V ELF output and
-`clang` + `ld` for x86-64; assembly-only mode needs neither.
+The compiler needs `clang` + `ld.lld` for RISC-V ELF output,
+`clang` + `ld` for x86-64 Linux, `clang` + `lld-link` for Windows
+and `clang` + `ld64.lld` for macOS cross-builds; assembly-only
+mode needs neither. Windows/macOS examples:
+`python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello`
+(→ `hello.exe`), `--target x86_64-macos --exe -o hello`, and
+`--target arm64-macos --exe -o hello` (`tokc.py` only).
 
 ## Contributing and licence
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) — note the compiler
 exists twice (`tokc.py` and self-hosted `tokc.tok`), and a
 language change must land in both with the bootstrap fixpoint
-intact. Tok is released under the [MIT licence](LICENSE).
+intact — with one current exception: `arm64-macos` codegen exists
+in `tokc.py` only in this stage (`tokc.tok` does not emit arm64
+yet), so compiler parity does not cover that target. Tok is released under the [MIT licence](LICENSE).
 
 ## The language in one screen
 
@@ -114,7 +158,10 @@ fn main() !io {
 Examples in `examples/`: `hello`, `fib` (recursion + slices),
 `fizzbuzz`, `primes`, `strings` (arena + mutation), `structs`
 (structs/enums/match), `bench`
-(the optimisation benchmark). All run identically on both targets.
+(the optimisation benchmark). All run identically on the two
+proven targets (RISC-V in risky, x86-64 Linux); the Windows/macOS
+targets are cross-built but not yet run on real hardware, so no
+identical-output claim is made for them yet.
 
 Globals are top-level `name := expr`, initialised in order before
 `main`. Host builtins (all `!io`): `readfile`, `writefile`,
@@ -140,50 +187,88 @@ comments say what was removed and why.
 `tokc.tok` is the Tok compiler written in Tok: lexer, parser,
 checker, optimiser (folding, dead functions/branches, strength
 reduction, provable bounds-check removal, tail calls — no
-inlining, register allocation or peephole), and codegen for both
-targets. It emits assembly only; assemble/link with clang+ld as
+inlining, register allocation or peephole), and codegen for every
+target except `arm64-macos` (that one is `tokc.py`-only in this
+stage; `tokc.tok` does not emit arm64 yet). It emits assembly
+only; assemble/link with clang+ld as
 above. Bootstrap proof, exact commands:
 
 ```sh
-python3 tokc.py tokc.tok --target x86_64 --elf -o A.elf  # stage 0
+python3 tokc.py tokc.tok --target x86_64 --exe -o A.elf  # stage 0
 ./A.elf tokc.tok --target x86_64 -o B.s                  # stage 1
 clang -c B.s -o B.o && ld -o B.elf B.o
 ./B.elf tokc.tok --target x86_64 -o C.s                  # stage 2
 sha256sum B.s C.s   # identical: the fixpoint
 ```
 
-Measured: A compiles `tokc.tok` in ~0.02 s, B in ~0.02 s.
-`tokc.tok` is about 4 000 lines; `tokc.py` about 2 700 — the Tok
+Measured: A compiles `tokc.tok` in ~0.06 s, B in ~0.06 s.
+`tokc.tok` is about 5 800 lines; `tokc.py` about 4 300 — the Tok
 version is more lines (one statement per line, runtime emitted
-line by line), while also carrying both backends and the checker. The RISC-V
+line by line), while also carrying the backends and the checker. The RISC-V
 build of the compiler runs in risky but has no filesystem there,
 so it prints usage and exits 2; self-hosting runs natively.
 
 ## Tests
 
 ```sh
-python3 tests/run_tests.py      # 234 passed, 0 failed
+python3 tests/run_tests.py      # 268 passed, 0 failed
 python3 tests/run_selfhost.py   # 67 passed, 0 failed
-python3 tests/run_differential.py  # opt/no-opt agreement + malformed sweep
+python3 tests/run_differential.py  # 249 passed, 0 failed
+python3 tests/run_platform.py   # 53 passed, 0 failed
+python3 bench/run_bench.py      # Tok vs C clang -O2, tokens + seconds
 ```
 
-Every run-case executes on both targets, optimised and not;
+Every run-case executes on both proven targets (RISC-V in risky
+and x86-64 Linux), optimised and not;
 error cases check that type errors, implicit conversions, missing
 `!io`, and friends are rejected with the right message; trap cases
 check bounds/div-zero behaviour at runtime.
 
+## Benchmarks: fewest tokens, fastest code — the evidence
+
+Twin goals: fewest tokens to write, fastest compiled code.
+`bench/run_bench.py` runs the same five programs in Tok
+(optimised) and C (`clang -O2`), median of 5, outputs checked
+equal; Rust timings are not claimed (no `rustc` in the sandbox
+where these were measured). Measured 2026-12-15 in the sandbox:
+
+| program | Tok tokens | C tokens | Tok s | Tok --no-opt s | C -O2 s |
+|---|---:|---:|---:|---:|---:|
+| fib | 82 | 102 | 0.020 | 0.023 | 0.011 |
+| loopsum | 120 | 187 | 0.126 | 0.575 | 0.044 |
+| sieve | 171 | 220 | 0.022 | 0.033 | 0.011 |
+| floatloop | 65 | 102 | 0.659 | 0.669 | 0.163 |
+| strscan | 189 | 270 | 0.895 | 1.044 | 0.125 |
+
+Honest reading: Tok is consistently fewer tokens to write, and
+the optimiser is worth 4.6x on loopsum, but clang -O2 still
+wins every race — it vectorises reductions/scans and keeps f64
+values in xmm registers, while Tok has no vectoriser and
+carries f64 as bits in integer registers. "Fastest" is the
+goal the optimiser is built toward, not a claim these numbers
+support yet.
+
 ## Honest limits
 
-The implemented subset is integer/bool/slice/struct/enum, one
-file, one global arena (mark/reset reclaim, no per-object free),
-at most 8 (RISC-V) / 6 (x86-64) argument registers, no nested
-slices. Floats, error values, raw pointers, shifts/bitwise ops,
-and named arenas are specified in SPEC.md but not yet
-implemented. `extern fn` C interop and structs/enums/`match`
-have landed (SPEC §8–9), in both compilers, with the bootstrap
-fixpoint intact. The self-hosted compiler is assembly-only (no
-`--elf`) and skips inlining/register-allocation/peephole. Next
-step: error values.
+The implemented subset is integer/bool/f64/slice/struct/enum/
+error-value (`!T`, `ok`/`err`, `?`), multi-file via leading
+`use "file.tok"` lines (one namespace, include-once, cycles are
+errors), one global arena (mark/reset reclaim, no per-object
+free), at most 8 (RISC-V) / 6 (x86-64) argument registers, no
+nested slices, no slices/arrays of `!T`. Raw pointers,
+shifts/bitwise ops, and named arenas are specified in SPEC.md
+but not yet implemented. `extern fn` C interop (including f64
+arguments/returns per platform ABI), structs/enums/`match`,
+modules, error values and floats have landed, in both
+compilers, with the bootstrap fixpoint intact. The self-hosted
+compiler is assembly-only (no `--exe`/`--elf`) and now does
+inlining, register allocation and peephole cleanup toward
+`tokc.py` parity.
+Target honesty: Windows and both macOS targets are implemented
+and cross-assembled+linked in the Linux sandbox, but none has run
+on real Windows/a real Mac yet, and `arm64-macos` is `tokc.py`-only
+(`tokc.tok` does not emit arm64 yet; variadic `extern fn` is also
+unsupported there).
 
 ## IDEs
 

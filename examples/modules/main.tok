@@ -1,0 +1,8 @@
+use "math.tok"
+use "text.tok"
+// multi-file Tok: one namespace, include-once, cycles error
+fn main() !io {
+  banner(4)
+  print(square(9))
+  print("\n")
+}

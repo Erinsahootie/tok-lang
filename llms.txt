@@ -3,18 +3,40 @@
 > A small programming language designed for an AI to write: fewest
 > tokens, one way to do each thing, no undefined behaviour, effects
 > in the signature, predictable source-annotated assembly. Compiles
-> the same source to RISC-V assembly (bare-metal, runs in the risky
-> emulator) and x86-64 assembly (native Linux). Self-hosting: the
-> compiler exists in Python (tokc.py) and in Tok (tokc.tok), with a
-> byte-identical bootstrap fixpoint. MIT licence.
+> the same source to five targets: RISC-V bare-metal (proven in the
+> risky emulator), x86-64 Linux (proven natively), x86-64 Windows
+> and x86-64/arm64 macOS (implemented, cross-assembled+linked in a
+> Linux sandbox, NOT yet run on real Windows/a real Mac).
+> Self-hosting: the compiler exists in Python (tokc.py) and in Tok
+> (tokc.tok), byte-identical bootstrap fixpoint — except
+> arm64-macos codegen, which is tokc.py-only (tokc.tok does not
+> emit arm64 yet). MIT licence.
 
 If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is
 smaller than the spec — its DO NOT EMIT list is load-bearing:
-no floats, shifts/bitwise, nested slices,
+no shifts/bitwise, nested slices,
 imports, closures, or implicit conversions. Types i64/i32/u8/bool/
 []T plus structs/enums with exhaustive match (C layout, value copies); one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
 effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
+
+## Targets
+
+| Target (`--target`) | Status / proven where | Build + run |
+|---|---|---|
+| `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
+| `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
+| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+
+`--exe` builds an executable (`--elf` kept as alias); assembly-only
+is the default. Windows `.s` needs clang + lld-link (MSVC `ml64`
+does not accept GAS Intel syntax); unsigned `.exe` may trigger
+SmartScreen. Real Mac + Xcode clang: `clang hello.s -o hello`.
+Ad-hoc-signed arm64 runs locally; distributing to other Macs needs
+Developer ID signing + notarisation or right-click-open /
+`xattr -dr com.apple.quarantine`.
 
 ## Docs
 
@@ -29,13 +51,15 @@ effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
 - [tokc.py](tokc.py): Python compiler, no dependencies
 - [tokc.tok](tokc.tok): the same compiler written in Tok
 - [examples/](examples/): hello, fib, fizzbuzz, primes, strings, structs, bench
-- Compile: `python3 tokc.py prog.tok --target x86_64 --elf -o prog.elf` or omit --target/--elf for RISC-V assembly
+- Compile: `python3 tokc.py prog.tok --target x86_64 --exe -o prog.elf` (Linux, proven), `--target x86_64-windows --exe -o prog` (→ `prog.exe`, cross-built only), `--target x86_64-macos`/`arm64-macos --exe -o prog` (cross-built only; arm64 tokc.py-only), or omit --target/--exe for RISC-V assembly
 
 ## Ecosystem (sibling repos, same owner)
 
 - tok-tools: AI tools written in Tok — tokpack (context packer),
-  tokindex (codebase indexer), tokdigest (log digester), plus an
-  MCP server exposing them (and tok_compile/tok_run/tok_reference)
+  tokindex (codebase indexer), tokdigest (log digester), tokpatch
+  (anchored patcher), tokproof (proof receipts), tokbrief (repo
+  briefs), plus an MCP server exposing them (10 tools, with
+  tok_compile/tok_run/tok_reference)
   to any MCP-capable AI: https://github.com/Erinsahootie/tok-tools
 - tok-web-ide: browser IDE, one self-contained HTML file
 - tok-native-ide: GUI IDE written in Tok over Xlib
@@ -44,4 +68,5 @@ effects; arena alloc + arena_mark/arena_reset; extern fn C interop.
 
 - `python3 tests/run_tests.py`, `tests/run_selfhost.py`, `tests/run_differential.py`
 - A language change must land in BOTH compilers with the bootstrap
-  fixpoint intact; see CONTRIBUTING.md and AGENTS.md
+  fixpoint intact (current exception: arm64-macos is tokc.py-only);
+  see CONTRIBUTING.md and AGENTS.md

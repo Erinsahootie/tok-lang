@@ -10,6 +10,9 @@ override_dh_auto_build:
 	python3 tokc.py tok-tools/pack.tok --target x86_64 --elf -o /tmp/tokpack
 	python3 tokc.py tok-tools/index.tok --target x86_64 --elf -o /tmp/tokindex
 	python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o /tmp/tokdigest
+	python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o /tmp/tokpatch
+	python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o /tmp/tokproof
+	python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o /tmp/tokbrief
 	python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
 		--link X11 -o /tmp/tok-ide
 
@@ -18,6 +21,9 @@ override_dh_auto_install:
 	install -D -m 0755 /tmp/tokpack.elf debian/tok/usr/bin/tokpack
 	install -D -m 0755 /tmp/tokindex.elf debian/tok/usr/bin/tokindex
 	install -D -m 0755 /tmp/tokdigest.elf debian/tok/usr/bin/tokdigest
+	install -D -m 0755 /tmp/tokpatch.elf debian/tok/usr/bin/tokpatch
+	install -D -m 0755 /tmp/tokproof.elf debian/tok/usr/bin/tokproof
+	install -D -m 0755 /tmp/tokbrief.elf debian/tok/usr/bin/tokbrief
 	install -D -m 0755 /tmp/tok-ide.elf debian/tok/usr/bin/tok-ide
 	install -D -m 0755 packaging/tok-mcp.sh debian/tok/usr/bin/tok-mcp
 	install -D -m 0644 tokc.py debian/tok/usr/share/tok/tokc.py
@@ -36,8 +42,11 @@ override_dh_auto_install:
 	cp examples/*.tok debian/tok/usr/share/doc/tok/examples/
 	cp book/*.md debian/tok/usr/share/doc/tok/book/
 	cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
+		tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
 		debian/tok/usr/share/tok/tools/
 	cp tok-native-ide/ide.tok debian/tok/usr/share/tok/
 	cp README.md SPEC.md CHANGELOG.md LICENSE \
 		tok-tools/tokpack.md tok-tools/tokindex.md \
-		tok-tools/tokdigest.md debian/tok/usr/share/doc/tok/
+		tok-tools/tokdigest.md tok-tools/tokpatch.md \
+		tok-tools/tokproof.md tok-tools/tokbrief.md \
+		debian/tok/usr/share/doc/tok/

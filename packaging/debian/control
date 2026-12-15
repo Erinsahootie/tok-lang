@@ -17,7 +17,8 @@ Description: Tok - compiler, AI tools, MCP server and IDEs
  fewest tokens, one way to do each thing, no undefined behaviour,
  effects in the signature, and assembly you can predict and verify.
  This package installs the whole Tok family: the tokc compiler
- (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest (AI
- context tools written in Tok), the tok-mcp MCP server, the
- native Tok IDE (X11) and the web IDE as static files, plus
+ (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest/
+ tokpatch/tokproof/tokbrief (AI tools written in Tok), the
+ tok-mcp MCP server (9 tools), the native Tok IDE (X11) and
+ the web IDE as static files, plus
  examples, the language spec and both books (for humans and AI).
