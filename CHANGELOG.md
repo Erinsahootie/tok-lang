@@ -10,6 +10,13 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Self-hosted compiler optimiser fix: `alloc` stores its element
+  type in the call node's `na[]`, which the optimiser read as a
+  function index and tried to inline over the alloc (trapped
+  compiling tokdigest). All `na[]`-as-function-index sites now
+  guard with `!is_builtin`; regression in run_selfhost (71/0,
+  fixpoint intact). tok-tools `build.sh --selfhost` links
+  `_start` tools (tokdiag) with ld, extern tools with clang.
 - tokloop (ninth tok-tool: attempt ledger / loop breaker, STOP
   receipt + exit 3 at 3 same-signature failures) and tokweb
   (tenth: HTML -> clean markdown, 94% saved on synthetic article

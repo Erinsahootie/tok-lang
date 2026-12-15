@@ -191,6 +191,18 @@ QUIRK_CASES = [
     ("param-shadow", "x := 5\nfn f(x:i64) -> i64 { ret x }\n"
      'fn main() !io { print(f(9)); print(x); print("\\n") }',
      "95\n"),
+    # alloc stores its element type in the call node's na[] (u8=3);
+    # the optimiser must not read that as function index 3 and
+    # inline is_digit over the alloc (trapped compiling tokdigest)
+    ("alloc-not-inlined",
+     "g := alloc(u8, 16)\n"
+     "fn a(c:u8) -> bool { ret c >= 'a' }\n"
+     "fn b(c:u8) -> bool { ret c >= 'b' }\n"
+     "fn c(c:u8) -> bool { ret c >= 'c' }\n"
+     "fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }\n"
+     'fn main() !io { print(len(g)); print(" ");'
+     ' print(is_digit(\'5\')); print("\\n") }',
+     "16 true\n"),
 ]
 for name, src, want in QUIRK_CASES:
     path = os.path.join(TMP, "quirk-" + name + ".tok")

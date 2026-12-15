@@ -2398,7 +2398,10 @@ fn fold_expr(e:i64) !io {
   if tag == ND_CALL {
     a := nchild[e]
     for a >= 0 { fold_expr(a); a = nnext[a] }
-    if na[e] >= 0 {
+    // na[] is a function index only for user calls: alloc stores
+    // its element type there, so builtins must never inline
+    // (alloc(u8,..) read as fn 3 trapped compiling tokdigest)
+    if na[e] >= 0 && !is_builtin(noff[e], nnlen[e]) {
       body := inline_candidate(na[e])
       if body >= 0 {
         ok := true
@@ -2492,6 +2495,7 @@ fn mark_reachable() {
       if freach[f] != 0 {
         for ndx in fnode0[f]..fnode1[f] {
           if ntag[ndx] == ND_CALL && na[ndx] >= 0 &&
+             !is_builtin(noff[ndx], nnlen[ndx]) &&
              freach[na[ndx]] == 0 {
             freach[na[ndx]] = 1
             changed = true
@@ -2508,7 +2512,8 @@ fn mark_reachable() {
 fn scan_calls(e:i64) -> bool {
   found := false
   if e < 0 { ret false }
-  if ntag[e] == ND_CALL && na[e] >= 0 && freach[na[e]] == 0 {
+  if ntag[e] == ND_CALL && na[e] >= 0 &&
+     !is_builtin(noff[e], nnlen[e]) && freach[na[e]] == 0 {
     freach[na[e]] = 1
     found = true
   }
@@ -2827,7 +2832,8 @@ fn layout_expr(e:i64) {
       src_eq(noff[e], nnlen[e], "err")) {
     nslot[e] = alloc_slot(8)
   }
-  if tag == ND_CALL && na[e] >= 0 && is_agg_ty(fret[na[e]]) {
+  if tag == ND_CALL && na[e] >= 0 &&
+     !is_builtin(noff[e], nnlen[e]) && is_agg_ty(fret[na[e]]) {
     nslot[e] = alloc_slot(8)
   }
   if tag == ND_MATCH {
