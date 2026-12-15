@@ -9,7 +9,7 @@
 # windows-latest - that run is the first real-Windows proof.
 #
 # Contents: native tokc.exe (compiled from tokc.tok) + tokpack,
-# tokindex, tokdigest, tokpatch, tokbrief, tokdiag as .exe
+# tokindex, tokdigest, tokpatch, tokbrief, tokdiag, tokjanitor as .exe
 # (compiled from Tok, linked with windows/posix-shim.c because
 # msvcrt.dll does not export opendir/readdir/lstat/...), tokc.py,
 # web IDE files, examples, books, wiki, docs, VERSION.
@@ -58,6 +58,7 @@ FindFirstFileA
 FindNextFileA
 GetCommandLineA
 GetCurrentDirectoryA
+GetEnvironmentVariableA
 GetFileAttributesA
 GetFileAttributesExA
 GetFileSizeEx
@@ -118,6 +119,7 @@ build_exe "$tools_src/digest.tok" tokdigest
 build_exe "$tools_src/patch.tok" tokpatch
 build_exe "$tools_src/brief.tok" tokbrief
 build_exe "$tools_src/diag.tok" tokdiag
+build_exe "$tools_src/janitor.tok" tokjanitor
 # tokproof: excluded (fork/execvp - see header). tok-ide: X11.
 
 cp tokc.py VERSION SPEC.md README.md LICENSE AGENTS.md llms.txt \
@@ -138,7 +140,7 @@ and verify the zip against SHA256SUMS from the release page).
   tokpack.exe . --budget 4000 --query "arena reset"
 
 Included: tokc + tokpack/tokindex/tokdigest/tokpatch/tokbrief/
-tokdiag, tokc.py, web IDE (web-ide\\index.html), examples, books.
+tokdiag/tokjanitor, tokc.py, web IDE (web-ide\\index.html), examples, books.
 Not included: tokproof (POSIX process model, Windows port
 pending) and tok-ide (X11). Python 3 runs tokc.py / tokc.cmd.
 EOF

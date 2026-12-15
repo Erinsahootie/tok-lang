@@ -4,7 +4,7 @@
 > with `../build-windows.sh` on windows-latest and smoke-RUNS it
 > there (tokc/tools --version + --selftest, directory walking,
 > compile+run hello.exe) - that runner run is the real-Windows
-> proof. Native `tokc.exe` + six tools (tokproof excluded:
+> proof. Native `tokc.exe` + seven tools (tokproof excluded:
 > fork/execvp process model; tok-ide excluded: X11), linked
 > kernel32-only via `posix-shim.c` (msvcrt.dll does not export
 > opendir/readdir/lstat/...). Still draft: winget submission

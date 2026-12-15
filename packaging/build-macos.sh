@@ -10,8 +10,8 @@
 # macos-15-intel (x86_64) / macos-15 (arm64) - that is the
 # first real-Mac proof.
 #
-# Contents: bin/tokc + all seven tools (tokpack tokindex
-# tokdigest tokpatch tokproof tokbrief tokdiag), tokc.py, web IDE
+# Contents: bin/tokc + all eight tools (tokpack tokindex
+# tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor), tokc.py, web IDE
 # files, examples, books, wiki, docs, VERSION.
 # NOT included: tok-ide (X11; no macOS port). arm64 caveat: the
 # arm64 tokc binary is compiled from tokc.tok by tokc.py's arm64
@@ -51,7 +51,7 @@ stage="$work/tok-$version-macos-$arch"
 mkdir -p "$stage/bin" "$work/src"
 
 # offset-patched copies of the tool sources (see header)
-for s in pack index digest patch proof brief diag; do
+for s in pack index digest patch proof brief diag janitor; do
   sed -e 's/e + 18, ncopy/e + 20, ncopy/' \
       -e 's/reclen - 18/reclen - 20/' \
       -e 's/stat_field(st, 24, 4)/stat_field(st, 4, 4)/' \
@@ -65,12 +65,12 @@ if grep -l 'stat_field(st, 24, 4)\|stat_field(st, 48, 8)\|e + 18, ncopy\|reclen 
   echo "macOS offset patch did not apply cleanly" >&2; exit 1
 fi
 # ...and macOS offsets present where the walk/stat code lives
-for s in pack index proof brief; do
+for s in pack index proof brief janitor; do
   grep -q 'e + 20, ncopy' "$work/src/$s.tok" && \
   grep -q 'reclen - 20' "$work/src/$s.tok" || {
     echo "macOS dirent patch missing in $s.tok" >&2; exit 1; }
 done
-for s in pack index proof brief patch; do
+for s in pack index proof brief patch janitor; do
   grep -q 'stat_field(st, 4, 4)' "$work/src/$s.tok" && \
   grep -q 'stat_field(st, 96, 8)' "$work/src/$s.tok" || {
     echo "macOS stat patch missing in $s.tok" >&2; exit 1; }
@@ -102,6 +102,7 @@ build_bin "$work/src/patch.tok" tokpatch
 build_bin "$work/src/proof.tok" tokproof
 build_bin "$work/src/brief.tok" tokbrief
 build_bin "$work/src/diag.tok" tokdiag
+build_bin "$work/src/janitor.tok" tokjanitor
 # tok-ide: excluded (X11).
 
 cp tokc.py VERSION SPEC.md README.md LICENSE AGENTS.md llms.txt \
@@ -121,7 +122,7 @@ Verify the tarball against SHA256SUMS from the release page.
   clang hello.s -o hello && ./hello
   ./bin/tokpack . --budget 4000 --query "arena reset"
 
-Included: tokc + all seven tools, tokc.py, web IDE
+Included: tokc + all eight tools, tokc.py, web IDE
 (web-ide/index.html), examples, books. Not included: tok-ide
 (X11). Python 3 runs tokc.py; Xcode command-line tools provide
 clang for assembling --exe output.

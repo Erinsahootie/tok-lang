@@ -12,6 +12,7 @@
 #   tokproof      proof receipts (native, in Tok)
 #   tokbrief      repo brief generator (native, in Tok)
 #   tokdiag       diagnostics (log -> tiny structured JSON)
+#   tokjanitor    context janitor (read-only disk/cache survey)
 #   tok-mcp       MCP server, 10 tools, for other AIs
 #   tok-ide       native IDE written in Tok (X11/XWayland)
 #   web IDE       static files in /usr/share/tok/web-ide
@@ -32,7 +33,7 @@ description: |
   effects in the signature, and assembly you can predict and verify.
   This package installs the whole Tok family: the tokc compiler
   (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest/
-  tokpatch/tokproof/tokbrief/tokdiag (AI tools written in Tok),
+  tokpatch/tokproof/tokbrief/tokdiag/tokjanitor (AI tools written in Tok),
   the tok-mcp MCP server (10 tools), the native Tok IDE (X11) and
   the web IDE as static files, plus
   examples, the language spec and both books (for humans and AI).

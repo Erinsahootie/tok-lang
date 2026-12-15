@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build every Tok release package into dist/ - ONE `tok` package
 # with the whole family: tokc compiler, tokpack/tokindex/tokdigest/
-# tokpatch/tokproof/tokbrief/tokdiag, tok-mcp MCP server
+# tokpatch/tokproof/tokbrief/tokdiag/tokjanitor, tok-mcp MCP server
 # (10 tools),
 # native tok-ide (X11), web IDE static files,
 # examples, spec, books, man page.
@@ -80,12 +80,13 @@ compile "$tools_src/patch.tok" tokpatch
 compile "$tools_src/proof.tok" tokproof
 compile "$tools_src/brief.tok" tokbrief
 compile "$tools_src/diag.tok" tokdiag
+compile "$tools_src/janitor.tok" tokjanitor
 compile "$ide_src/ide.tok" tok-ide --link X11
-for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tok-ide; do
+for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tok-ide; do
   "$work/bin/$b" --selftest >/dev/null || {
     echo "selftest failed: $b" >&2; exit 1; }
 done
-for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tok-ide; do
+for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tok-ide; do
   got=$("$work/bin/$b" --version)
   [ "$got" = "$b $version" ] || {
     echo "version mismatch: $b reports '$got', VERSION is $version" >&2; exit 1; }
@@ -104,7 +105,7 @@ stage_tree() {
   install -m 0755 "$work/bin/tokpack" "$work/bin/tokindex" \
                   "$work/bin/tokdigest" "$work/bin/tokpatch" \
                   "$work/bin/tokproof" "$work/bin/tokbrief" \
-                  "$work/bin/tokdiag" \
+                  "$work/bin/tokdiag" "$work/bin/tokjanitor" \
                   "$work/bin/tok-ide" "$root/bin/"
   install -m 0755 packaging/tok-mcp.sh "$root/bin/tok-mcp"
   # MCP server expects TOK_LANG_DIR/tokc.py + book/Tok-for-AI.md
@@ -115,7 +116,7 @@ stage_tree() {
   cp "$tools_src"/pack.tok "$tools_src"/index.tok \
      "$tools_src"/digest.tok "$tools_src"/patch.tok \
      "$tools_src"/proof.tok "$tools_src"/brief.tok \
-     "$tools_src"/diag.tok \
+     "$tools_src"/diag.tok "$tools_src"/janitor.tok \
      "$root/share/tok/tools/"
   cp "$ide_src/ide.tok" "$root/share/tok/"
   install -m 0644 "$tools_src/mcp/tok_mcp_server.py" \
@@ -129,7 +130,8 @@ stage_tree() {
   cp "$tools_src"/tokpack.md "$tools_src"/tokindex.md \
      "$tools_src"/tokdigest.md "$tools_src"/tokpatch.md \
      "$tools_src"/tokproof.md "$tools_src"/tokbrief.md \
-     "$tools_src"/tokdiag.md \
+     "$tools_src"/tokdiag.md "$tools_src"/tokjanitor.md \
+     "$tools_src"/FOR-AI.md \
      "$root/share/doc/tok/"
   sed "s/@VERSION@/$version/g" packaging/tokc.1 \
     > "$root/share/man/man1/tokc.1"
@@ -166,7 +168,7 @@ done
 rm -f "$work/$src/tok-tools/tokpack" "$work/$src/tok-tools/tokindex" \
       "$work/$src/tok-tools/tokdigest" "$work/$src/tok-tools/tokpatch" \
       "$work/$src/tok-tools/tokproof" "$work/$src/tok-tools/tokbrief" \
-      "$work/$src/tok-tools/tokdiag" \
+      "$work/$src/tok-tools/tokdiag" "$work/$src/tok-tools/tokjanitor" \
       "$work/$src/tok-native-ide/tok-ide" \
       "$work/$src/tok-native-ide/screenshot.png"
 find "$work/$src" -name '__pycache__' -type d -prune -exec rm -rf {} +
@@ -194,7 +196,8 @@ Tok $version - x86-64 Linux binary tarball (whole family)
   bin/tokproof   proof receipts (run a command, get a tiny receipt)
   bin/tokbrief   repo brief generator (llms.txt/AGENTS.md in budget)
   bin/tokdiag    diagnostics (log -> tiny structured JSON)
-  bin/tok-mcp    MCP server exposing the tools to other AIs (10 tools)
+  bin/tokjanitor context janitor (read-only disk/cache survey)
+  bin/tok-mcp    MCP server exposing the tools to other AIs (11 tools)
   bin/tok-ide    native IDE written in Tok (X11/XWayland)
   share/tok/web-ide/index.html   web IDE, open in a browser
 

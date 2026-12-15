@@ -8,9 +8,10 @@
  * a cross-linked .exe importing them from msvcrt.dll would fail to
  * start on real Windows. This shim provides them, with the exact
  * struct layouts the Tok sources read:
- *   struct dirent: d_type at byte 18, d_name at byte 19
- *                  (glibc x86-64 layout; tools memcpy 400 bytes
- *                  starting at d_type, so the buffer is oversized)
+ *   struct dirent: d_reclen (u16) at byte 16, d_type at 18,
+ *                  d_name at 19 (glibc x86-64 layout; tools copy
+ *                  reclen-bounded starting at d_type, so reclen
+ *                  MUST be set or every entry is skipped)
  *   struct stat:   st_mode (u32) at byte 24, st_size (i64) at 48
  *                  (glibc x86-64 layout; buffer zeroed first)
  *
@@ -73,6 +74,8 @@ __declspec(dllimport) BOOL CreateDirectoryA(const char *, void *);
 __declspec(dllimport) BOOL MoveFileExA(const char *, const char *, DWORD);
 __declspec(dllimport) BOOL DeleteFileA(const char *);
 __declspec(dllimport) DWORD GetCurrentDirectoryA(DWORD, char *);
+__declspec(dllimport) DWORD GetEnvironmentVariableA(const char *, char *,
+                                                    DWORD);
 
 /* ---- tiny libc bits the tools import ---- */
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -129,6 +132,9 @@ void *readdir(void *vp) {
     size_t n = shim_strlen(d->data.cFileName);
     if (n > 255) n = 255;
     memcpy(d->dirent + 19, d->data.cFileName, n);
+    unsigned reclen = 19 + (unsigned)n + 1;
+    d->dirent[16] = (unsigned char)(reclen & 0xff);
+    d->dirent[17] = (unsigned char)(reclen >> 8);
     return d->dirent;
 }
 
@@ -188,6 +194,17 @@ int chmod(const char *path, int mode) {
 int access(const char *path, int mode) {
     (void)mode;
     return GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES ? -1 : 0;
+}
+char *getenv(const char *name) {
+    /* tokpack's saved-pack cache looks up HOME (unset on Windows:
+       returns NULL, cache then needs --cache-dir; USERPROFILE is
+       honoured as the HOME equivalent). Static buffer, like libc. */
+    static char buf[4096];
+    DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
+    if (!n && name[0] == 'H' && name[1] == 'O' && name[2] == 'M' &&
+        name[3] == 'E' && !name[4])
+        n = GetEnvironmentVariableA("USERPROFILE", buf, sizeof buf);
+    return (n && n < sizeof buf) ? buf : NULL;
 }
 char *getcwd(char *buf, size_t size) {
     DWORD n = GetCurrentDirectoryA((DWORD)size, buf);

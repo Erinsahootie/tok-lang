@@ -5,7 +5,7 @@
 > (macos-15) with `../build-macos.sh` and smoke-RUNS them there
 > (tokc/tools --version + --selftest, directory walking,
 > compile+run hello) - those runner runs are the real-Mac proof.
-> All seven tools included; tok-ide excluded (X11). Binaries are
+> All eight tools included; tok-ide excluded (X11). Binaries are
 > ad-hoc signed (`codesign -s -`), NOT Developer ID signed or
 > notarised: Gatekeeper quarantine applies to downloads. Still
 > draft: Homebrew formula. arm64 caveat: `tokc.tok` does not

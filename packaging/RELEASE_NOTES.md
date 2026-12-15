@@ -1,4 +1,4 @@
-# Tok v0.2.0 — platforms, language growth, seventh tool
+# Tok v0.2.0 — platforms, language growth, eight AI tools
 
 > New in this release pipeline: a Windows x86-64 zip and macOS
 > x86-64/arm64 tarballs, built and smoke-RUN on GitHub's Windows
@@ -14,7 +14,9 @@ What's new in 0.2.0: Windows x86-64 and macOS x86-64 targets
 (both compilers) and arm64 macOS (`tokc.py` only), modules
 (`use`), error values (`!T`/`ok`/`err`/`?`), f64 floats,
 self-hosted optimiser parity (inlining/peephole/regalloc),
-tokdiag as seventh tool (MCP now 10 tools), native IDE
+tokdiag and tokjanitor as seventh/eighth tools, tokpack
+saved-pack cache (content-hash keyed), FOR-AI.md token-saver
+rules (MCP now 11 tools), native IDE
 undo/selection/clipboard/F12, family versioning from
 `VERSION` (`tokc --version`), and AI providers/presets in both
 IDEs: Google Gemini and DeepSeek join Anthropic/
@@ -44,13 +46,15 @@ Every package below installs all of it:
 - **`tokpack` / `tokindex` / `tokdigest`** — AI context tools
   written in Tok (pack a repo under a token budget, blast radius
   of a symbol, digest a log without dropping a distinct error)
-- **`tokpatch` / `tokproof` / `tokbrief` / `tokdiag`** — AI work
-  tools written in Tok (anchored all-or-nothing patches that
-  refuse on drift, proof receipts tying a test run to its exact
-  tree, repo briefs inside a token budget, logs to tiny JSON)
+- **`tokpatch` / `tokproof` / `tokbrief` / `tokdiag` /
+  `tokjanitor`** — AI work tools written in Tok (anchored
+  all-or-nothing patches that refuse on drift, proof receipts
+  tying a test run to its exact tree, repo briefs inside a
+  token budget, logs to tiny JSON, read-only disk/cache survey;
+  tokpack packs are cached by content hash)
 - **`tok-mcp`** — MCP server exposing the tools and compiler to
-  other AIs (10 tools: tokpack, tokindex, tokdigest, tokpatch,
-  tokproof, tokbrief, tokdiag, tok_compile, tok_run,
+  other AIs (11 tools: tokpack, tokindex, tokdigest, tokpatch,
+  tokproof, tokbrief, tokdiag, tokjanitor, tok_compile, tok_run,
   tok_reference)
 - **`tok-ide`** — native IDE written in Tok (X11/XWayland)
 - **Web IDE** — static files at `/usr/share/tok/web-ide/index.html`
@@ -104,7 +108,7 @@ cd tok-0.2.0-windows-x86_64
 ```
 
 The zip has native `tokc.exe` + tokpack/tokindex/tokdigest/
-tokpatch/tokbrief/tokdiag `.exe`s, `tokc.py`, web IDE, examples
+tokpatch/tokbrief/tokdiag/tokjanitor `.exe`s, `tokc.py`, web IDE, examples
 and books. Not in it: `tokproof` (POSIX process model; Windows
 port pending) and `tok-ide` (X11). Assembling Tok output needs
 clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
@@ -121,7 +125,7 @@ cd tok-0.2.0-macos-arm64
 clang hello.s -o hello && ./hello
 ```
 
-All seven tools are in the macOS tarballs; `tok-ide` (X11) is
+All eight tools are in the macOS tarballs; `tok-ide` (X11) is
 not. The arm64 `tokc` binary cannot itself emit arm64 yet
 (`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
 `--target arm64-macos`).
@@ -149,7 +153,7 @@ tok-ide                # native IDE (needs a display)
 `sudo apt remove tok` / `sudo dnf remove tok` /
 `sudo zypper remove tok` / `sudo pacman -R tok`.
 Binary tarball: remove `tokc tokc-native tokpack tokindex
-tokdigest tokpatch tokproof tokbrief tokdiag tok-ide tok-mcp` from
+tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tok-ide tok-mcp` from
 `$PREFIX/bin` and
 `$PREFIX/share/tok`, `$PREFIX/share/doc/tok`.
 
