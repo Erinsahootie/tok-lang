@@ -1,8 +1,12 @@
-# Tok release: push a v* tag (e.g. v0.1.0) and this workflow
+# Tok release: push a v* tag matching VERSION (e.g. v0.2.0)
+# and this workflow
 # builds the unified `tok` package family (.deb, .rpm, Arch,
-# source + binary tarballs, SHA256SUMS), verifies a real install
-# on Ubuntu, Fedora, openSUSE and Arch, then creates the GitHub
-# Release with all assets attached.
+# source + binary tarballs), a Windows x86-64 zip and macOS
+# x86-64/arm64 tarballs, verifies a real install on Ubuntu,
+# Fedora, openSUSE and Arch and smoke-RUNS the Windows/macOS
+# binaries on windows-latest / macOS runners (first real
+# Windows/Mac proof), then creates the GitHub Release with all
+# assets attached and one SHA256SUMS covering everything.
 # Or run it by hand from the Actions tab (Run workflow): it does
 # the same build + verify, then creates the v<version> tag and
 # Release itself, so no terminal tag push is needed.
@@ -11,12 +15,7 @@ name: release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release (without the v)"
-        required: true
-        default: "0.1.0"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -48,11 +47,13 @@ jobs:
           python3 -m pip install --break-system-packages nfpm
       - name: Build all packages
         working-directory: tok-lang
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          [ "$GITHUB_REF_TYPE" = "tag" ] || version="$INPUT_VERSION"
+          version=$(tr -d ' \t\r\n' < VERSION)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && \
+             [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION $version" >&2
+            exit 1
+          fi
           bash packaging/build-packages.sh "$version"
       - uses: actions/upload-artifact@v4
         with:
@@ -72,7 +73,10 @@ jobs:
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
           tokpack --selftest && tokindex --selftest
-          tokdigest --selftest && tok-ide --selftest
+          tokdigest --selftest && tokpatch --selftest
+          tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokc --version && tokpack --version && tokdiag --version
+          tok-ide --selftest
 
   verify-rpm-fedora:
     needs: build
@@ -86,7 +90,11 @@ jobs:
           dnf install -y clang lld ./dist/tok-*.x86_64.rpm
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
-          tokpack --selftest && tok-ide --selftest
+          tokpack --selftest && tokindex --selftest
+          tokdigest --selftest && tokpatch --selftest
+          tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokc --version && tokpack --version && tokdiag --version
+          tok-ide --selftest
 
   verify-rpm-opensuse:
     needs: build
@@ -97,11 +105,24 @@ jobs:
         with: { name: tok-dist, path: dist }
       - name: Install .rpm on openSUSE and run the family
         run: |
+          # Diagnostics first: a failure here should explain itself.
+          zypper lr || true
+          rpm -qpR ./dist/tok-*.x86_64.rpm || true
+          zypper --non-interactive refresh
+          # clang/lld separately, no recommends: installing them in
+          # the same transaction as the unsigned local rpm made
+          # zypper fail with exit 4 (dependency/conflict) on
+          # Tumbleweed (release run #2). Proper install, no --nodeps.
+          zypper --non-interactive install --no-recommends clang lld
           zypper --non-interactive install --allow-unsigned-rpm \
-            clang lld ./dist/tok-*.x86_64.rpm
+            ./dist/tok-*.x86_64.rpm
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
-          tokpack --selftest && tok-ide --selftest
+          tokpack --selftest && tokindex --selftest
+          tokdigest --selftest && tokpatch --selftest
+          tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokc --version && tokpack --version && tokdiag --version
+          tok-ide --selftest
 
   verify-arch:
     needs: build
@@ -116,10 +137,133 @@ jobs:
           pacman -U --noconfirm ./dist/tok-*-x86_64.pkg.tar.zst
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
-          tokpack --selftest && tok-ide --selftest
+          tokpack --selftest && tokindex --selftest
+          tokdigest --selftest && tokpatch --selftest
+          tokproof --selftest && tokbrief --selftest && tokdiag --selftest
+          tokc --version && tokpack --version && tokdiag --version
+          tok-ide --selftest
+
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tok-lang
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-tools
+          path: tok-tools
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-web-ide
+          path: tok-web-ide
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Ensure LLVM (clang, lld-link, llvm-dlltool)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+          }
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build Windows zip
+        working-directory: tok-lang
+        run: bash packaging/build-windows.sh dist
+      - name: Smoke-run on real Windows (first Windows proof)
+        working-directory: tok-lang
+        run: |
+          set -euxo pipefail
+          version=$(tr -d ' \t\r\n' < VERSION)
+          python -m zipfile -e "dist/tok-$version-windows-x86_64.zip" smoke
+          cd "smoke/tok-$version-windows-x86_64"
+          ./tokc.exe --version | grep -F "$version"
+          for t in tokpack tokindex tokdigest tokpatch tokbrief tokdiag; do
+            ./$t.exe --version
+            ./$t.exe --selftest
+          done
+          # directory walking through the POSIX shim, for real:
+          ./tokpack.exe examples --budget 2000 --query hello | grep -F "files scanned"
+          ./tokindex.exe examples stats | grep -F "symbols:"
+          ./tokbrief.exe examples --budget 500 | grep -F "files"
+          # compile hello with the shipped compiler and RUN it:
+          python tokc.py examples/hello.tok \
+            --target x86_64-windows --exe -o hello
+          ./hello.exe | grep -F "hello from tok"
+          ./tokc.exe examples/fib.tok --target x86_64-windows -o fib.s
+          test -s fib.s
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tok-dist-windows
+          path: tok-lang/dist/tok-*-windows-x86_64.zip
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Intel runner. macos-13 was the old Intel label and is
+          # deprecated/retiring; macos-15-intel is its replacement.
+          # If this label ever stops resolving, fall back to
+          # macos-13 (x86_64) - the arch below is what matters.
+          - { runner: macos-15-intel, arch: x86_64 }
+          - { runner: macos-14, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tok-lang
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-tools
+          path: tok-tools
+      - uses: actions/checkout@v4
+        with:
+          repository: Erinsahootie/tok-web-ide
+          path: tok-web-ide
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Build macOS tarball
+        working-directory: tok-lang
+        run: bash packaging/build-macos.sh ${{ matrix.arch }} dist
+      - name: Smoke-run on a real Mac (first macOS proof)
+        working-directory: tok-lang
+        run: |
+          set -euxo pipefail
+          version=$(tr -d ' \t\r\n' < VERSION)
+          mkdir smoke
+          tar xzf "dist/tok-$version-macos-${{ matrix.arch }}.tar.gz" -C smoke
+          cd "smoke/tok-$version-macos-${{ matrix.arch }}"
+          ./bin/tokc --version | grep -F "$version"
+          for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag; do
+            ./bin/$t --version
+            ./bin/$t --selftest
+          done
+          # directory walking with macOS struct offsets, for real:
+          ./bin/tokpack examples --budget 2000 --query hello | grep -F "files scanned"
+          ./bin/tokindex examples stats | grep -F "symbols:"
+          ./bin/tokbrief examples --budget 500 | grep -F "files"
+          # compile hello with the shipped compiler and RUN it
+          # (asm via tokc.py, assemble+link with system clang -
+          # tokc.py --exe cross-links with ld64.lld, not on a Mac):
+          python3 tokc.py examples/hello.tok \
+            --target ${{ matrix.arch }}-macos -o hello.s
+          clang hello.s -o hello
+          codesign -s - --force hello
+          ./hello | grep -F "hello from tok"
+          ./bin/tokproof --root examples -- ./hello | grep -Fi "exit"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tok-dist-macos-${{ matrix.arch }}
+          path: tok-lang/dist/tok-*-macos-${{ matrix.arch }}.tar.gz
 
   release:
-    needs: [verify-deb, verify-rpm-fedora, verify-rpm-opensuse, verify-arch]
+    needs: [verify-deb, verify-rpm-fedora, verify-rpm-opensuse, verify-arch,
+            build-windows, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,13 +271,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: tok-dist, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: tok-dist-windows, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: tok-dist-macos-x86_64, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: tok-dist-macos-arm64, path: dist }
+      - name: One SHA256SUMS covering every asset
+        run: |
+          cd dist
+          rm -f SHA256SUMS
+          sha256sum tok-* tok_* > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Create GitHub Release with assets
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          version=$(tr -d ' \t\r\n' < VERSION)
           tag="$GITHUB_REF_NAME"
-          [ "$GITHUB_REF_TYPE" = "tag" ] || tag="v$INPUT_VERSION"
+          [ "$GITHUB_REF_TYPE" = "tag" ] || tag="v$version"
+          [ "$tag" = "v$version" ] || {
+            echo "tag $tag does not match VERSION $version" >&2; exit 1; }
           gh release create "$tag" dist/* \
             --target "$GITHUB_SHA" \
             --title "Tok $tag" \
