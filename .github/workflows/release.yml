@@ -46,8 +46,9 @@ jobs:
           path: tok-web-ide
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld libx11-dev python3-pip
+          retry() { for i in 1 2 3; do "$@" && return 0; sleep $((i*10)); done; return 1; }
+          retry sudo apt-get update
+          retry sudo apt-get install -y clang lld libx11-dev python3-pip
           python3 -m pip install --break-system-packages nfpm
       - name: Build all packages
         working-directory: tok-lang
@@ -72,8 +73,9 @@ jobs:
         with: { name: tok-dist, path: dist }
       - name: Install .deb and run the family
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld ./dist/tok_*_amd64.deb
+          retry() { for i in 1 2 3; do "$@" && return 0; sleep $((i*10)); done; return 1; }
+          retry sudo apt-get update
+          retry sudo apt-get install -y clang lld ./dist/tok_*_amd64.deb
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
           tokpack --selftest && tokindex --selftest
@@ -92,7 +94,8 @@ jobs:
         with: { name: tok-dist, path: dist }
       - name: Install .rpm on Fedora and run the family
         run: |
-          dnf install -y clang lld ./dist/tok-*.x86_64.rpm
+          retry() { for i in 1 2 3; do "$@" && return 0; sleep $((i*10)); done; return 1; }
+          retry dnf install -y clang lld ./dist/tok-*.x86_64.rpm
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
           tokpack --selftest && tokindex --selftest
@@ -112,16 +115,31 @@ jobs:
       - name: Install .rpm on openSUSE and run the family
         run: |
           # Diagnostics first: a failure here should explain itself.
+          retry() { for i in 1 2 3; do "$@" && return 0; sleep $((i*10)); done; return 1; }
           zypper lr || true
           rpm -qpR ./dist/tok-*.x86_64.rpm || true
-          zypper --non-interactive refresh
+          # Upstream metadata can flake (run #7: repo-oss invalid,
+          # appdata-icons.tar.gz 404, exit 4 before install; #4-6
+          # passed). Retry refresh, then proceed on cached metadata
+          # if it still fails -- installs below fail honestly if
+          # clang/lld truly cannot be fetched. --no-refresh on
+          # installs avoids a second metadata hit.
+          refreshed=0
+          for i in 1 2 3; do
+            if zypper --non-interactive refresh; then refreshed=1; break; fi
+            echo "zypper refresh attempt $i failed; retrying" >&2
+            sleep $((i*10))
+          done
+          [ "$refreshed" = 1 ] || \
+            echo "WARNING: refresh failed; trying cached metadata" >&2
           # clang/lld separately, no recommends: installing them in
           # the same transaction as the unsigned local rpm made
           # zypper fail with exit 4 (dependency/conflict) on
           # Tumbleweed (release run #2). Proper install, no --nodeps.
-          zypper --non-interactive install --no-recommends clang lld
-          zypper --non-interactive install --allow-unsigned-rpm \
-            ./dist/tok-*.x86_64.rpm
+          retry zypper --non-interactive install --no-refresh \
+            --no-recommends clang lld
+          retry zypper --non-interactive install --no-refresh \
+            --allow-unsigned-rpm ./dist/tok-*.x86_64.rpm
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
           tokpack --selftest && tokindex --selftest
@@ -140,7 +158,8 @@ jobs:
         with: { name: tok-dist, path: dist }
       - name: Install Arch package and run the family
         run: |
-          pacman -Syu --noconfirm clang lld
+          retry() { for i in 1 2 3; do "$@" && return 0; sleep $((i*10)); done; return 1; }
+          retry pacman -Syu --noconfirm clang lld
           pacman -U --noconfirm ./dist/tok-*-x86_64.pkg.tar.zst
           tokc /usr/share/doc/tok/examples/hello.tok \
             --target x86_64 --elf -o /tmp/hello && /tmp/hello.elf
