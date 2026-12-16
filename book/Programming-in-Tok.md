@@ -48,6 +48,7 @@ block into a file and compile it, it will work.
 16. Pitfalls
 17. Exercises (with solutions)
 18. What is not here yet
+19. Embedding Tok in a host program
 Appendix A: Builtins reference
 Appendix B: Grammar summary
 Appendix C: Operator precedence
@@ -2208,6 +2209,53 @@ state of the language, and the direction of travel is written down.
 
 ---
 
+## Chapter 19: Embedding Tok in a host program
+
+`extern fn` lets Tok call C. The reverse — a C or Rust host
+calling Tok — is `export fn` plus the `--lib` flag. This is
+how a Tok library (a JS engine, say) embeds in a bigger
+program as a static library:
+
+```
+counter := 41
+export fn bump() -> i64 { counter += 1; ret counter }
+export fn addf(a:f64, b:i64) -> f64 { ret a + f64(b) }
+export fn sum_bytes(xs:[]u8) -> i64 {
+  s := 0; for x in xs { s += i64(x) } ret s
+}
+```
+
+```
+python3 tokc.py lib.tok --target x86_64 --lib -o lib
+clang -c lib.s -o lib.o
+```
+
+`--lib` emits no entry point and needs no `main`. It emits
+`tok_init` and one C-ABI wrapper per `export fn`, named
+verbatim (leading `_` on macOS). The host declares them as
+ordinary C functions — a slice parameter is two arguments,
+pointer then `long` length:
+
+```c
+long tok_init(void); long bump(void); double addf(double, long);
+long sum_bytes(const unsigned char*, long);
+```
+
+or in Rust, `extern "C" { fn bump() -> i64; }` and friends.
+`tok_init()` runs the global initialisers exactly once and
+is idempotent; every export also auto-initialises on first
+call, so calling `tok_init` first is optional. Globals
+persist across calls (`bump()` above returns 42, 43, ...).
+
+The restrictions mirror `extern fn`: scalar or slice
+parameters, scalar or `void` return; structs/enums by value,
+`!T`, and slice returns are compile errors. Exported code
+runs on the host's stack — give deep recursion a large thread
+stack — and state is global, so calls must be
+single-threaded and there is one Tok library per host binary.
+A trap or `exit(code)` ends the host process. Full contract:
+SPEC §9.
+
 ## Appendix A: Builtins reference
 
 | Builtin | Signature | Needs `!io` | Notes |
@@ -2238,7 +2286,7 @@ typedef   := "struct" name "{" field ("," field)* "}"
            | "enum" name "{" variant ("," variant)* "}"
 field     := name ":" type
 variant   := name ("(" type ")")?
-fn        := "extern"? "fn" name "(" params? ")" ("->" type)? ("!io")? block?
+fn        := ("extern"|"export")? "fn" name "(" params? ")" ("->" type)? ("!io")? block?
 params    := name ":" type ("," name ":" type)*
 type      := "i64" | "i32" | "u8" | "bool" | name | "[]" type
 stmt      := name ":=" expr
@@ -2267,8 +2315,9 @@ arm       := (name ("(" name ")")? | "_") "=>" (expr | block)
 literal   := integer | char | string | "true" | "false"
 ```
 
-Keywords: `fn ret if else for in break continue true false extern struct enum match`
-(`extern` introduces a C function declaration, SPEC §9).
+Keywords: `fn ret if else for in break continue true false extern export struct enum match`
+(`extern` declares a C function; `export` exposes a Tok function to a
+C/Rust host under `--lib`, SPEC §9).
 Identifiers are `[A-Za-z_][A-Za-z0-9_]*`; names beginning `__` are
 reserved for the runtime.
 
@@ -2300,7 +2349,7 @@ them — they cost two tokens and remove all doubt.
 ### Compiler CLI
 
 ```
-python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [-o OUT]
+python3 tokc.py FILE.tok [--target TARGET] [--exe] [--lib] [--no-opt] [-o OUT]
 ```
 
 | Flag | Meaning |
@@ -2311,6 +2360,7 @@ python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [-o OUT]
 | `--target x86_64-macos` | macOS x86-64 Mach-O; both compilers, cross-built only, not run on a real Mac |
 | `--target arm64-macos` | macOS arm64 Mach-O; `tokc.py` only (`tokc.tok` emits no arm64 yet), cross-built only |
 | `--exe` | also assemble and link an executable (`--elf` alias; needs `clang` + `ld.lld` RISC-V, `clang` + `ld` Linux, `clang` + `lld-link` Windows, `clang` + `ld64.lld` macOS) |
+| `--lib` | library assembly for a C/Rust host: no entry point, no `main` required, `tok_init` + `export fn` C-ABI wrappers (SPEC §9); host assembles/links |
 | `--no-opt` | naive reference mapping instead of the optimiser |
 | `-o OUT` | output base name; assembly to `OUT.s`, executable to `OUT.elf` (Linux/RISC-V), `OUT.exe` (Windows), `OUT` (macOS) |
 

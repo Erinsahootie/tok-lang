@@ -27,7 +27,8 @@ Family version **0.2.0**, semantic versioning bumped by stage
 
 - **Language:** structs, enums and exhaustive `match`, modules
   (`use "file.tok"`), error values (`!T`, `ok`/`err`, `?`), `f64`
-  floats, `extern fn` C interop, arena allocation (no GC), and an
+  floats, `extern fn`/`export fn` C interop (`--lib` embeds Tok in a
+  C/Rust host), arena allocation (no GC), and an
   optimiser (inlining, peephole, register allocation) in both
   compilers. `tokc.tok` is self-hosting with a byte-identical
   bootstrap fixpoint.

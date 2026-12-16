@@ -108,7 +108,22 @@ string building via arena buffer (§13).
 > against libSystem (on x86_64-macos the stat/dirent family gets
 > the `$INODE64` symbol suffix, as a C compiler emits; arm64 plain);
 > variadic externs are NOT supported on
-> `arm64-macos` (non-variadic fine). No C callbacks into Tok.
+> `arm64-macos` (non-variadic fine).
+> **Update — `export fn` + `--lib` is implemented** (both
+> compilers, arm64 tokc.py-only; SPEC §9). Emit it when a
+> C/Rust host must call Tok: `export fn bump() -> i64 { ... }`
+> compiled `--lib` = no entry point, no `main` required,
+> `tok_init` + one C-ABI wrapper per export (verbatim symbol,
+> `_` prefix Mach-O). Host may call `tok_init()` first or not:
+> exports auto-initialise globals exactly once, idempotent
+> either way, globals persist across calls. Params scalar or
+> slice (ptr+len two C args), return scalar/`void`; aggregate
+> by value, `!T`, slice return, `export fn main`, duplicate
+> export, export/extern name clash = compile errors.
+> Argument words ≤ register budget (6 x86-64, 8 RISC-V/arm64).
+> Runs on host stack, single-threaded, one Tok lib per binary;
+> traps/`exit` kill the host. Do NOT emit `export` for a
+> normal program that just needs `main`.
 > Also implemented: `addr(x) -> i64`, structs/enums/`match` (§3). Worked
 > example: `ide.tok` in tok-native-ide (a GUI IDE in Tok over Xlib).
 
@@ -116,7 +131,7 @@ string building via arena buffer (§13).
 
 - Comments `//` to end of line. No block comments.
 - Identifiers `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else for in
-  break continue true false extern struct enum match` (`extern fn` C interop IS
+  break continue true false extern export struct enum match` (`extern fn`/`export fn` C interop IS
   implemented — see the note below this list).
   Type/builtin names (`i64 i32 u8 bool print len alloc sub readfile
   writefile nargs arg exit eprint`) are contextual identifiers; defining a
@@ -157,7 +172,7 @@ TypeDecl ::= "struct" IDENT "{" Field { "," Field } [","] "}"
            | "enum" IDENT "{" Variant { "," Variant } [","] "}"
 Field    ::= IDENT ":" Type
 Variant  ::= IDENT [ "(" Type ")" ]
-Fn       ::= [ "extern" ] "fn" IDENT "(" [ Param { "," Param } ] ")"
+Fn       ::= [ "extern" | "export" ] "fn" IDENT "(" [ Param { "," Param } ] ")"
              [ "->" Type ] [ "!io" ] [ Block ]
 Param    ::= IDENT ":" Type
 Type     ::= Scalar | IDENT | "[]" ( Scalar | IDENT )

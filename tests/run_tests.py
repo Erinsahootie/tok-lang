@@ -383,6 +383,23 @@ ERR_CASES = [
  ("variant-no-payload", "enum E{A,B} fn main() !io { e:=E.A(1); print(1)}", "has no payload"),
  ("struct-recursive", "struct P{x:P} fn main() !io { print(1)}", "contains itself by value"),
  ("extern-struct-by-value", "struct P{x:i64} extern fn f(p:P) -> i64 fn main() !io { print(1)}", "extern fn cannot"),
+ ("export-main", "export fn main() -> i64 { ret 0 }",
+  "main cannot be export"),
+ ("export-slice-ret", "export fn f() -> []u8 { ret \"x\" }"
+  " fn main() !io { print(1) }", "cannot return a slice"),
+ ("export-struct-by-value",
+  "struct P{x:i64} export fn f(p:P) -> i64 { ret p.x }"
+  " fn main() !io { print(1) }", "export fn cannot"),
+ ("export-result-ret", "export fn f() -> !i64 { ret ok(1) }"
+  " fn main() !io { print(1) }", "cannot take or return !T"),
+ ("export-tok-init", "export fn tok_init() -> i64 { ret 0 }"
+  " fn main() !io { print(1) }", "tok_init is reserved"),
+ ("export-duplicate",
+  "export fn f() -> i64 { ret 1 } export fn f() -> i64 { ret 2 }"
+  " fn main() !io { print(1) }", "duplicate function f"),
+ ("export-extern-same-name",
+  "extern fn f() -> i64 export fn f() -> i64 { ret 1 }"
+  " fn main() !io { print(1) }", "duplicate function f"),
  ("print-struct", "struct P{x:i64} fn main() !io { p:=P{x:1}; print(p)}", "cannot print P"),
  ("err-try-nonresult", "fn f() -> i64 { ret 1 } fn main() !io { print(f()?) }", "? needs a !T"),
  ("err-try-nonresult-fn", "fn g() -> !i64 { ret ok(1) } fn f() -> i64 { ret g()? } fn main() !io { print(f()) }", "enclosing function"),
@@ -563,6 +580,84 @@ try:
 except Exception as ex:
     check("modules", False, str(ex)[:200])
 
+
+
+# export fn + --lib: C host links the Tok object (x86-64 runs
+# natively; other targets are assembly-shape checked here and
+# assemble-checked in run_platform.py). Auto-init on first
+# export call, tok_init idempotent, globals persist, slice and
+# f64 cross the C ABI, nested extern call stays aligned.
+LIB_SRC = """
+extern fn abs(x:i32) -> i32
+counter := 41
+export fn bump() -> i64 { counter += 1; ret counter }
+export fn addf(a:f64, b:i64) -> f64 { ret a + f64(b) }
+export fn sum_bytes(xs:[]u8) -> i64 {
+  s := 0; for x in xs { s += i64(x) } ret s
+}
+export fn via_c(x:i64) -> i64 { ret i64(abs(i32(x))) }
+export fn narrow(a:u8, b:i32, c:bool) -> i64 {
+  if c { ret i64(a) + i64(b) } ret 0 - 1
+}
+"""
+LIB_HOST = """
+#include <stdio.h>
+long tok_init(void); long bump(void); double addf(double, long);
+long sum_bytes(const unsigned char*, long); long via_c(long);
+long narrow(unsigned char, int, _Bool);
+int main(void) {
+  printf("%ld %ld ", bump(), bump());
+  tok_init(); tok_init();
+  printf("%ld %.1f %ld %ld %ld\\n", bump(), addf(1.5, 40),
+         sum_bytes((const unsigned char*)"abc", 3), via_c(-42),
+         narrow(200, -5, 1));
+  return 0;
+}
+"""
+try:
+    for opt in (True, False):
+        asm = tokc.compile_source(LIB_SRC, "x86_64", opt=opt, lib=True)
+        base = os.path.join(TMP, f"lib-{'opt' if opt else 'noopt'}")
+        open(base + ".s", "w").write(asm)
+        open(base + ".c", "w").write(LIB_HOST)
+        r = subprocess.run(["clang", "-c", base + ".s", "-o", base + ".o"],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        r = subprocess.run(["clang", base + ".c", base + ".o",
+                            "-o", base + ".elf"],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        r = subprocess.run([base + ".elf"], capture_output=True,
+                           text=True, timeout=30)
+        check(f"lib-c-host/{'opt' if opt else 'noopt'}",
+              r.stdout == "42 43 44 41.5 294 42 195\n"
+              and r.returncode == 0,
+              f"got {r.stdout!r} code={r.returncode}")
+        check(f"lib-no-entry/{'opt' if opt else 'noopt'}",
+              "\n_start:" not in asm and "\nmain:" not in asm
+              and ".globl tok_init" in asm and ".globl bump" in asm,
+              "entry point or missing export symbol")
+    # no main needed in --lib; still required without it
+    tokc.compile_source("export fn f() -> i64 { ret 1 }",
+                        "x86_64", lib=True)
+    check("lib-no-main-ok", True)
+    try:
+        tokc.compile_source("export fn f() -> i64 { ret 1 }", "x86_64")
+        check("lib-no-main-err", False, "compiled without --lib")
+    except tokc.Err as ex:
+        check("lib-no-main-err", "no main function" in str(ex), str(ex))
+    # every target: wrappers + tok_init, no entry, macOS underscore
+    for target, sym in (("riscv64", "bump"), ("x86_64-windows", "bump"),
+                        ("x86_64-macos", "_bump"),
+                        ("arm64-macos", "_bump")):
+        asm = tokc.compile_source(LIB_SRC, target, lib=True)
+        check(f"lib-asm/{target}",
+              f".globl {sym}" in asm and "tok_init" in asm
+              and "\n_start:" not in asm and "\ntok_entry:" not in asm
+              and "\n_main:" not in asm,
+              "missing wrapper or entry leaked")
+except Exception as ex:
+    check("lib", False, str(ex)[:200])
 
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)

@@ -20,6 +20,9 @@ Targets (--target NAME, default riscv64):
     tokc.py prog.tok --target arm64-macos --exe    -> prog
         (--elf is kept as an alias of --exe; --link NAME adds a
         library for extern fn programs, repeatable)
+    tokc.py lib.tok --target x86_64 --lib   -> lib.s (no entry
+        point, no main required; `export fn` symbols + tok_init
+        for a C/Rust host to link)
 
 Assembly carries the source line above each block. Design notes
 live in SPEC.md. One readable pass per stage: lex -> parse ->
@@ -31,7 +34,7 @@ VERSION = "0.2.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
-            "true","false","extern","struct","enum","match"}
+            "true","false","extern","export","struct","enum","match"}
 TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","=>"]
 ONE = set("(){}[],:;+-*/%<>=!.?")
 ESC = {"n":"\n","t":"\t","r":"\r","0":"\0","\\":"\\",'"':'"',"'":"'"}
@@ -151,6 +154,8 @@ class Parser:
                 fns.append(("global",t.line,t.val,s.parse_expr()))
             elif t.kind=="kw" and t.val=="extern":
                 fns.append(s.parse_fn(extern=True))
+            elif t.kind=="kw" and t.val=="export":
+                fns.append(s.parse_fn(export=True))
             elif t.kind=="kw" and t.val in ("struct","enum"):
                 fns.append(s.parse_type_decl())
             else:
@@ -191,8 +196,9 @@ class Parser:
         t=s.expect_id()
         return t.val  # scalar or declared struct/enum; checker validates
 
-    def parse_fn(s,extern=False):
+    def parse_fn(s,extern=False,export=False):
         if extern: s.expect("extern")
+        if export: s.expect("export")
         line=s.expect("fn").line
         name=s.expect_id().val
         s.expect("("); params=[]
@@ -213,9 +219,9 @@ class Parser:
             if s.peek_is("{"):
                 raise Err("extern fn has no body",line)
             s.accept(";")
-            return ("fn",line,name,params,ret,io,None)
+            return ("fn",line,name,params,ret,io,None,False)
         body=s.parse_block()
-        return ("fn",line,name,params,ret,io,body)
+        return ("fn",line,name,params,ret,io,body,export)
 
     def parse_block(s):
         s.expect("{"); stmts=[]
@@ -500,7 +506,8 @@ def reg_slots(t,types):
     return 1
 
 class Checker:
-    def __init__(s,fns):
+    def __init__(s,fns,lib=False):
+        s.lib=lib
         s.types=build_types(fns)
         s.fns={}; s.globals=[]; s.global_types={}
         for f in fns:
@@ -523,11 +530,13 @@ class Checker:
             if name in s.types:
                 raise Err(f"{name} is both a function and a type",
                           s.fns[name][1])
-        if "main" not in s.fns: raise Err("no main function")
-        m=s.fns["main"]
-        if m[3]: raise Err("main takes no arguments",m[1])
-        if m[4] not in ("void","i64","i32"):
-            raise Err("main must return void, i64 or i32",m[1])
+        if "main" not in s.fns and not s.lib:
+            raise Err("no main function")
+        if "main" in s.fns:
+            m=s.fns["main"]
+            if m[3]: raise Err("main takes no arguments",m[1])
+            if m[4] not in ("void","i64","i32"):
+                raise Err("main must return void, i64 or i32",m[1])
         for f in s.fns.values():
             for pn,pt in f[3]: s._known(pt,f[1])
             if f[4]!="void": s._known(f[4],f[1])
@@ -544,6 +553,29 @@ class Checker:
                     raise Err("extern fn cannot take or return a "
                               "struct/enum by value; pass addr(p) "
                               "as i64 (C pointer)",f[1])
+            if len(f)>7 and f[7]:  # export fn: extern in reverse
+                if f[2]=="main":
+                    raise Err("main cannot be export",f[1])
+                if f[2]=="tok_init":
+                    raise Err("tok_init is reserved for --lib "
+                              "global initialisation",f[1])
+                if is_slice(f[4]):
+                    raise Err("export fn cannot return a slice "
+                              "(C struct-return ABI differs); "
+                              "return i64 and use addr/a buffer",f[1])
+                if is_result(f[4]) or \
+                   any(is_result(pt) for _,pt in f[3]):
+                    raise Err("export fn cannot take or return "
+                              "!T; return a scalar status and "
+                              "use an out buffer",f[1])
+                if is_agg(f[4],s.types) or \
+                   any(is_agg(pt,s.types) for _,pt in f[3]):
+                    raise Err("export fn cannot take or return a "
+                              "struct/enum by value; pass addr(p) "
+                              "as i64 (C pointer)",f[1])
+            if f[2]=="tok_init" and s.lib:
+                raise Err("tok_init is reserved for --lib "
+                          "global initialisation",f[1])
 
     def run(s):
         # global initialisers run in order, before main; each may use
@@ -1172,7 +1204,9 @@ def make_target(name):
     raise Err(f"unknown target {name}")
 
 class Gen:
-    def __init__(s,fns,target,src_lines,opt=True):
+    def __init__(s,fns,target,src_lines,opt=True,lib=False):
+        s.lib=lib
+        s.exports=[f for f in fns if f[0]=="fn" and len(f)>7 and f[7]]
         s.opt=opt; s.proven=[]
         s.types=build_types(fns)
         s.fns={f[2]:f for f in fns if f[0]=="fn"}
@@ -1641,7 +1675,12 @@ class Gen:
         # entry is tok_entry and the runtime parses the command
         # line itself. Bare-metal RISC-V: _start, extern symbols
         # are the linker's problem (honestly).
-        if t.os=="macos":
+        if s.lib:
+            # library: no entry point; the host owns main/_start
+            # and calls tok_init / the export wrappers below
+            t.comment("library (--lib): no entry point; host "
+                      "calls tok_init and export fn symbols")
+        elif t.os=="macos":
             t.e(".globl _main")
         elif t.os=="windows":
             t.e(".globl tok_entry")
@@ -1649,6 +1688,10 @@ class Gen:
             t.e(".globl main")
         else:
             t.e(".globl _start")
+        if s.lib or s.exports:
+            t.e(f".globl {t.csym('tok_init')}")
+            for f in s.exports:
+                t.e(f".globl {t.csym(f[2])}")
         s.env={}
         for g in s.globals:
             ty=s.type_of(g[3],s.env)
@@ -1656,9 +1699,12 @@ class Gen:
             s.env=dict(s.global_types)
         init_body=[("assign",g[1],("var",g[1],g[2]),"=",g[3])
                    for g in s.globals]
-        s.gen_fn(("fn",1,"__init_globals",[],"void",True,init_body))
+        s.gen_fn(("fn",1,"__init_globals",[],"void",True,init_body,False))
         for f in s.fns.values():
             if f[6] is not None: s.gen_fn(f)
+        if s.lib or s.exports:
+            s.gen_tok_init()
+            for f in s.exports: s.gen_export(f)
         s.runtime()
         # data
         t.e(rodata)
@@ -1690,31 +1736,46 @@ class Gen:
             t.e(al8); t.e(f"__g_{g[2]}: .skip {gsize}")
         t.e("__arena: .skip 67108864")  # 64 MiB bump arena
         t.e("__arena_end:")
-        t.e("__stack: .skip 16777216")  # 16 MiB stack
-        t.e("__stack_top:")
+        if not s.lib:
+            # library code runs on the host's stack; the 16 MiB
+            # Tok stack is only for the entry point to switch to
+            t.e("__stack: .skip 16777216")  # 16 MiB stack
+            t.e("__stack_top:")
         if t.os=="windows":
             # command-line copy + parsed argv pointers (runtime)
             t.e("__cmdline_buf: .skip 32768")
             t.e("__argv_buf: .skip 8192")
         t.e(data)
         t.e(al8)
+        if s.lib or s.exports:
+            t.e("__tok_inited: .quad 0")
         t.e("__arena_ptr: .quad __arena")
         t.e("__out_fd: .quad 1")
         t.e("__argc: .quad 0")
         t.e("__argv: .quad 0")
         if t.arch=="x86" and t.os in ("linux","macos"):
             t.e("__ext_saved_rsp: .quad 0")
-        if t.arch=="x86" and t.os=="linux" and s.has_extern:
+        if t.arch=="x86" and t.os=="linux" and \
+           (s.has_extern or s.lib or s.exports):
             t.e('.section .note.GNU-stack,"",@progbits')
         lines=peephole(t.out,t.arch) if s.opt else t.out
         return "\n".join(lines)+"\n"
 
+    def fn_label(s,name):
+        # export fns: the C symbol is the wrapper, so the Tok
+        # body gets a reserved internal label
+        f=s.fns.get(name)
+        if name=="main": return "tok_main"
+        if f is not None and len(f)>7 and f[7]:
+            return "__tok_export_"+name
+        return name
+
     def gen_fn(s,fn):
-        t=s.t; _,line,name,params,ret,io,body=fn
+        t=s.t; _,line,name,params,ret,io,body=fn[:7]
         frame=s.layout(fn); s._ret=ret; s._frame=frame
         s.env={**s.global_types,**dict(params)}; s.scopes=[dict(s.param_slots)]
         s.src_comment(line)
-        t.label(name if name!="main" else "tok_main")
+        t.label(s.fn_label(name))
         if t.arch=="riscv":
             t.e(f"  addi sp, sp, -{frame+16}")
             t.e(f"  sd ra, {frame+8}(sp)"); t.e(f"  sd s0, {frame}(sp)")
@@ -1807,6 +1868,154 @@ class Gen:
                 t.e(f"  mov {r}, [rbp{s.save_slots[r]:+d}]")
             t.e("  mov rsp, rbp")
             t.e("  pop rbp")
+
+    # ------------------------------------------------ export / --lib
+    # `export fn` is `extern fn` in reverse: a C-ABI wrapper symbol
+    # (verbatim name; leading _ on Mach-O) that auto-initialises
+    # globals once, shuffles C arguments into Tok's internal
+    # register convention, calls the Tok function, and returns a
+    # scalar in rax/xmm0 (a0/fa0, x0/d0). Code runs on the host's
+    # stack: Tok frames save every callee-saved register they use,
+    # and extern-call sequences align rsp themselves, so no stack
+    # switch is needed (or wanted: host callbacks may re-enter).
+    # Argument words are bounded by the internal register budget
+    # (6 x86-64, 8 RISC-V/arm64), so on SysV/lp64d/AAPCS64 every
+    # argument arrives in a register; Win64 positions 4-5 arrive
+    # on the stack and are read from there.
+    def gen_tok_init(s):
+        t=s.t
+        t.comment("tok_init: run global initialisers exactly "
+                  "once (idempotent; exports auto-call it)")
+        t.label(t.csym("tok_init"))
+        if t.arch=="riscv":
+            t.e("  la t0, __tok_inited"); t.e("  ld t1, 0(t0)")
+            t.e("  bnez t1, .Ltok_init_done")
+            t.e("  li t1, 1"); t.e("  sd t1, 0(t0)")
+            # bare metal: enable the FPU like _start does
+            t.e("  li t0, 0x6000"); t.e("  csrs mstatus, t0")
+            t.e("  addi sp, sp, -16"); t.e("  sd ra, 8(sp)")
+            t.e("  call __init_globals")
+            t.e("  ld ra, 8(sp)"); t.e("  addi sp, sp, 16")
+            t.label(".Ltok_init_done")
+            t.e("  li a0, 0"); t.e("  ret")
+        elif t.arch=="arm64":
+            t.e("  adrp x16, __tok_inited@PAGE")
+            t.e("  add x16, x16, __tok_inited@PAGEOFF")
+            t.e("  ldr x17, [x16]"); t.e("  cbnz x17, .Ltok_init_done")
+            t.e("  mov x17, #1"); t.e("  str x17, [x16]")
+            t.e("  str x30, [sp, #-16]!")
+            t.e("  bl __init_globals")
+            t.e("  ldr x30, [sp], #16")
+            t.label(".Ltok_init_done")
+            t.e("  mov x0, #0"); t.e("  ret")
+        else:
+            t.e("  cmp qword ptr [rip+__tok_inited], 0")
+            t.e("  jne .Ltok_init_done")
+            t.e("  mov qword ptr [rip+__tok_inited], 1")
+            t.e("  push rbp"); t.e("  mov rbp, rsp")
+            t.e("  and rsp, -16")
+            if t.os=="windows": t.e("  sub rsp, 32")
+            t.e("  call __init_globals")
+            t.e("  mov rsp, rbp"); t.e("  pop rbp")
+            t.label(".Ltok_init_done")
+            t.e("  xor eax, eax"); t.e("  ret")
+
+    def gen_export(s,f):
+        t=s.t; _,line,name,params,ret,io,body=f[:7]
+        words=[w for pn,pt in params
+               for w in (["i64","i64"] if is_slice(pt) else [pt])]
+        s.src_comment(line)
+        t.comment(f"export fn {name}: C ABI wrapper")
+        t.label(t.csym(name))
+        if t.arch=="x86" and t.os=="windows":
+            winregs=["rcx","rdx","r8","r9"]
+            t.e("  push rbp"); t.e("  mov rbp, rsp")
+            t.e("  sub rsp, 64")
+            for i in range(4):
+                t.e(f"  mov [rbp{-8*(i+1):+d}], {winregs[i]}")
+                t.e(f"  movsd [rbp{-8*(i+5):+d}], xmm{i}")
+            t.e("  call tok_init")
+            for i,w in enumerate(words):
+                dst=t.argregs[i]
+                if i<4:
+                    src=f"[rbp{-8*(i+5):+d}]" if w=="f64" \
+                        else f"[rbp{-8*(i+1):+d}]"
+                else:
+                    # Win64 stack args: [rsp+40..] at entry,
+                    # rbp is 8 below entry rsp
+                    src=f"[rbp+{48+(i-4)*8}]"
+                t.e(f"  mov {dst}, {src}")
+                s._wrap_export_arg(dst,w)
+            t.e(f"  call {s.fn_label(name)}")
+            if ret=="f64": t.e("  movq xmm0, rax")
+            t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  ret")
+        elif t.arch=="x86":
+            t.e("  push rbp"); t.e("  mov rbp, rsp")
+            t.e("  sub rsp, 112")
+            for i,r in enumerate(t.argregs):
+                t.e(f"  mov [rbp{-8*(i+1):+d}], {r}")
+            for i in range(8):
+                t.e(f"  movsd [rbp{-8*(i+7):+d}], xmm{i}")
+            t.e(f"  call {t.csym('tok_init')}")
+            ii=fi=0
+            for i,w in enumerate(words):
+                dst=t.argregs[i]
+                if w=="f64":
+                    t.e(f"  mov {dst}, [rbp{-8*(fi+7):+d}]"); fi+=1
+                else:
+                    t.e(f"  mov {dst}, [rbp{-8*(ii+1):+d}]"); ii+=1
+                s._wrap_export_arg(dst,w)
+            t.e(f"  call {s.fn_label(name)}")
+            if ret=="f64": t.e("  movq xmm0, rax")
+            t.e("  mov rsp, rbp"); t.e("  pop rbp"); t.e("  ret")
+        elif t.arch=="arm64":
+            t.e("  stp x29, x30, [sp, #-176]!")
+            t.e("  mov x29, sp")
+            for i in range(8):
+                t.e(f"  str x{i}, [sp, #{16+i*8}]")
+                t.e(f"  str d{i}, [sp, #{80+i*8}]")
+            t.e(f"  bl {t.csym('tok_init')}")
+            ii=fi=0
+            for i,w in enumerate(words):
+                if w=="f64":
+                    t.e(f"  ldr x{i}, [sp, #{80+fi*8}]"); fi+=1
+                else:
+                    t.e(f"  ldr x{i}, [sp, #{16+ii*8}]"); ii+=1
+                s._wrap_export_arg(f"x{i}",w)
+            t.e(f"  bl {s.fn_label(name)}")
+            if ret=="f64": t.e("  fmov d0, x0")
+            t.e("  ldp x29, x30, [sp], #176"); t.e("  ret")
+        else:  # riscv64 lp64d
+            t.e("  addi sp, sp, -176"); t.e("  sd ra, 168(sp)")
+            for i in range(8):
+                t.e(f"  sd a{i}, {i*8}(sp)")
+                t.e(f"  fsd fa{i}, {64+i*8}(sp)")
+            t.e("  call tok_init")
+            ii=fi=0
+            for i,w in enumerate(words):
+                if w=="f64":
+                    t.e(f"  ld a{i}, {64+fi*8}(sp)"); fi+=1
+                else:
+                    t.e(f"  ld a{i}, {ii*8}(sp)"); ii+=1
+                s._wrap_export_arg(f"a{i}",w)
+            t.e(f"  call {s.fn_label(name)}")
+            if ret=="f64": t.e("  fmv.d.x fa0, a0")
+            t.e("  ld ra, 168(sp)"); t.e("  addi sp, sp, 176")
+            t.e("  ret")
+
+    def _wrap_export_arg(s,reg,ty):
+        # C leaves narrow arguments in the low bits only; restore
+        # Tok's sign/zero-extended invariant (as extern returns do)
+        t=s.t
+        if ty=="i32":
+            if t.arch=="riscv": t.e(f"  sext.w {reg}, {reg}")
+            elif t.arch=="arm64": t.e(f"  sxtw {reg}, w{reg[1:]}")
+            else: t.e(f"  movsxd {reg}, {reg.replace('r','e',1) if reg[1].isdigit()==False else reg+'d'}")
+        elif ty in ("u8","bool"):
+            mask=255 if ty=="u8" else 1
+            if t.arch=="riscv": t.e(f"  andi {reg}, {reg}, {mask}")
+            elif t.arch=="arm64": t.e(f"  and {reg}, {reg}, #{mask}")
+            else: t.e(f"  and {reg}, {mask}")
 
     def lookup_slot(s,name):
         for sc in reversed(s.scopes):
@@ -2244,7 +2453,7 @@ class Gen:
                 for i in range(len(regs)-1,-1,-1):
                     t.pop(t.argregs[i])
                 s.teardown(s._frame)
-                t.jmp(e[2] if e[2]!="main" else "tok_main")
+                t.jmp(s.fn_label(e[2]))
                 return
             if e is not None:
                 s.expr(e,s.cur_ret())
@@ -3506,7 +3715,7 @@ class Gen:
                     if is_slice(pt): t.push2(); nregs+=1
             for i in range(nregs-1,-1,-1):
                 t.pop(t.argregs[i])
-            s.call(name if name!="main" else "tok_main")
+            s.call(s.fn_label(name))
             if is_agg(f[4],s.types):
                 if s.esize(f[4])<=16:
                     # materialise pair into arena storage
@@ -3641,7 +3850,8 @@ class Gen:
     def runtime_riscv(s):
         t=s.t
         t.comment("runtime: _start, UART print, arena, traps")
-        t.label("_start")
+        if not s.lib:
+            t.label("_start")
         # enable the FPU (mstatus.FS=Initial) so f64 code runs
         # on bare metal; harmless when no float is used
         t.e("  li t0, 0x6000"); t.e("  csrs mstatus, t0")
@@ -3719,7 +3929,10 @@ class Gen:
 
     def runtime_x86(s):
         t=s.t
-        if s.has_extern:
+        if s.lib:
+            t.comment("runtime: library (no entry; host calls "
+                      "tok_init/exports), write print, arena, traps")
+        elif s.has_extern:
             t.comment("runtime: C entry main (extern fn present; "
                       "link with libc, e.g. clang prog.o -lX11)")
             t.label("main")
@@ -3881,15 +4094,16 @@ class Gen:
     def runtime_x86_macos(s):
         t=s.t; text,rodata,bss,data=s.sections()
         t.comment("runtime: _main, libSystem write/stdio, arena, traps")
-        t.label("_main")
-        t.e("  movsxd rax, edi"); t.e("  mov [rip+__argc], rax")
-        t.e("  mov [rip+__argv], rsi")
-        t.e("  mov [rip+__ext_saved_rsp], rsp")
-        t.e("  lea rsp, [rip+__stack_top]")
-        t.e("  call __init_globals")
-        t.e("  call tok_main")
-        t.e("  mov rsp, [rip+__ext_saved_rsp]")
-        t.e("  ret")
+        if not s.lib:
+            t.label("_main")
+            t.e("  movsxd rax, edi"); t.e("  mov [rip+__argc], rax")
+            t.e("  mov [rip+__argv], rsi")
+            t.e("  mov [rip+__ext_saved_rsp], rsp")
+            t.e("  lea rsp, [rip+__stack_top]")
+            t.e("  call __init_globals")
+            t.e("  call tok_main")
+            t.e("  mov rsp, [rip+__ext_saved_rsp]")
+            t.e("  ret")
         # __print_str(rax=ptr, rdx=len) via write(fd,ptr,len)
         t.label("__print_str")
         t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
@@ -4051,14 +4265,15 @@ class Gen:
         t=s.t
         t.comment("runtime: tok_entry (no CRT), Win32 console/file "
                   "I/O, arena, traps")
-        t.label("tok_entry")
-        t.e("  lea rsp, [rip+__stack_top]")
-        t.e("  call __win_init")
-        t.e("  call __init_globals")
-        t.e("  call tok_main")
-        t.e("  mov rcx, rax")
-        t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
-        t.e("  sub rsp, 32"); t.e("  call ExitProcess")
+        if not s.lib:
+            t.label("tok_entry")
+            t.e("  lea rsp, [rip+__stack_top]")
+            t.e("  call __win_init")
+            t.e("  call __init_globals")
+            t.e("  call tok_main")
+            t.e("  mov rcx, rax")
+            t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
+            t.e("  sub rsp, 32"); t.e("  call ExitProcess")
         # __win_init: parse GetCommandLineA into __argc/__argv.
         # Simple rules, stated plainly: split on space/tab, double
         # quotes group (and are stripped), backslash is literal.
@@ -4247,17 +4462,17 @@ class Gen:
     def runtime_arm64(s):
         t=s.t; text,rodata,bss,data=s.sections()
         t.comment("runtime: _main, libSystem write/stdio, arena, traps")
-        t.label("_main")
-        t.e("  adrp x2, __argc@PAGE"); t.e("  add x2, x2, __argc@PAGEOFF")
-        t.e("  str x0, [x2]")
-        t.e("  adrp x2, __argv@PAGE"); t.e("  add x2, x2, __argv@PAGEOFF")
-        t.e("  str x1, [x2]")
-        t.e("  mov x28, sp")  # saved for return to libSystem
-        t.e("  adrp x2, __stack_top@PAGE")
-        t.e("  add x2, x2, __stack_top@PAGEOFF"); t.e("  mov sp, x2")
-        t.e("  bl __init_globals")
-        t.e("  bl tok_main")
-        t.e("  mov sp, x28"); t.e("  ret")
+        if not s.lib:
+            t.label("_main")
+            t.e("  str x0, [x2]")
+            t.e("  adrp x2, __argv@PAGE"); t.e("  add x2, x2, __argv@PAGEOFF")
+            t.e("  str x1, [x2]")
+            t.e("  mov x28, sp")  # saved for return to libSystem
+            t.e("  adrp x2, __stack_top@PAGE")
+            t.e("  add x2, x2, __stack_top@PAGEOFF"); t.e("  mov sp, x2")
+            t.e("  bl __init_globals")
+            t.e("  bl tok_main")
+            t.e("  mov sp, x28"); t.e("  ret")
         # __print_str(x0=ptr, x1=len) via write(fd,ptr,len)
         t.label("__print_str")
         t.e("  str x30, [sp, #-16]!")
@@ -4534,13 +4749,13 @@ fn __tok_f64(x:f64, err:bool) !io {
 def _needs_float_prelude(src):
     return re.search(r"\bf64\b|\d\.\d|\d[eE][+-]?\d",src) is not None
 
-def compile_source(src,target_name,opt=True,base_dir="."):
+def compile_source(src,target_name,opt=True,base_dir=".",lib=False):
     src=expand_uses(src,base_dir)
     if _needs_float_prelude(src):
         src=src.rstrip()+"\n"+FLOAT_PRELUDE
     lines=src.splitlines()
     fns=Parser(lex(src),lines).parse_program()
-    Checker(fns).run()
+    Checker(fns,lib=lib).run()
     # argument-register budget differs per target; check BEFORE
     # optimisation so inlining/dead-function elimination cannot
     # make an over-budget function compile in one mode only
@@ -4559,7 +4774,7 @@ def compile_source(src,target_name,opt=True,base_dir="."):
             raise Err(f"{f[2]} needs {n} argument registers; "
                       f"{target_name} subset allows {limit}",f[1])
     if opt: fns=optimise(fns)
-    return Gen(fns,tgt,lines,opt=opt).generate()
+    return Gen(fns,tgt,lines,opt=opt,lib=lib).generate()
 
 def _tool(name):
     import shutil, glob
@@ -4664,6 +4879,7 @@ def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
 
 def main(argv):
     args=[]; target="riscv64"; exe=False; out=None; opt=True; libs=[]
+    lib=False
     i=1
     while i<len(argv):
         a=argv[i]
@@ -4676,18 +4892,23 @@ def main(argv):
             target=argv[i+1]; i+=2; continue
         if a in ("--exe","--elf"): exe=True
         elif a=="--no-opt": opt=False
+        elif a=="--lib": lib=True
         elif a=="-o": out=argv[i+1]; i+=1
         elif a=="--link": libs.append(argv[i+1]); i+=1
         elif a.startswith("-"):
             print(f"tokc: unknown option {a}",file=sys.stderr); return 2
         else: args.append(a)
         i+=1
+    if lib and exe:
+        print("tokc: --lib and --exe are mutually exclusive "
+              "(--lib emits assembly for a host to link)",
+              file=sys.stderr); return 2
     if len(args)!=1 or target not in TARGETS:
         print(__doc__); return 2
     src_path=args[0]
     src=open(src_path).read()
     try:
-        asm=compile_source(src,target,opt=opt,
+        asm=compile_source(src,target,opt=opt,lib=lib,
                            base_dir=os.path.dirname(src_path) or ".")
     except Err as ex:
         print(f"tokc: {src_path}: {ex}",file=sys.stderr); return 1
@@ -4908,9 +5129,14 @@ def optimise(fns):
 
     fns=[(f[0],f[1],f[2],expr(f[3])) if f[0]=="global" else
          f if f[0] in ("struct","enum") or f[6] is None else
-         (f[0],f[1],f[2],f[3],f[4],f[5],stmts(f[6])) for f in fns]
-    # dead-function elimination: keep only what main reaches
-    reach={"main"}; work=["main"]
+         (f[0],f[1],f[2],f[3],f[4],f[5],stmts(f[6]),
+          len(f)>7 and f[7]) for f in fns]
+    # dead-function elimination: keep only what main and the
+    # export wrappers reach (exports are roots: the host calls
+    # them, no Tok call site needs to exist)
+    reach={f[2] for f in fns if f[0]=="fn" and
+           (f[2]=="main" or (len(f)>7 and f[7]))}
+    work=list(reach)
     by={f[2]:f for f in fns if f[0]=="fn"}
     def calls_in(x,acc):
         if isinstance(x,tuple):

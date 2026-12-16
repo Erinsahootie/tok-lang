@@ -155,6 +155,13 @@ ERR_CASES = [
     ("struct-missing-field",
      "struct P{x:i64,y:i64} fn main() !io { p:=P{x:1}; print(p.x)}",
      "missing field"),
+    ("export-main", "export fn main() -> i64 { ret 0 }",
+     "main cannot be export"),
+    ("export-slice-ret", "export fn f() -> []u8 { ret \"x\" }"
+     " fn main() !io { print(1) }", "cannot return a slice"),
+    ("export-duplicate",
+     "export fn f() -> i64 { ret 1 } export fn f() -> i64 { ret 2 }"
+     " fn main() !io { print(1) }", "duplicate"),
     ("quirk-params7-x86",
      "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) -> i64"
      " { ret a } fn main() !io { print(1) }",
@@ -289,6 +296,58 @@ r = run([b_elf, bad_ext, "--target", "x86_64", "-o", bad_ext + ".s"])
 check("err/extern-slice-ret",
       r.returncode != 0 and "cannot return a slice" in r.stderr,
       f"code={r.returncode} stderr={r.stderr!r}")
+
+
+# ---- B compiles an export fn library (--lib): C host links and
+# runs it (x86-64 native); RISC-V/Windows/macOS assembly shape
+lib_src = os.path.join(TMP, "lib.tok")
+open(lib_src, "w").write(
+    "counter := 41\n"
+    "export fn bump() -> i64 { counter += 1; ret counter }\n"
+    "export fn addf(a:f64, b:i64) -> f64 { ret a + f64(b) }\n"
+    "export fn sum_bytes(xs:[]u8) -> i64 {\n"
+    "  s := 0; for x in xs { s += i64(x) } ret s }\n")
+host_c = os.path.join(TMP, "lib-host.c")
+open(host_c, "w").write(
+    "#include <stdio.h>\n"
+    "long tok_init(void); long bump(void);"
+    " double addf(double, long);\n"
+    "long sum_bytes(const unsigned char*, long);\n"
+    "int main(void) { printf(\"%ld %ld \", bump(), bump());\n"
+    "  tok_init(); tok_init();\n"
+    "  printf(\"%ld %.1f %ld\\n\", bump(), addf(1.5, 40),\n"
+    "         sum_bytes((const unsigned char*)\"abc\", 3));\n"
+    "  return 0; }\n")
+for opt in (True, False):
+    asm = os.path.join(TMP, f"lib-{opt}.s")
+    cmd = [b_elf, lib_src, "--target", "x86_64", "--lib", "-o", asm]
+    if not opt: cmd.append("--no-opt")
+    r = run(cmd)
+    ok = r.returncode == 0
+    out = ""
+    if ok:
+        text = open(asm).read()
+        ok = (".globl tok_init" in text and ".globl bump" in text
+              and "\n_start:" not in text and "\nmain:" not in text)
+    if ok:
+        run(["clang", "-c", asm, "-o", asm + ".o"])
+        rr = run(["clang", host_c, asm + ".o", "-o", asm + ".elf"])
+        ok = rr.returncode == 0
+        if ok:
+            rr = run([asm + ".elf"])
+            out, ok = rr.stdout, rr.returncode == 0
+    check(f"lib-c-host/x86_64/{'opt' if opt else 'noopt'}",
+          ok and out == "42 43 44 41.5 294\n", f"got {out!r}")
+for target, sym in (("riscv64", "bump"), ("x86_64-windows", "bump"),
+                    ("x86_64-macos", "_bump")):
+    asm = os.path.join(TMP, f"lib-{target}.s")
+    r = run([b_elf, lib_src, "--target", target, "--lib", "-o", asm])
+    text = open(asm).read() if r.returncode == 0 else ""
+    check(f"lib-asm/{target}",
+          r.returncode == 0 and f".globl {sym}" in text
+          and "tok_init" in text and "\n_start:" not in text
+          and "\ntok_entry:" not in text and "\n_main:" not in text,
+          r.stderr)
 
 # ---- size comparison (the token-budget proof)
 def stats(path):

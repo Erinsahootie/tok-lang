@@ -72,8 +72,18 @@ written in Tok this way. On Windows, externs use the Win64 ABI
 (`rcx, rdx, r8, r9`, shadow space, stack arguments) and cross-link
 stubs assume `kernel32.dll`/`msvcrt.dll`; on macOS they resolve
 against libSystem — except variadic externs (e.g. `printf` with
-extra args), which are not supported on `arm64-macos`. C calling
-back into Tok is not supported yet.
+extra args), which are not supported on `arm64-macos`.
+
+## Can C (or Rust) call Tok?
+
+Yes — `export fn` + `--lib` (both compilers, SPEC §9): mark
+functions `export fn`, compile `--lib` for library assembly
+with no entry point and no `main` required, and link the
+object into the host. `tok_init()` runs global initialisers
+exactly once (idempotent; exports also auto-initialise on
+first call), globals persist across calls, and the ABI
+mirrors `extern fn` (scalars, slices as pointer+length,
+scalar/`void` return).
 
 ## Does Tok run on Windows / macOS?
 

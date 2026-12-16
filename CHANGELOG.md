@@ -10,6 +10,26 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- `export fn` + `--lib` in both compilers (arm64-macos
+  tokc.py-only, as usual): Tok as a static library for a
+  C/Rust host. `--lib` emits no entry point and requires no
+  `main`; it emits `tok_init` (global initialisers exactly
+  once, idempotent) plus one C-ABI wrapper per `export fn`
+  (verbatim symbol, `_` prefix on Mach-O). Exports
+  auto-initialise on first call; globals persist across
+  calls; code runs on the host's stack, single-threaded, one
+  Tok library per binary. ABI mirrors `extern fn`: scalar or
+  slice (ptr+len) parameters, scalar/`void` return; aggregate
+  by value, `!T`, slice return, `export fn main`, duplicate
+  exports and export/extern name clashes are compile errors.
+  Motivating case: embedding tok-js in Pluto. SPEC §9.
+  Proven by running: C and Rust hosts on x86-64 Linux
+  (auto-init, idempotent tok_init, persistent globals,
+  f64/slice/narrow args, nested extern call), both compilers;
+  RISC-V/Windows/macOS/arm64 library objects cross-assembled
+  only, not executed. Language 289/0, self-host 83/0 fixpoint
+  byte-identical, differential 271/0, platform 69/0.
+
 - Vectorisation in both compilers (optimised, x86-64 SSE2
   2-lane): proven `0..len(x)` elementwise map/fill/copy
   ([]i64/[]f64, f64 scaled map with separate mul/add, no FMA)

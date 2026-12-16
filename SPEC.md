@@ -104,7 +104,7 @@ ABI (§9), not via growing the language.
 
 - Comments: `//` to end of line. No block comments (one way).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else
-  for in break continue true false extern struct enum match`.
+  for in break continue true false extern export struct enum match`.
 - Integer literals: decimal or `0x` hex, `_` separators allowed.
   A literal is *untyped* until context gives it a type; it must fit
   that type or compilation fails.
@@ -511,8 +511,7 @@ Rules of the subset:
   structs with the same fields and passed by `addr()`, or byte
   buffers (`alloc(u8, n)`) read/written at their ABI offsets. This is visibly unsafe
   territory: a wrong declaration is a wrong call, exactly as
-  in C. There is no callback support (C calling back into Tok)
-  in the subset.
+  in C. C calling into Tok is `export fn` + `--lib`, below.
 - `!io` is the declarer's choice: an `!io` extern propagates
   the effect to callers like any `!io` function; a pure
   declaration (e.g. `abs`) may be called from pure code. The
@@ -538,6 +537,76 @@ can reorder. Declare `fflush` and call it, or pick one side.
 This is how Tok gets C's fifty years of libraries without
 importing C's language — the native IDE ([tok-native-ide](https://github.com/Erinsahootie/tok-native-ide)) is
 written in Tok against Xlib this way.
+
+### Exporting to a host: `export fn` and `--lib`
+
+`export fn` is `extern fn` in reverse: a Tok function with a
+C-ABI wrapper symbol a C/Rust host can call.
+
+```
+counter := 41
+export fn bump() -> i64 { counter += 1; ret counter }
+export fn addf(a:f64, b:i64) -> f64 { ret a + f64(b) }
+export fn sum_bytes(xs:[]u8) -> i64 {
+  s := 0; for x in xs { s += i64(x) } ret s
+}
+```
+
+Compile with `--lib` (both compilers; `arm64-macos` is
+`tokc.py`-only as usual):
+
+```
+python3 tokc.py lib.tok --target x86_64 --lib -o lib
+clang -c lib.s -o lib.o        # host assembles/archives/links
+```
+
+`--lib` emits **no entry point** (no `_start`/`main`/
+`tok_entry`/`_main`) and requires **no `main`** (a `main`, if
+present, is an ordinary internal function; `export fn main`
+is a compile error). It emits `tok_init` plus one wrapper per
+`export fn`. The exported symbol is the function name verbatim
+(leading `_` on Mach-O, per platform convention).
+
+**Initialisation.** `tok_init() -> i64` (returns 0) runs the
+global initialisers exactly once and is idempotent. Every
+export wrapper also auto-initialises on first call, so the
+host may call `tok_init` first or not — either way globals
+initialise once and persist across calls. (The guard is set
+before initialisers run, so an export called re-entrantly
+*during* global initialisation does not re-initialise; it
+would see partially initialised globals — do not do that.)
+
+**ABI.** The mirror of `extern fn`: parameters are scalars
+(`i64`/`i32`/`u8`/`bool`/`f64`) or slices (`[]T` crosses as
+two C arguments, `const T*` + `long` length); the return is
+scalar or `void`. Structs/enums by value, `!T`, and slice
+returns are compile errors (return a scalar status and use an
+out buffer). Narrow arguments (`i32`/`u8`/`bool`) are
+re-extended from the low bits C provides. Argument *words*
+(slice = 2) are bounded by the internal register budget —
+6 on x86-64, 8 on RISC-V/arm64 — so on SysV/lp64d/AAPCS64
+every argument arrives in a register (f64 in `xmm`/`fa`/`d`
+registers, counted separately); Win64 positions 4–5 arrive on
+the stack and are read from there. Duplicate exports and an
+`export`/`extern` name clash are duplicate-function errors;
+`tok_init` is reserved.
+
+**Host contract.** Exported code runs on the **host's stack**
+(no stack switch): Tok frames save every callee-saved register
+they use and `extern` call sequences align the stack
+themselves, so an export may call `extern fn`s and the host
+may call back into an export. The host must provide an
+adequate stack (deep Tok recursion wants a large thread stack,
+e.g. 16 MiB — the size the entry point would have used).
+State is global (globals, the 64 MiB arena, the init guard):
+calls must be **single-threaded / externally synchronised**,
+and one Tok library per host binary (a second Tok object's
+`tok_init`/runtime symbols would collide). In `--lib` mode
+`nargs()` is 0 and `arg(i)` is empty; `print`/`alloc` work as
+usual; a trap (bounds/div0/arena) or `exit(code)` terminates
+the host process — there is no error-return channel in this
+stage. On bare-metal RISC-V `tok_init` also enables the FPU,
+as `_start` would.
 
 ## 10. Assembly mapping guarantees
 

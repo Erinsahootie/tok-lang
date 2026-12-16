@@ -330,6 +330,31 @@ if sys.platform.startswith("linux") and \
             check("regression/win-argv/selfhost", False,
                   r.stderr[-300:])
 
+
+# export fn + --lib: library objects assemble for every target
+# (execution proof is x86-64 Linux in run_tests/run_selfhost;
+# these are cross-assembled only, never run here)
+LIB_SRC = ("counter := 41\n"
+           "export fn bump() -> i64 { counter += 1; ret counter }\n"
+           "export fn addf(a:f64, b:i64) -> f64 { ret a + f64(b) }\n"
+           "export fn sum_bytes(xs:[]u8) -> i64 {\n"
+           "  s := 0; for x in xs { s += i64(x) } ret s }\n")
+for target, triple, extra in (
+        ("riscv64", "riscv64", ["-march=rv64imfd", "-mabi=lp64"]),
+        ("x86_64-windows", "x86_64-pc-windows-msvc", []),
+        ("x86_64-macos", "x86_64-apple-darwin", []),
+        ("arm64-macos", "arm64-apple-darwin", [])):
+    try:
+        asm = tokc.compile_source(LIB_SRC, target, lib=True)
+        base = os.path.join(TMP, "lib-" + target)
+        open(base + ".s", "w").write(asm)
+        r = run(["clang", f"--target={triple}"] + extra +
+                ["-c", base + ".s", "-o", base + ".o"])
+        check(f"lib-assemble/{target}", r.returncode == 0,
+              r.stderr[:200])
+    except Exception as ex:
+        check(f"lib-assemble/{target}", False, str(ex)[:200])
+
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)
 sys.exit(1 if failed else 0)

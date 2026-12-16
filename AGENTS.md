@@ -62,6 +62,10 @@ to reclaim scratch in loops/long-running programs; `print(x)` no
 format string; globals are top-level `name := expr`;
 `extern fn` for C interop (scalar/void return, slices cross as
 ptr+len, pointers are `i64` via `addr()`, no aggregate by value).
+`export fn` + `--lib` is the reverse: library assembly with no
+entry/`main`, `tok_init` + C-ABI wrappers for a C/Rust host
+(auto-init once, globals persist, host stack, single-threaded;
+SPEC §9).
 
 ## Build / test
 

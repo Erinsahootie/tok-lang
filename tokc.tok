@@ -55,6 +55,7 @@ TK_EXTERN := 20
 TK_STRUCT := 21
 TK_ENUM := 22
 TK_MATCH := 23
+TK_EXPORT := 24
 TK_ARROW := 30
 TK_DOTDOT := 31
 TK_DECL := 32
@@ -152,7 +153,10 @@ fnode0 := alloc(i64, 1024)
 fnode1 := alloc(i64, 1024)
 freach := alloc(i64, 1024)
 fextern := alloc(i64, 1024)
+fexport := alloc(i64, 1024)
 any_extern := false
+any_export := false
+lib_mode := false
 nfns := 0
 pname_off := alloc(i64, 8192)
 pname_len := alloc(i64, 8192)
@@ -618,6 +622,7 @@ fn keyword_kind(off:i64, n:i64) -> i64 {
   if src_eq(off, n, "true") { ret TK_TRUE }
   if src_eq(off, n, "false") { ret TK_FALSE }
   if src_eq(off, n, "extern") { ret TK_EXTERN }
+  if src_eq(off, n, "export") { ret TK_EXPORT }
   if src_eq(off, n, "struct") { ret TK_STRUCT }
   if src_eq(off, n, "enum") { ret TK_ENUM }
   if src_eq(off, n, "match") { ret TK_MATCH }
@@ -944,6 +949,8 @@ fn parse_program() !io {
 }
 fn parse_fn() !io {
   is_ext := accept(TK_EXTERN)
+  is_exp := false
+  if !is_ext { is_exp = accept(TK_EXPORT) }
   line := tline[pos]
   expect(TK_FN, "expected fn or a global declaration")
   if pk() != TK_ID { die(tline[pos], "expected function name") }
@@ -962,6 +969,8 @@ fn parse_fn() !io {
   freach[f] = 0
   fextern[f] = 0
   if is_ext { fextern[f] = 1 }
+  fexport[f] = 0
+  if is_exp { fexport[f] = 1 }
   expect(sym('('), "expected ( after function name")
   if !accept(sym(')')) {
     for true {
@@ -1575,11 +1584,15 @@ fn check_program() !io {
   for i in 0..nfns {
     if src_eq(fname_off[i], fname_len[i], "main") { main_i = i }
   }
-  if main_i < 0 { die(1, "no main function") }
-  if fnparams[main_i] != 0 { die(fline[main_i], "main takes no arguments") }
-  if fret[main_i] != TY_VOID && fret[main_i] != TY_I64 &&
-     fret[main_i] != TY_I32 {
-    die(fline[main_i], "main must return void, i64 or i32")
+  if main_i < 0 && !lib_mode { die(1, "no main function") }
+  if main_i >= 0 {
+    if fnparams[main_i] != 0 {
+      die(fline[main_i], "main takes no arguments")
+    }
+    if fret[main_i] != TY_VOID && fret[main_i] != TY_I64 &&
+       fret[main_i] != TY_I32 {
+      die(fline[main_i], "main must return void, i64 or i32")
+    }
   }
   for f in 0..nfns {
     if fextern[f] != 0 {
@@ -1597,6 +1610,35 @@ fn check_program() !io {
           die(fline[f], "extern fn cannot take/return struct/enum by value; pass addr(p)")
         }
       }
+    }
+    if fexport[f] != 0 {
+      // export fn: extern in reverse (C ABI wrapper for a host)
+      if src_eq(fname_off[f], fname_len[f], "main") {
+        die(fline[f], "main cannot be export")
+      }
+      if src_eq(fname_off[f], fname_len[f], "tok_init") {
+        die(fline[f], "tok_init is reserved for --lib global initialisation")
+      }
+      if is_slice_ty(fret[f]) {
+        die(fline[f], "export fn cannot return a slice")
+      }
+      if is_result_ty(fret[f]) {
+        die(fline[f], "export fn cannot take or return !T; return a scalar status")
+      }
+      if is_agg_ty(fret[f]) {
+        die(fline[f], "export fn cannot take/return struct/enum by value; pass addr(p)")
+      }
+      for i in 0..fnparams[f] {
+        if is_result_ty(pty[fparam0[f] + i]) {
+          die(fline[f], "export fn cannot take or return !T; return a scalar status")
+        }
+        if is_agg_ty(pty[fparam0[f] + i]) {
+          die(fline[f], "export fn cannot take/return struct/enum by value; pass addr(p)")
+        }
+      }
+    }
+    if lib_mode && src_eq(fname_off[f], fname_len[f], "tok_init") {
+      die(fline[f], "tok_init is reserved for --lib global initialisation")
     }
   }
   // argument-register budget, checked for EVERY function before
@@ -2497,6 +2539,9 @@ fn mark_reachable() {
   }
   for f in 0..nfns {
     if src_eq(fname_off[f], fname_len[f], "main") { freach[f] = 1 }
+    // exports are roots: the host calls them, no Tok call
+    // site needs to exist
+    if fexport[f] != 0 { freach[f] = 1 }
   }
   // calls from global initialisers keep functions alive: scan all
   // nodes outside function bodies conservatively via ginit ranges
@@ -2826,6 +2871,10 @@ fn is_inode64_fn(f:i64) -> bool {
 fn fn_label(f:i64) {
   if src_eq(fname_off[f], fname_len[f], "main") {
     o("tok_main")
+  } else if fexport[f] != 0 {
+    // the C symbol is the wrapper; the Tok body is internal
+    o("__tok_export_")
+    o_src(fname_off[f], fname_len[f])
   } else {
     if is_macos() && fextern[f] != 0 { oc('_') }
     o_src(fname_off[f], fname_len[f])
@@ -5827,8 +5876,179 @@ fn emit_bytes(label:[]u8, data:[]u8) {
   }
   o("\n")
 }
+// ------------------------------------------------------- export/--lib
+// export fn is extern fn in reverse: a C-ABI wrapper symbol
+// (verbatim name, leading _ on Mach-O) that auto-initialises
+// globals once, shuffles C arguments into Tok's internal
+// register convention, calls the Tok body, returns a scalar.
+// Runs on the host's stack (frames save callee-saved regs;
+// extern sequences align rsp themselves). Argument words are
+// bounded by the internal register budget (6 x86-64, 8
+// RISC-V), so SysV/lp64d args all arrive in registers; Win64
+// positions 4-5 arrive on the stack.
+fn export_words(f:i64) -> i64 {
+  n := 0
+  for i in 0..fnparams[f] {
+    if is_slice_ty(pty[fparam0[f] + i]) { n += 2 } else { n += 1 }
+  }
+  ret n
+}
+fn export_word_ty(f:i64, wi:i64) -> i64 {
+  n := 0
+  for i in 0..fnparams[f] {
+    ty := pty[fparam0[f] + i]
+    if is_slice_ty(ty) {
+      if wi == n || wi == n + 1 { ret TY_I64 }
+      n += 2
+    } else {
+      if wi == n { ret ty }
+      n += 1
+    }
+  }
+  ret TY_I64
+}
+fn reg32(r:[]u8) -> []u8 {
+  if lit_eq(r, "rdi") { ret "edi" }
+  if lit_eq(r, "rsi") { ret "esi" }
+  if lit_eq(r, "rdx") { ret "edx" }
+  if lit_eq(r, "rcx") { ret "ecx" }
+  if lit_eq(r, "r8") { ret "r8d" }
+  ret "r9d"
+}
+fn wrap_export_arg(reg:[]u8, ty:i64) {
+  // C leaves narrow args in the low bits; restore Tok's
+  // sign/zero-extended invariant
+  if ty == TY_I32 {
+    if is_x86() {
+      o("  movsxd "); o(reg); o(", "); o(reg32(reg)); oc(10)
+    } else {
+      o("  sext.w "); o(reg); o(", "); o(reg); oc(10)
+    }
+  }
+  if ty == TY_U8 || ty == TY_BOOL {
+    mask := 255
+    if ty == TY_BOOL { mask = 1 }
+    if is_x86() {
+      o("  and "); o(reg); o(", "); on(mask); oc(10)
+    } else {
+      o("  andi "); o(reg); o(", "); o(reg); o(", ")
+      on(mask); oc(10)
+    }
+  }
+}
+fn gen_tok_init() {
+  o("# tok_init: run global initialisers exactly once (idempotent; exports auto-call it)\n")
+  if is_macos() { oc('_') }
+  o("tok_init:\n")
+  if is_x86() {
+    o("  cmp qword ptr [rip+__tok_inited], 0\n")
+    o("  jne .Ltok_init_done\n")
+    o("  mov qword ptr [rip+__tok_inited], 1\n")
+    o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n")
+    if is_windows() { o("  sub rsp, 32\n") }
+    o("  call __init_globals\n")
+    o("  mov rsp, rbp\n  pop rbp\n")
+    o(".Ltok_init_done:\n  xor eax, eax\n  ret\n")
+  } else {
+    o("  la t0, __tok_inited\n  ld t1, 0(t0)\n")
+    o("  bnez t1, .Ltok_init_done\n")
+    o("  li t1, 1\n  sd t1, 0(t0)\n")
+    o("  li t0, 0x6000\n  csrs mstatus, t0\n")
+    o("  addi sp, sp, -16\n  sd ra, 8(sp)\n")
+    o("  call __init_globals\n")
+    o("  ld ra, 8(sp)\n  addi sp, sp, 16\n")
+    o(".Ltok_init_done:\n  li a0, 0\n  ret\n")
+  }
+}
+fn gen_export(f:i64) {
+  o("# export fn ")
+  o_src(fname_off[f], fname_len[f])
+  o(": C ABI wrapper\n")
+  if is_macos() { oc('_') }
+  o_src(fname_off[f], fname_len[f])
+  o(":\n")
+  words := export_words(f)
+  if is_windows() {
+    o("  push rbp\n  mov rbp, rsp\n  sub rsp, 64\n")
+    for i in 0..4 {
+      o("  mov [rbp"); on(0 - 8 * (i + 1)); o("], ")
+      o(winreg(i)); oc(10)
+      o("  movsd [rbp"); on(0 - 8 * (i + 5)); o("], xmm")
+      on(i); oc(10)
+    }
+    o("  call tok_init\n")
+    for i in 0..words {
+      ty := export_word_ty(f, i)
+      o("  mov "); o(argreg(i)); o(", ")
+      if i < 4 {
+        o("[rbp")
+        if ty == TY_F64 { on(0 - 8 * (i + 5)) }
+        else { on(0 - 8 * (i + 1)) }
+        o("]")
+      } else {
+        o("[rbp+"); on(48 + (i - 4) * 8); o("]")
+      }
+      oc(10)
+      wrap_export_arg(argreg(i), ty)
+    }
+    o("  call "); fn_label(f); oc(10)
+    if fret[f] == TY_F64 { o("  movq xmm0, rax\n") }
+    o("  mov rsp, rbp\n  pop rbp\n  ret\n")
+  } else if is_x86() {
+    o("  push rbp\n  mov rbp, rsp\n  sub rsp, 112\n")
+    for i in 0..6 {
+      o("  mov [rbp"); on(0 - 8 * (i + 1)); o("], ")
+      o(argreg(i)); oc(10)
+    }
+    for i in 0..8 {
+      o("  movsd [rbp"); on(0 - 8 * (i + 7)); o("], xmm")
+      on(i); oc(10)
+    }
+    o("  call ")
+    if is_macos() { oc('_') }
+    o("tok_init\n")
+    ii := 0
+    fi := 0
+    for i in 0..words {
+      ty := export_word_ty(f, i)
+      o("  mov "); o(argreg(i)); o(", [rbp")
+      if ty == TY_F64 { on(0 - 8 * (fi + 7)); fi += 1 }
+      else { on(0 - 8 * (ii + 1)); ii += 1 }
+      o("]\n")
+      wrap_export_arg(argreg(i), ty)
+    }
+    o("  call "); fn_label(f); oc(10)
+    if fret[f] == TY_F64 { o("  movq xmm0, rax\n") }
+    o("  mov rsp, rbp\n  pop rbp\n  ret\n")
+  } else {
+    o("  addi sp, sp, -176\n  sd ra, 168(sp)\n")
+    for i in 0..8 {
+      o("  sd a"); on(i); o(", "); on(i * 8); o("(sp)\n")
+      o("  fsd fa"); on(i); o(", "); on(64 + i * 8); o("(sp)\n")
+    }
+    o("  call tok_init\n")
+    ii := 0
+    fi := 0
+    for i in 0..words {
+      ty := export_word_ty(f, i)
+      o("  ld a"); on(i); o(", ")
+      if ty == TY_F64 { on(64 + fi * 8); fi += 1 }
+      else { on(ii * 8); ii += 1 }
+      o("(sp)\n")
+      wrap_export_arg(argreg(i), ty)
+    }
+    o("  call "); fn_label(f); oc(10)
+    if fret[f] == TY_F64 { o("  fmv.d.x fa0, a0\n") }
+    o("  ld ra, 168(sp)\n  addi sp, sp, 176\n  ret\n")
+  }
+}
+
 fn gen_program() !io {
   any_extern = false
+  any_export = false
+  for f in 0..nfns {
+    if fexport[f] != 0 { any_export = true }
+  }
   for f in 0..nfns {
     if fextern[f] != 0 && (!opt || freach[f] != 0) {
       any_extern = true
@@ -5843,18 +6063,43 @@ fn gen_program() !io {
     }
   }
   if is_x86() { o(".intel_syntax noprefix\n") }
-  if is_macos() { o(".section __TEXT,__text\n.globl _main\n") }
+  if lib_mode {
+    // library: no entry point; the host owns main/_start and
+    // calls tok_init / the export wrappers
+    if is_macos() { o(".section __TEXT,__text\n") }
+    else { o(".section .text\n") }
+    o("# library (--lib): no entry point; host calls tok_init and export fn symbols\n")
+  } else if is_macos() { o(".section __TEXT,__text\n.globl _main\n") }
   else if is_windows() { o(".section .text\n.globl tok_entry\n") }
   else {
     o(".section .text\n")
     if is_x86() && any_extern { o(".globl main\n") }
     else { o(".globl _start\n") }
   }
+  if lib_mode || any_export {
+    o(".globl ")
+    if is_macos() { oc('_') }
+    o("tok_init\n")
+    for f in 0..nfns {
+      if fexport[f] != 0 {
+        o(".globl ")
+        if is_macos() { oc('_') }
+        o_src(fname_off[f], fname_len[f])
+        oc(10)
+      }
+    }
+  }
   gen_init_globals()
   for f in 0..nfns {
     if opt && freach[f] == 0 { continue }
     if fextern[f] != 0 { continue }
     gen_fn(f)
+  }
+  if lib_mode || any_export {
+    gen_tok_init()
+    for f in 0..nfns {
+      if fexport[f] != 0 { gen_export(f) }
+    }
   }
   gen_runtime()
   if is_macos() { o(".section __TEXT,__const\n") }
@@ -5907,18 +6152,22 @@ fn gen_program() !io {
     o("\n")
   }
   o("__arena: .skip 67108864\n__arena_end:\n")
-  o("__stack: .skip 16777216\n__stack_top:\n")
+  if !lib_mode {
+    // library code runs on the host's stack
+    o("__stack: .skip 16777216\n__stack_top:\n")
+  }
   if is_windows() {
     o("__cmdline_buf: .skip 32768\n__argv_buf: .skip 8192\n")
   }
   if is_macos() { o(".section __DATA,__data\n.align 3\n") }
   else { o(".section .data\n.align 8\n") }
+  if lib_mode || any_export { o("__tok_inited: .quad 0\n") }
   o("__arena_ptr: .quad __arena\n")
   o("__out_fd: .quad 1\n__argc: .quad 0\n__argv: .quad 0\n")
   if is_x86() && !is_windows() {
     o("__ext_saved_rsp: .quad 0\n")
   }
-  if target == 1 && any_extern {
+  if target == 1 && (any_extern || lib_mode || any_export) {
     o(".section .note.GNU-stack,\"\",@progbits\n")
   }
 }
@@ -5973,9 +6222,11 @@ fn gen_runtime_try_files() {
 }
 fn gen_runtime_riscv() {
   o("# runtime: _start, UART print, arena, traps, host builtins\n")
-  o("_start:\n  li t0, 0x6000\n  csrs mstatus, t0\n")
-  o("  la sp, __stack_top\n  call __init_globals\n")
-  o("  call tok_main\n  mv a1, a0\n  li a0, 0xdead\n  ebreak\n")
+  if !lib_mode {
+    o("_start:\n  li t0, 0x6000\n  csrs mstatus, t0\n")
+    o("  la sp, __stack_top\n  call __init_globals\n")
+    o("  call tok_main\n  mv a1, a0\n  li a0, 0xdead\n  ebreak\n")
+  }
   o("__print_str:\n  li t0, 0x10000000\n  mv t1, a0\n  mv t2, a1\n")
   o(".Lps_loop:\n  beqz t2, .Lps_done\n  lbu t3, 0(t1)\n")
   o("  sb t3, 0(t0)\n  addi t1, t1, 1\n  addi t2, t2, -1\n")
@@ -6022,7 +6273,9 @@ fn gen_runtime_riscv() {
   o("__writefile:\n  li a0, 0\n  ret\n")
 }
 fn gen_runtime_x86() {
-  if any_extern {
+  if lib_mode {
+    o("# runtime: library (no entry; host calls tok_init/exports), write print, arena, traps\n")
+  } else if any_extern {
     o("# runtime: C entry main (extern fn present; link with libc, e.g. clang prog.o -lX11)\n")
     o("main:\n  movsxd rax, edi\n  mov [rip+__argc], rax\n")
     o("  mov [rip+__argv], rsi\n")
@@ -6129,12 +6382,16 @@ fn gen_runtime_x86() {
 }
 
 fn gen_runtime_x86_macos() {
-  o("# runtime: _main, libSystem write/stdio, arena, traps\n_main:\n")
-  o("  movsxd rax, edi\n  mov [rip+__argc], rax\n")
-  o("  mov [rip+__argv], rsi\n  mov [rip+__ext_saved_rsp], rsp\n")
-  o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
-  o("  call tok_main\n  mov rsp, [rip+__ext_saved_rsp]\n")
-  o("  ret\n__print_str:\n")
+  o("# runtime: _main, libSystem write/stdio, arena, traps\n")
+  if !lib_mode {
+    o("_main:\n")
+    o("  movsxd rax, edi\n  mov [rip+__argc], rax\n")
+    o("  mov [rip+__argv], rsi\n  mov [rip+__ext_saved_rsp], rsp\n")
+    o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+    o("  call tok_main\n  mov rsp, [rip+__ext_saved_rsp]\n")
+    o("  ret\n")
+  }
+  o("__print_str:\n")
   o("  push rbp\n  mov rbp, rsp\n")
   o("  and rsp, -16\n  mov rsi, rax\n")
   o("  mov rdi, [rip+__out_fd]\n  call _write\n")
@@ -6283,12 +6540,15 @@ fn gen_runtime_x86_macos() {
   o("  .byte 119,98,0\n.section __TEXT,__text\n")
 }
 fn gen_runtime_x86_windows() {
-  o("# runtime: tok_entry (no CRT), Win32 console/file I/O, arena, traps\ntok_entry:\n")
-  o("  lea rsp, [rip+__stack_top]\n  call __win_init\n")
-  o("  call __init_globals\n  call tok_main\n")
-  o("  mov rcx, rax\n  push rbp\n")
-  o("  mov rbp, rsp\n  and rsp, -16\n")
-  o("  sub rsp, 32\n  call ExitProcess\n")
+  o("# runtime: tok_entry (no CRT), Win32 console/file I/O, arena, traps\n")
+  if !lib_mode {
+    o("tok_entry:\n")
+    o("  lea rsp, [rip+__stack_top]\n  call __win_init\n")
+    o("  call __init_globals\n  call tok_main\n")
+    o("  mov rcx, rax\n  push rbp\n")
+    o("  mov rbp, rsp\n  and rsp, -16\n")
+    o("  sub rsp, 32\n  call ExitProcess\n")
+  }
   o("__win_init:\n  push rbx\n")
   o("  push r12\n  push r13\n")
   o("  push rbp\n  mov rbp, rsp\n")
@@ -6516,7 +6776,7 @@ fn gen_runtime_x86_windows() {
 
 // ------------------------------------------------------------- main
 fn usage() !io {
-  eprint("usage: tokc prog.tok [--version] [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [-o out.s]\n")
+  eprint("usage: tokc prog.tok [--version] [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [-o out.s]\n")
   eprint("assembly only; assemble/link with clang+ld/lld (see README)\n")
   eprint("arm64-macos is tokc.py only for now\n")
   exit(2)
@@ -6759,6 +7019,8 @@ fn main() !io {
       else { usage() }
     } else if lit_eq(a, "--no-opt") {
       opt = false
+    } else if lit_eq(a, "--lib") {
+      lib_mode = true
     } else if lit_eq(a, "-o") {
       i += 1
       if i >= nargs() { usage() }
