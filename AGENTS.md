@@ -37,10 +37,13 @@ yet, and variadic `extern fn` is unsupported there.
 Read `book/Tok-for-AI.md` (or call the `tok_reference` MCP tool
 from tok-tools). Generate only the implemented subset. DO NOT
 EMIT: `ptr T`,
-shifts/bitwise, nested slices, closures, `++`,
+nested slices, closures, `++`,
 ternary, format strings, implicit conversions. Workarounds are in
-the book §13 (`*`/`/`/`%` by powers of two for shifts, arena
-buffers for strings).
+the book §13 (arena buffers for strings). Bitwise/shift
+(`& | ^ ~ << >>` plus `&= |= ^= <<= >>=`) are i64-only,
+Rust-like precedence (shift > `&` > `^` > `|`, all above
+comparison; shift below `+ -`), `>>` arithmetic, shift count
+masked `& 63` — convert narrow/float operands with `i64(x)`.
 
 Core facts: types `i64 i32 u8 bool f64 []T !T` (slice = ptr+len;
 `!T` = Ok(T)/Err(i64), `ok(v)`/`err(code)` context-typed,

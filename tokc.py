@@ -35,8 +35,9 @@ VERSION = "0.2.0"  # keep in sync with VERSION (tests/run_version.py)
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
             "true","false","extern","export","struct","enum","match"}
-TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","=>"]
-ONE = set("(){}[],:;+-*/%<>=!.?")
+THREE = ["<<=",">>="]
+TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","&=","|=","^=","<<",">>","=>"]
+ONE = set("(){}[],:;+-*/%<>=!.?&|^~")
 ESC = {"n":"\n","t":"\t","r":"\r","0":"\0","\\":"\\",'"':'"',"'":"'"}
 
 class Err(Exception):
@@ -109,6 +110,9 @@ def lex(src):
                 if src[i+2]!="'": raise Err("char literal is one character",line)
                 v=ord(src[i+1]); i+=3
             toks.append(Tok("char",v,line)); continue
+        three=src[i:i+3]
+        if three in THREE:
+            toks.append(Tok("sym",three,line)); i+=3; continue
         two=src[i:i+2]
         if two in TWO:
             toks.append(Tok("sym",two,line)); i+=2; continue
@@ -262,11 +266,11 @@ class Parser:
         if t.kind=="id" and s.peek(1).val==":=":
             s.next(); s.next()
             return ("decl",t.line,t.val,s.parse_expr())
-        if t.kind=="id" and s.peek(1).val in ("=","+=","-=","*="):
+        if t.kind=="id" and s.peek(1).val in ("=","+=","-=","*=","&=","|=","^=","<<=",">>="):
             s.next(); op=s.next().val
             return ("assign",t.line,("var",t.line,t.val),op,s.parse_expr())
         e=s.parse_expr()
-        if s.peek_is("=","+=","-=","*="):
+        if s.peek_is("=","+=","-=","*=","&=","|=","^=","<<=",">>="):
             op=s.next().val
             if e[0] not in ("index","field"):
                 raise Err("can only assign to a variable, xs[i] or p.field",t.line)
@@ -284,8 +288,28 @@ class Parser:
         while s.accept("&&"): e=("bin",e[1],"&&",e,s.parse_cmp())
         return e
     def parse_cmp(s):
-        e=s.parse_add()
+        # Rust-like: bitwise binds tighter than comparison, so
+        # x & 0xff == 0 is (x & 0xff) == 0 (unlike C)
+        e=s.parse_bitor()
         while s.peek_is("==","!=","<","<=",">",">="):
+            op=s.next().val; e=("bin",e[1],op,e,s.parse_bitor())
+        return e
+    def parse_bitor(s):
+        e=s.parse_bitxor()
+        while s.accept("|"): e=("bin",e[1],"|",e,s.parse_bitxor())
+        return e
+    def parse_bitxor(s):
+        e=s.parse_bitand()
+        while s.accept("^"): e=("bin",e[1],"^",e,s.parse_bitand())
+        return e
+    def parse_bitand(s):
+        e=s.parse_shift()
+        while s.accept("&"): e=("bin",e[1],"&",e,s.parse_shift())
+        return e
+    def parse_shift(s):
+        # shift below + - (Rust): a << 1 + 2 is a << (1 + 2)
+        e=s.parse_add()
+        while s.peek_is("<<",">>"):
             op=s.next().val; e=("bin",e[1],op,e,s.parse_add())
         return e
     def parse_add(s):
@@ -300,7 +324,7 @@ class Parser:
         return e
     def parse_unary(s):
         t=s.peek()
-        if t.kind=="sym" and t.val in ("-","!"):
+        if t.kind=="sym" and t.val in ("-","!","~"):
             s.next(); return ("un",t.line,t.val,s.parse_unary())
         return s.parse_postfix()
     def parse_postfix(s):
@@ -685,7 +709,11 @@ class Checker:
             if op=="=":
                 s.fits(ty,val,line,"assignment")
             else:
-                if ty not in INTS and ty!="f64": raise Err(f"{op} needs a number, got {ty}",line)
+                if op in ("&=","|=","^=","<<=",">>="):
+                    if ty!="i64":
+                        raise Err(f"{op} needs i64, got {ty} "
+                                  f"(bitwise is i64-only; write i64(x))",line)
+                elif ty not in INTS and ty!="f64": raise Err(f"{op} needs a number, got {ty}",line)
                 s.fits(ty,val,line,"assignment")
             return
         if tag=="ret":
@@ -874,6 +902,12 @@ class Checker:
                 if t=="int": return "int"
                 if t not in ("i64","i32","f64"): raise Err(f"- needs i64/i32/f64, got {t}",line)
                 return t
+            if e[2]=="~":
+                if t=="int": return "int"
+                if t!="i64":
+                    raise Err(f"~ needs i64, got {t} "
+                              f"(bitwise is i64-only; write i64(x))",line)
+                return "i64"
             if t!="bool": raise Err(f"! needs bool, got {t}",line)
             return "bool"
         if tag=="bin":
@@ -883,6 +917,13 @@ class Checker:
                     raise Err(f"{op} needs bool operands",line)
                 return "bool"
             lt,rt=s.expr(e[3]),s.expr(e[4])
+            if op in ("&","|","^","<<",">>"):
+                # i64-only (SWAR width); literals adapt, every
+                # other type converts explicitly: i64(x) & mask
+                if lt not in ("i64","int") or rt not in ("i64","int"):
+                    raise Err(f"{op} needs i64 operands, got {lt} and {rt} "
+                              f"(bitwise is i64-only; write i64(x))",line)
+                return "i64"
             if lt=="int" and rt in INTS:
                 s._literal_fits(rt,e[3],line); lt=rt
             if rt=="int" and lt in INTS:
@@ -2086,9 +2127,10 @@ class Gen:
         # elementwise: a[i] = expr / a[i] op= expr
         if not is_index(tgt): return None
         dst=tgt[2][2]; et=slice_et(dst)
-        if op in ("+=","-=","*="):
+        if op in ("+=","-=","*=","&=","|=","^="):
             if et=="i64" and op=="*=": return None
-            val=("bin",val[1],op[0],tgt,val); op="="
+            if et!="i64" and op in ("&=","|=","^="): return None
+            val=("bin",val[1],op[:-1],tgt,val); op="="
         if op!="=": return None
         pat={"kind":"map","dst":dst,"et":et,"hi":hi_name,
              "src":None,"src2":None,"scalar":None,"op":None,
@@ -2110,8 +2152,9 @@ class Gen:
             pat["scalar"]=scalar(val[3][4],et); pat["op"]=val[2]
             pat["prescale"]=True
             return pat
-        if val[0]=="bin" and val[2] in ("+","-","*"):
+        if val[0]=="bin" and val[2] in ("+","-","*","&","|","^"):
             if et=="i64" and val[2]=="*": return None
+            if et!="i64" and val[2] in ("&","|","^"): return None
             l,r=val[3],val[4]; pat["op"]=val[2]
             if is_index(l) and is_index(r):
                 if slice_et(l[2][2])!=et or \
@@ -2216,7 +2259,8 @@ class Gen:
                 if et=="f64":
                     m={"+":"addpd","-":"subpd","*":"mulpd"}[pat["op"]]
                 else:
-                    m={"+":"paddq","-":"psubq"}[pat["op"]]
+                    m={"+":"paddq","-":"psubq","&":"pand","|":"por",
+                       "^":"pxor"}[pat["op"]]
                 if pat["swap"]:
                     t.e("  movaps xmm1, xmm2")
                     t.e(f"  {m} xmm1, xmm0")
@@ -2274,7 +2318,8 @@ class Gen:
                         t.e("  mov r11, [r8+rcx*8]"); rhs="r11"
                     else:
                         rhs="r9"
-                    m={"+":"add","-":"sub"}[pat["op"]]
+                    m={"+":"add","-":"sub","&":"and","|":"or",
+                       "^":"xor"}[pat["op"]]
                     if pat["swap"]:
                         t.e("  mov r11, r9")
                         t.e(f"  {m} r11, rax")
@@ -2409,17 +2454,25 @@ class Gen:
                     elif s.opt and ty!="f64" and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
                         s.expr(val,ty)
                         if t.arch=="riscv":
-                            m={"+":"add","-":"sub","*":"mul"}[op[0]]
+                            m={"+":"add","-":"sub","*":"mul","&":"and",
+                               "|":"or","^":"xor","<<":"sll",
+                               ">>":"sra"}[op[:-1]]
                             t.e(f"  {m} {off[1]}, {off[1]}, a0")
                             if ty=="u8": t.e(f"  andi {off[1]}, {off[1]}, 255")
                             elif ty=="i32": t.e(f"  sext.w {off[1]}, {off[1]}")
                         elif t.arch=="arm64":
-                            m={"+":"add","-":"sub","*":"mul"}[op[0]]
+                            m={"+":"add","-":"sub","*":"mul","&":"and",
+                               "|":"orr","^":"eor","<<":"lsl",
+                               ">>":"asr"}[op[:-1]]
                             t.e(f"  {m} {off[1]}, {off[1]}, x0")
                             if ty=="u8": t.e(f"  and {off[1]}, {off[1]}, #255")
                             elif ty=="i32": t.e(f"  sxtw {off[1]}, w{off[1][1:]}")
+                        elif op in ("<<=",">>="):
+                            t.e("  mov rcx, rax")
+                            t.e(f"  {'shl' if op=='<<=' else 'sar'} {off[1]}, cl")
                         else:
-                            m={"+":"add","-":"sub","*":"imul"}[op[0]]
+                            m={"+":"add","-":"sub","*":"imul","&":"and",
+                               "|":"or","^":"xor"}[op[:-1]]
                             t.e(f"  {m} {off[1]}, rax")
                             if ty=="u8": t.e(f"  and {off[1]}, 255")
                             elif ty=="i32":
@@ -2429,7 +2482,7 @@ class Gen:
                                 t.e(f"  movsxd {off[1]}, eax")
                     else:
                         t.load_local(off); t.push()
-                        s.expr(val,ty); s.binop(op[0],ty)
+                        s.expr(val,ty); s.binop(op[:-1],ty)
                         t.store_local(off)
             elif target[0]=="field":
                 s.field_store(target,op,val)
@@ -2695,7 +2748,7 @@ class Gen:
             else:
                 t.pop("rax"); t.pop("rcx")
             # primary=old, secondary-reg=value is NOT set up; do it manually:
-            s.binop_regs(op[0],et)
+            s.binop_regs(op[:-1],et)
         # store primary to address on stack top
         if t.arch=="riscv":
             t.pop("t0")
@@ -2735,7 +2788,7 @@ class Gen:
         elif t.arch=="arm64": t.e("  ldr x0, [sp]")
         else: t.e("  mov rax, [rsp]")
         s.load_at(ft); t.push()
-        s.expr(val,ft); s.binop(op[0],ft)
+        s.expr(val,ft); s.binop(op[:-1],ft)
         # stack: addr, old(popped by binop) -> addr on top? binop
         # popped old; addr is now top of stack
         s.store_at(ft)
@@ -2892,7 +2945,8 @@ class Gen:
             if op in ("/","%"):
                 t.e("  beqz a0, __trap_div0")
             m={"+":"add","-":"sub","*":"mul","/":"div","%":"rem",
-               "<":"slt",">":"sgt"}
+               "<":"slt",">":"sgt","&":"and","|":"or","^":"xor",
+               "<<":"sll",">>":"sra"}  # sra: arithmetic; count & 63 by hw
             if op in m: t.e(f"  {m[op]} a0, t1, a0")
             elif op=="==": t.e("  xor a0, t1, a0"); t.e("  seqz a0, a0")
             elif op=="!=": t.e("  xor a0, t1, a0"); t.e("  snez a0, a0")
@@ -2908,9 +2962,10 @@ class Gen:
                 else:
                     t.e("  sdiv x3, x2, x0")
                     t.e("  msub x0, x3, x0, x2")
-            elif op in ("+","-","*"):
-                m={"+":"add","-":"sub","*":"mul"}[op]
-                t.e(f"  {m} x0, x2, x0")
+            elif op in ("+","-","*","&","|","^","<<",">>"):
+                m={"+":"add","-":"sub","*":"mul","&":"and","|":"orr",
+                   "^":"eor","<<":"lsl",">>":"asr"}[op]
+                t.e(f"  {m} x0, x2, x0")  # asr arithmetic; count mod 64
             else:
                 t.e("  cmp x2, x0")
                 cc={"==":"eq","!=":"ne","<":"lt","<=":"le",
@@ -2934,11 +2989,17 @@ class Gen:
                 t.e("  idiv r8")
                 if op=="%": t.e("  mov rax, rdx")
                 t.label(lend)
-            elif op in ("+","-","*"):
+            elif op in ("<<",">>"):
+                # rax=count, rcx=left -> rax=left, rcx=count (cl);
+                # hw masks count to 6 bits; sar is arithmetic
+                t.e("  xchg rax, rcx")
+                t.e("  shl rax, cl" if op=="<<" else "  sar rax, cl")
+            elif op in ("+","-","*","&","|","^"):
                 # rax = rcx op rax
                 t.e("  xchg rax, rcx")
                 t.e({"+" :"  add rax, rcx","-":"  sub rax, rcx",
-                     "*":"  imul rax, rcx"}[op])
+                     "*":"  imul rax, rcx","&":"  and rax, rcx",
+                     "|":"  or rax, rcx","^":"  xor rax, rcx"}[op])
             else:
                 t.e("  cmp rcx, rax")
                 cc={"==":"sete","!=":"setne","<":"setl","<=":"setle",
@@ -3151,6 +3212,10 @@ class Gen:
                 else: t.e("  neg rax")
                 if s.type_of(e,s.env) in INTS:
                     s.wrap(s.type_of(e,s.env))
+            elif e[2]=="~":
+                if t.arch=="riscv": t.e("  not a0, a0")
+                elif t.arch=="arm64": t.e("  mvn x0, x0")
+                else: t.e("  not rax")
             else:
                 if t.arch=="riscv": t.e("  xori a0, a0, 1")
                 elif t.arch=="arm64": t.e("  eor x0, x0, #1")
@@ -5042,6 +5107,8 @@ def optimise(fns):
             if x[0]=="float" and e[2]=="-":
                 return ("float",e[1],-x[2])
             if x[0]=="int" and e[2]=="-": return ("int",e[1],_wrap64(-x[2]))
+            if x[0]=="int" and e[2]=="~": return ("int",e[1],_wrap64(~x[2]))
+            if e[2]=="~" and x[0]=="un" and x[2]=="~": return x[3]
             if x[0]=="bool" and e[2]=="!": return ("bool",e[1],not x[2])
             return (e[0],e[1],e[2],x)
         if tag=="bin":
@@ -5081,11 +5148,22 @@ def optimise(fns):
                 # would lose the u8/i32 type of the result
                 return ("int",e[1],0)
             if op=="/" and r[0]=="int" and r[2]==1 and l[0]!="float": return l
+            # bitwise identities keep evaluation of the other side
+            if op=="&" and r[0]=="int" and _wrap64(r[2])==-1: return l
+            if op=="&" and l[0]=="int" and _wrap64(l[2])==-1: return r
+            if op in ("|","^") and r[0]=="int" and r[2]==0: return l
+            if op in ("|","^") and l[0]=="int" and l[2]==0: return r
+            if op in ("<<",">>") and r[0]=="int" and r[2]&63==0: return l
             if l[0]=="int" and r[0]=="int":
                 a,b=l[2],r[2]
                 if op=="+": return ("int",e[1],_wrap64(a+b))
                 if op=="-": return ("int",e[1],_wrap64(a-b))
                 if op=="*": return ("int",e[1],_wrap64(a*b))
+                if op=="&": return ("int",e[1],_wrap64(a&b))
+                if op=="|": return ("int",e[1],_wrap64(a|b))
+                if op=="^": return ("int",e[1],_wrap64(a^b))
+                if op=="<<": return ("int",e[1],_wrap64(_wrap64(a)<<(b&63)))
+                if op==">>": return ("int",e[1],_wrap64(a)>>(b&63))
                 if op in ("/","%") and b!=0:
                     q=abs(a)//abs(b)
                     if (a<0)!=(b<0): q=-q

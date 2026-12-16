@@ -86,6 +86,30 @@ for target in TARGETS:
             except Exception as ex:
                 check(f"example/{tag}", False, str(ex)[:300])
 
+# bitwise/shift codegen cross-assembles on every target
+BW = """
+fn main() !io {
+  x := 0x12345678
+  y := ((x << 8) | (x >> 24)) & 0xffffffff
+  y ^= ~0x0f0f
+  y >>= 3
+  print(y & 0xff)
+  print("\\n")
+}
+"""
+for target in TARGETS:
+    for opt in (True, False):
+        tag = f"bitwise-{target}-{'opt' if opt else 'noopt'}"
+        try:
+            exe = cross_build(BW, target, tag, opt)
+            ok = is_pe(exe) if target == "x86_64-windows" else \
+                is_macho(exe, arm=target == "arm64-macos")
+            if target == "arm64-macos":
+                ok = ok and has_codesig(exe)
+            check(tag, ok, "wrong executable format")
+        except Exception as ex:
+            check(tag, False, str(ex)[:300])
+
 # host builtins: args, files, eprint, exit — cross-link per target
 HOST = """
 fn main() !io {

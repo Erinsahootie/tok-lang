@@ -15,8 +15,11 @@
 If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is
 smaller than the spec — its DO NOT EMIT list is load-bearing:
-no shifts/bitwise, nested slices,
-imports, closures, or implicit conversions. Types i64/i32/u8/bool/
+no nested slices,
+imports, closures, or implicit conversions. Bitwise/shift
+(`& | ^ ~ << >>`, compound forms too) are i64-only, Rust-like
+precedence (bitwise above comparison), `>>` arithmetic, shift
+count masked & 63. Types i64/i32/u8/bool/
 []T plus structs/enums with exhaustive match (C layout, value copies); one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
 effects; arena alloc + arena_mark/arena_reset; extern fn C interop;
 export fn + --lib (C/Rust host calls Tok: no entry/main, tok_init +

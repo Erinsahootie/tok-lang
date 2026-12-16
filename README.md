@@ -360,9 +360,11 @@ error-value (`!T`, `ok`/`err`, `?`), multi-file via leading
 `use "file.tok"` lines (one namespace, include-once, cycles are
 errors), one global arena (mark/reset reclaim, no per-object
 free), at most 8 (RISC-V) / 6 (x86-64) argument registers, no
-nested slices, no slices/arrays of `!T`. Raw pointers,
-shifts/bitwise ops, and named arenas are specified in SPEC.md
-but not yet implemented. `extern fn` C interop (including f64
+nested slices, no slices/arrays of `!T`. Raw pointers and
+named arenas are specified in SPEC.md but not yet implemented.
+Bitwise/shift operators (`& | ^ ~ << >>`, compound forms too)
+have landed: i64-only, Rust-like precedence, arithmetic `>>`,
+shift count masked `& 63`. `extern fn` C interop (including f64
 arguments/returns per platform ABI), structs/enums/`match`,
 modules, error values and floats have landed, in both
 compilers, with the bootstrap fixpoint intact. The self-hosted

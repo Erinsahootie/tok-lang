@@ -68,8 +68,11 @@ Conversions are explicit: `i64(x)`, `i32(x)`, `u8(x)`.
 ## Operators, low to high precedence
 
 `||`, `&&` (both short-circuit), comparison `== != < <= > >=`,
-`+ -`, `* / %`, unary `- !`, indexing `xs[i]`, field `p.x`, calls.
-Compound assignment: `+= -= *=` (including `xs[i] += v`, `p.x += v`).
+`|`, `^`, `&`, `<< >>`, `+ -`, `* / %`, unary `- ! ~`, indexing
+`xs[i]`, field `p.x`, calls. Bitwise/shift are i64-only, `>>`
+arithmetic, shift count masked `& 63`.
+Compound assignment: `+= -= *= &= |= ^= <<= >>=` (including
+`xs[i] += v`, `p.x += v`).
 
 ## Builtins
 

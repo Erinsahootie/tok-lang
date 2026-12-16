@@ -101,6 +101,26 @@ for n in (0, 1, 2, 3, 7, 64):
         f" for i in 0..len(c) {{ c[i] = i * 3 - 1 }}"
         f" s := 5; for i in 0..len(c) {{ s += c[i] }}"
         f" print(s); print(\"\\n\") }}"))
+for n in (0, 1, 2, 3, 7, 64):
+    corpus.append((f"vec-bitand{n}",
+        f"fn main() !io {{ a := alloc(i64, {n}); b := alloc(i64, {n});"
+        f" for i in 0..len(a) {{ a[i] = i * 37 - 50 }}"
+        f" for i in 0..len(b) {{ b[i] = a[i] & 0x3c }}"
+        f" for i in 0..len(a) {{ a[i] |= 0x0f }}"
+        f" s := 0; for i in 0..len(b) {{ s += b[i] ^ a[i] }}"
+        f" print(s); print(\"\\n\") }}"))
+corpus += [
+    ("bitwise-mixed",
+     "fn f(x:i64, n:i64) -> i64 { ret ((x << n) | (x >> (64 - n)))"
+     " & 0xffffffff }"
+     " fn main() !io { print(f(0x12345678, 8)); print(\" \");"
+     " print(f(0 - 1, 63)); print(\" \"); print(~5 ^ 3 | 8 & 12);"
+     " print(\"\\n\") }"),
+    ("bitwise-identities",
+     "fn g(x:i64) -> i64 { ret (x & -1) | 0 ^ 0 }"
+     " fn main() !io { y := 41; print(g(y)); print(\" \");"
+     " print(~~y); print(\" \"); print(y << 64); print(\"\\n\") }"),
+]
 corpus += [
     ("vec-overlap-fwd",
      "fn main() !io { c := alloc(i64, 8);"

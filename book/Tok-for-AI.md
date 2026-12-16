@@ -60,7 +60,7 @@ argument-register budget (6) even when targeting RISC-V (8).
 
 ### DO NOT EMIT — specified, not implemented
 
-`f32`, `ptr T`, shifts `<<`/`>>`, bitwise `& | ^ ~`,
+`f32`, `ptr T`,
 nested slices (`[][]u8`), slices/arrays of `!T`,
 named arenas/`defer`/free,
 string interpolation, user effects other than `!io`. Also absent by
@@ -68,7 +68,10 @@ design, forever: `++`/`--`, ternary, comma operator, macros, headers,
 classes, exceptions, GC, borrow checker, `goto`, format strings, implicit
 conversions, operator overloading, function values/closures, stdin builtin,
 methods, type annotations on declarations, `const`.
-Workarounds: shifts/bitwise via `*`/`/`/`%` by powers of two;
+Bitwise/shift `& | ^ ~ << >>` (+ compound) are implemented,
+i64-only: Rust-like precedence (shift > `&` > `^` > `|`, above
+comparison, shift below `+ -`), `>>` arithmetic, count masked
+`& 63`; convert other types with `i64(x)` first.
 nested data via flat slice + index arithmetic;
 string building via arena buffer (§13).
 
@@ -309,9 +312,12 @@ Output: `-1294967296 44 -3 -1 1 97 true` then newline.
 
 ## 4. Expression semantics
 
-Precedence (low→high): `||`, `&&`, comparison, `+ -`, `* / %`, unary
-`- !`, indexing, calls. Binary ops are left-associative. Parentheses
-group; they cost nothing at runtime.
+Precedence (low→high): `||`, `&&`, comparison, `|`, `^`, `&`,
+`<< >>`, `+ -`, `* / %`, unary `- ! ~`, indexing, calls. Binary ops
+are left-associative. Parentheses group; they cost nothing at
+runtime. Bitwise/shift are i64-only (convert with `i64(x)`);
+`>>` arithmetic, shift count masked `& 63`; compound
+`&= |= ^= <<= >>=` also i64-only.
 
 - Arithmetic `+ - *` and unary `-` on `i64`/`i32`/`u8` **wrap** modulo
   2ⁿ, defined on every target, optimised or not. Compound `+= -= *=`
@@ -702,7 +708,8 @@ fixpoint byte-identical — §15).
   reading a global (call-site shadowing capture). An argument used
   more than once is inlined only if variable/literal.
 - Strength reduction: `x * 2^k` (either side) → shift; `u8` `/`/`%` by
-  `2^k` → shift/mask. No shift operators exist in the source; write the
+  `2^k` → shift/mask. Shift/bitwise operators exist in the source
+  (i64-only); write the
   multiply/divide and let this fire.
 - Provable bounds-check elimination, exactly two shapes: literal index
   into a string/array literal in range, and `xs[i]` inside
@@ -890,7 +897,7 @@ Errors are `tokc: FILE: line N: MESSAGE`, exit 1. Fix by the right column.
 | duplicate parameter | `duplicate parameter a` | rename (also vs. globals, §5) |
 | main with parameters | `main takes no arguments` | use `nargs()`/`arg(n)` |
 | too many parameters | `f needs 7 argument registers; x86_64 subset allows 6` | ≤6 registers; bundle via globals/slices |
-| bitwise/shift ops | `unexpected character '&'` (etc.) | `*`/`/`/`%` by powers of two |
+| bitwise on f64/u8/bool | `bitwise/shift needs i64 operands ... i64-only` | convert with `i64(x)` |
 | `x++` | `unexpected '+'` | `x += 1` |
 | typed declaration | `unexpected ':'` | `x := expr`, force type via initialiser |
 | bad string escape | `bad escape` | only `\n \t \r \0 \\ \" \'` |

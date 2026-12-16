@@ -52,7 +52,7 @@ never beats defined: no UB tricks.
 ## What is not implemented yet?
 
 Raw pointers
-(`ptr T`), shifts/bitwise operators,
+(`ptr T`),
 nested slices, slices/arrays of `!T`, and named arenas with free.
 These are designed in `SPEC.md` and flagged **[spec]** there.
 The implemented subset is multi-file (`use "file.tok"`),

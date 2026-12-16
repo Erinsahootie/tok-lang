@@ -485,12 +485,24 @@ Chapter 11 returns to this, because "defined wrapping" versus
 "trapping" is a deliberate split: overflow is defined, but division by
 zero and out-of-bounds indexing trap.
 
-There are no shift operators (`<<`, `>>`) and no bitwise operators
-(`&`, `|`, `^`) in the subset yet. They are in the specification's
-list of things not yet implemented. When you need to multiply or
-divide by a power of two, write the multiplication or division; the
-optimiser will turn `x * 8` into a shift for you and say so in a
-comment (Chapter 13).
+Bitwise operators `&`, `|`, `^`, unary `~`, and shifts `<<`, `>>`
+work on `i64` only — the full machine word, which is what you want
+for masks, packed pixels, and SWAR tricks (several small lanes in
+one word, operated on at once):
+
+```tok
+px := (r << 24) | (g << 16) | (b << 8) | a
+red := (px >> 24) & 0xff
+```
+
+Narrow or float operands are compile errors; convert explicitly
+with `i64(x)`. `>>` is arithmetic: the sign bit replicates, so
+`-256 >> 4` is `-16`. The shift count is masked to 6 bits, exactly
+as the hardware does — `1 << 64` is `1`, never a trap and never
+undefined. Compound forms `&=`, `|=`, `^=`, `<<=`, `>>=` assign in
+place. Precedence is Rust-like, not C-like: `&` binds tighter than
+`==`, so `x & 0xff == 0` means `(x & 0xff) == 0` with no
+parentheses needed, and `a << 1 + 2` means `a << (1 + 2)`.
 
 ## Chapter 4: Variables, globals, and shadowing
 
@@ -2331,10 +2343,14 @@ them — they cost two tokens and remove all doubt.
 | 1 | `\|\|` | short-circuit |
 | 2 | `&&` | short-circuit |
 | 3 | `== != < <= > >=` | operands must have the same type |
-| 4 | `+ -` | wrapping arithmetic |
-| 5 | `* / %` | `/` truncates toward zero; `%` takes dividend's sign |
-| 6 | `-x`, `!x` | unary negation, logical not |
-| 7 | `xs[i]`, `p.x`, `f(...)` | indexing, fields and calls bind tightest |
+| 4 | `\|` | bitwise or, i64-only |
+| 5 | `^` | bitwise xor, i64-only |
+| 6 | `&` | bitwise and, i64-only |
+| 7 | `<< >>` | shifts, i64-only; `>>` arithmetic, count masked & 63 |
+| 8 | `+ -` | wrapping arithmetic |
+| 9 | `* / %` | `/` truncates toward zero; `%` takes dividend's sign |
+| 10 | `-x`, `!x`, `~x` | unary negation, logical not, bitwise not |
+| 11 | `xs[i]`, `p.x`, `f(...)` | indexing, fields and calls bind tightest |
 
 ## Appendix D: Trap messages and compiler flags
 

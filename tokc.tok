@@ -69,6 +69,13 @@ TK_PLUSEQ := 39
 TK_MINUSEQ := 40
 TK_MULEQ := 41
 TK_FATARROW := 42
+TK_SHL := 43
+TK_SHR := 44
+TK_ANDEQ := 45
+TK_OREQ := 46
+TK_XOREQ := 47
+TK_SHLEQ := 48
+TK_SHREQ := 49
 
 tkind := alloc(i64, 131072)
 tval := alloc(i64, 131072)
@@ -736,6 +743,7 @@ fn lex() !io {
     if i + 1 < n {
       c2 := src[i + 1]
       kind := 0 - 1
+      klen := 2
       if c == '-' && c2 == '>' { kind = TK_ARROW }
       if c == '.' && c2 == '.' { kind = TK_DOTDOT }
       if c == ':' && c2 == '=' { kind = TK_DECL }
@@ -749,16 +757,28 @@ fn lex() !io {
       if c == '-' && c2 == '=' { kind = TK_MINUSEQ }
       if c == '*' && c2 == '=' { kind = TK_MULEQ }
       if c == '=' && c2 == '>' { kind = TK_FATARROW }
+      if c == '&' && c2 == '=' { kind = TK_ANDEQ }
+      if c == '|' && c2 == '=' { kind = TK_OREQ }
+      if c == '^' && c2 == '=' { kind = TK_XOREQ }
+      if c == '<' && c2 == '<' {
+        kind = TK_SHL
+        if i + 2 < n && src[i + 2] == '=' { kind = TK_SHLEQ; klen = 3 }
+      }
+      if c == '>' && c2 == '>' {
+        kind = TK_SHR
+        if i + 2 < n && src[i + 2] == '=' { kind = TK_SHREQ; klen = 3 }
+      }
       if kind >= 0 {
-        add_tok(kind, 0, i, 2, line)
-        i += 2
+        add_tok(kind, 0, i, klen, line)
+        i += klen
         continue
       }
     }
     if c == '(' || c == ')' || c == '{' || c == '}' || c == '[' ||
        c == ']' || c == ',' || c == ':' || c == ';' || c == '+' ||
        c == '-' || c == '*' || c == '/' || c == '%' || c == '<' ||
-       c == '>' || c == '=' || c == '!' || c == '.' || c == '?' {
+       c == '>' || c == '=' || c == '!' || c == '.' || c == '?' ||
+       c == '&' || c == '|' || c == '^' || c == '~' {
       add_tok(100 + i64(c), 0, i, 1, line)
       i += 1
       continue
@@ -1085,8 +1105,7 @@ fn parse_stmt() -> i64 !io {
     add_child(ndx, parse_expr())
     ret ndx
   }
-  if pk() == TK_ID && (pk1() == sym('=') || pk1() == TK_PLUSEQ ||
-                       pk1() == TK_MINUSEQ || pk1() == TK_MULEQ) {
+  if pk() == TK_ID && is_assign_op(pk1()) {
     vt := adv()
     op := adv()
     ndx := new_node(ND_ASSIGN, line)
@@ -1099,8 +1118,7 @@ fn parse_stmt() -> i64 !io {
     ret ndx
   }
   e := parse_expr()
-  if pk() == sym('=') || pk() == TK_PLUSEQ ||
-     pk() == TK_MINUSEQ || pk() == TK_MULEQ {
+  if is_assign_op(pk()) {
     op := adv()
     if ntag[e] != ND_INDEX && ntag[e] != ND_FIELD {
       die(line, "can only assign to a variable, xs[i] or p.field")
@@ -1114,6 +1132,11 @@ fn parse_stmt() -> i64 !io {
   ndx := new_node(ND_EXPR, line)
   add_child(ndx, e)
   ret ndx
+}
+fn is_assign_op(kind:i64) -> bool {
+  ret kind == sym('=') || kind == TK_PLUSEQ || kind == TK_MINUSEQ ||
+      kind == TK_MULEQ || kind == TK_ANDEQ || kind == TK_OREQ ||
+      kind == TK_XOREQ || kind == TK_SHLEQ || kind == TK_SHREQ
 }
 fn parse_expr() -> i64 !io { ret parse_or() }
 fn parse_or() -> i64 !io {
@@ -1145,8 +1168,59 @@ fn is_cmp(kind:i64) -> bool {
       kind == TK_GE || kind == sym('<') || kind == sym('>')
 }
 fn parse_cmp() -> i64 !io {
-  e := parse_add()
+  // Rust-like: bitwise binds tighter than comparison, so
+  // x & 0xff == 0 is (x & 0xff) == 0 (unlike C)
+  e := parse_bitor()
   for is_cmp(pk()) {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = tkind[op]
+    add_child(ndx, e)
+    add_child(ndx, parse_bitor())
+    e = ndx
+  }
+  ret e
+}
+fn parse_bitor() -> i64 !io {
+  e := parse_bitxor()
+  for pk() == sym('|') {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = sym('|')
+    add_child(ndx, e)
+    add_child(ndx, parse_bitxor())
+    e = ndx
+  }
+  ret e
+}
+fn parse_bitxor() -> i64 !io {
+  e := parse_bitand()
+  for pk() == sym('^') {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = sym('^')
+    add_child(ndx, e)
+    add_child(ndx, parse_bitand())
+    e = ndx
+  }
+  ret e
+}
+fn parse_bitand() -> i64 !io {
+  e := parse_shift()
+  for pk() == sym('&') {
+    op := adv()
+    ndx := new_node(ND_BIN, tline[op])
+    na[ndx] = sym('&')
+    add_child(ndx, e)
+    add_child(ndx, parse_shift())
+    e = ndx
+  }
+  ret e
+}
+fn parse_shift() -> i64 !io {
+  // shift below + - (Rust): a << 1 + 2 is a << (1 + 2)
+  e := parse_add()
+  for pk() == TK_SHL || pk() == TK_SHR {
     op := adv()
     ndx := new_node(ND_BIN, tline[op])
     na[ndx] = tkind[op]
@@ -1181,7 +1255,7 @@ fn parse_mul() -> i64 !io {
   ret e
 }
 fn parse_unary() -> i64 !io {
-  if pk() == sym('-') || pk() == sym('!') {
+  if pk() == sym('-') || pk() == sym('!') || pk() == sym('~') {
     op := adv()
     ndx := new_node(ND_UN, tline[op])
     na[ndx] = tkind[op]
@@ -1798,7 +1872,13 @@ fn check_stmt(st:i64) !io {
     if na[st] == sym('=') {
       fits(ty, val, "assignment")
     } else {
-      if !is_int_ty(ty) && ty != TY_F64 {
+      if na[st] == TK_ANDEQ || na[st] == TK_OREQ ||
+         na[st] == TK_XOREQ || na[st] == TK_SHLEQ ||
+         na[st] == TK_SHREQ {
+        if ty != TY_I64 {
+          die(line, "bitwise compound assignment needs i64 (bitwise is i64-only; write i64(x))")
+        }
+      } else if !is_int_ty(ty) && ty != TY_F64 {
         die(line, "compound assignment needs a number")
       }
       fits(ty, val, "assignment")
@@ -1957,6 +2037,10 @@ fn check_expr(e:i64) -> i64 !io {
       if xt == TY_INT { ty = TY_INT }
       else if xt == TY_I64 || xt == TY_I32 || xt == TY_F64 { ty = xt }
       else { die(line, "unary - needs i64/i32/f64") }
+    } else if na[e] == sym('~') {
+      if xt == TY_INT { ty = TY_INT }
+      else if xt == TY_I64 { ty = TY_I64 }
+      else { die(line, "~ needs i64 (bitwise is i64-only; write i64(x))") }
     } else {
       if xt != TY_BOOL { die(line, "! needs bool") }
       ty = TY_BOOL
@@ -1971,6 +2055,15 @@ fn check_expr(e:i64) -> i64 !io {
         die(line, "&& and || need bool operands")
       }
       ty = TY_BOOL
+    } else if op == sym('&') || op == sym('|') || op == sym('^') ||
+              op == TK_SHL || op == TK_SHR {
+      // i64-only (SWAR width); literals adapt, every other
+      // type converts explicitly: i64(x) & mask
+      if (lt != TY_I64 && lt != TY_INT) ||
+         (rt != TY_I64 && rt != TY_INT) {
+        die(line, "bitwise/shift needs i64 operands (bitwise is i64-only; write i64(x))")
+      }
+      ty = TY_I64
     } else {
       if lt == TY_INT && is_int_ty(rt) {
         literal_fits(rt, nchild[e])
@@ -2421,6 +2514,25 @@ fn fold_expr(e:i64) !io {
        ntag[l] != ND_FLOAT {
       copy_node(e, l); ret
     }
+    // bitwise identities keep evaluation of the other side
+    if op == sym('&') && ntag[r] == ND_INT && nval[r] == 0 - 1 {
+      copy_node(e, l); ret
+    }
+    if op == sym('&') && ntag[l] == ND_INT && nval[l] == 0 - 1 {
+      copy_node(e, r); ret
+    }
+    if (op == sym('|') || op == sym('^')) && ntag[r] == ND_INT &&
+       nval[r] == 0 {
+      copy_node(e, l); ret
+    }
+    if (op == sym('|') || op == sym('^')) && ntag[l] == ND_INT &&
+       nval[l] == 0 {
+      copy_node(e, r); ret
+    }
+    if (op == TK_SHL || op == TK_SHR) && ntag[r] == ND_INT &&
+       (nval[r] & 63) == 0 {
+      copy_node(e, l); ret
+    }
     if ntag[l] == ND_INT && ntag[r] == ND_INT {
       a := nval[l]
       b := nval[r]
@@ -2429,6 +2541,11 @@ fn fold_expr(e:i64) !io {
       else if op == sym('*') { make_int(e, a * b) }
       else if op == sym('/') { if b != 0 { make_int(e, a / b) } }
       else if op == sym('%') { if b != 0 { make_int(e, a % b) } }
+      else if op == sym('&') { make_int(e, a & b) }
+      else if op == sym('|') { make_int(e, a | b) }
+      else if op == sym('^') { make_int(e, a ^ b) }
+      else if op == TK_SHL { make_int(e, a << (b & 63)) }
+      else if op == TK_SHR { make_int(e, a >> (b & 63)) }
       else if op == TK_EQ { make_bool(e, a == b) }
       else if op == TK_NE { make_bool(e, a != b) }
       else if op == TK_LE { make_bool(e, a <= b) }
@@ -2446,6 +2563,12 @@ fn fold_expr(e:i64) !io {
     }
     if na[e] == sym('!') && ntag[x] == ND_BOOL {
       make_bool(e, nval[x] == 0)
+    }
+    if na[e] == sym('~') && ntag[x] == ND_INT {
+      make_int(e, ~nval[x])
+    }
+    if na[e] == sym('~') && ntag[x] == ND_UN && na[x] == sym('~') {
+      copy_node(e, nchild[x])
     }
     ret
   }
@@ -3571,8 +3694,11 @@ fn vec_try(st:i64, lend:i64) -> bool {
     if et < 0 { ret false }
     dstv = nchild[tgt]
     if na[asg] == TK_PLUSEQ || na[asg] == TK_MINUSEQ ||
-       na[asg] == TK_MULEQ {
+       na[asg] == TK_MULEQ || na[asg] == TK_ANDEQ ||
+       na[asg] == TK_OREQ || na[asg] == TK_XOREQ {
       if et == TY_I64 && na[asg] == TK_MULEQ { ret false }
+      if et != TY_I64 && na[asg] != TK_PLUSEQ &&
+         na[asg] != TK_MINUSEQ && na[asg] != TK_MULEQ { ret false }
       op = compound_op(na[asg])
       srcv = dstv
       if vec_index_et(val, ioff, ilen) == et { src2v = nchild[val] }
@@ -3599,8 +3725,11 @@ fn vec_try(st:i64, lend:i64) -> bool {
       prescale = true
     } else if ntag[val] == ND_BIN &&
               (na[val] == sym('+') || na[val] == sym('-') ||
-               na[val] == sym('*')) {
+               na[val] == sym('*') || na[val] == sym('&') ||
+               na[val] == sym('|') || na[val] == sym('^')) {
       if et == TY_I64 && na[val] == sym('*') { ret false }
+      if et != TY_I64 && na[val] != sym('+') &&
+         na[val] != sym('-') && na[val] != sym('*') { ret false }
       op = na[val]
       l := nchild[val]
       r := nnext[l]
@@ -3706,6 +3835,9 @@ fn vec_try(st:i64, lend:i64) -> bool {
         if et == TY_F64 { m = "subpd" } else { m = "psubq" }
       }
       if op == sym('*') { m = "mulpd" }
+      if op == sym('&') { m = "pand" }
+      if op == sym('|') { m = "por" }
+      if op == sym('^') { m = "pxor" }
       if swap {
         o("  movaps xmm1, xmm2\n  ")
         o(m)
@@ -3781,6 +3913,9 @@ fn vec_try(st:i64, lend:i64) -> bool {
       if op != 0 {
         m := "add"
         if op == sym('-') { m = "sub" }
+        if op == sym('&') { m = "and" }
+        if op == sym('|') { m = "or" }
+        if op == sym('^') { m = "xor" }
         if swap {
           o("  mov r11, r9\n  ")
           o(m)
@@ -3977,11 +4112,21 @@ fn gen_stmt(st:i64) !io {
         gen_expr(val)
         reg := callee_reg(lslot[li] - 1000000)
         if is_x86() {
-          if na[st] == TK_PLUSEQ { o("  add ") }
-          else if na[st] == TK_MINUSEQ { o("  sub ") }
-          else { o("  imul ") }
-          o(reg)
-          o(", rax\n")
+          if na[st] == TK_SHLEQ || na[st] == TK_SHREQ {
+            o("  mov rcx, rax\n")
+            if na[st] == TK_SHLEQ { o("  shl ") } else { o("  sar ") }
+            o(reg)
+            o(", cl\n")
+          } else {
+            if na[st] == TK_PLUSEQ { o("  add ") }
+            else if na[st] == TK_MINUSEQ { o("  sub ") }
+            else if na[st] == TK_ANDEQ { o("  and ") }
+            else if na[st] == TK_OREQ { o("  or ") }
+            else if na[st] == TK_XOREQ { o("  xor ") }
+            else { o("  imul ") }
+            o(reg)
+            o(", rax\n")
+          }
           if nty[tgt] == TY_U8 {
             o("  and ")
             o(reg)
@@ -4002,6 +4147,11 @@ fn gen_stmt(st:i64) !io {
         } else {
           if na[st] == TK_PLUSEQ { o("  add ") }
           else if na[st] == TK_MINUSEQ { o("  sub ") }
+          else if na[st] == TK_ANDEQ { o("  and ") }
+          else if na[st] == TK_OREQ { o("  or ") }
+          else if na[st] == TK_XOREQ { o("  xor ") }
+          else if na[st] == TK_SHLEQ { o("  sll ") }
+          else if na[st] == TK_SHREQ { o("  sra ") }
           else { o("  mul ") }
           o(reg)
           o(", ")
@@ -4296,6 +4446,11 @@ fn gen_stmt(st:i64) !io {
 fn compound_op(kind:i64) -> i64 {
   if kind == TK_PLUSEQ { ret sym('+') }
   if kind == TK_MINUSEQ { ret sym('-') }
+  if kind == TK_ANDEQ { ret sym('&') }
+  if kind == TK_OREQ { ret sym('|') }
+  if kind == TK_XOREQ { ret sym('^') }
+  if kind == TK_SHLEQ { ret TK_SHL }
+  if kind == TK_SHREQ { ret TK_SHR }
   ret sym('*')
 }
 // field address in primary; returns field type via nty[e]
@@ -4478,11 +4633,21 @@ fn emit_binop(op:i64, ty:i64) {
       o("  mov r8, rax\n  mov rax, rcx\n  cqo\n  idiv r8\n")
       if op == sym('%') { o("  mov rax, rdx\n") }
       emit_label(lend)
-    } else if op == sym('+') || op == sym('-') || op == sym('*') {
+    } else if op == TK_SHL || op == TK_SHR {
+      // rax=count, rcx=left -> rax=left, rcx=count (cl);
+      // hw masks count to 6 bits; sar is arithmetic
+      o("  xchg rax, rcx\n")
+      if op == TK_SHL { o("  shl rax, cl\n") }
+      else { o("  sar rax, cl\n") }
+    } else if op == sym('+') || op == sym('-') || op == sym('*') ||
+              op == sym('&') || op == sym('|') || op == sym('^') {
       o("  xchg rax, rcx\n")
       if op == sym('+') { o("  add rax, rcx\n") }
       if op == sym('-') { o("  sub rax, rcx\n") }
       if op == sym('*') { o("  imul rax, rcx\n") }
+      if op == sym('&') { o("  and rax, rcx\n") }
+      if op == sym('|') { o("  or rax, rcx\n") }
+      if op == sym('^') { o("  xor rax, rcx\n") }
     } else {
       o("  cmp rcx, rax\n")
       if op == TK_EQ { o("  sete al\n") }
@@ -4503,6 +4668,11 @@ fn emit_binop(op:i64, ty:i64) {
     else if op == sym('*') { o("  mul a0, t1, a0\n") }
     else if op == sym('/') { o("  div a0, t1, a0\n") }
     else if op == sym('%') { o("  rem a0, t1, a0\n") }
+    else if op == sym('&') { o("  and a0, t1, a0\n") }
+    else if op == sym('|') { o("  or a0, t1, a0\n") }
+    else if op == sym('^') { o("  xor a0, t1, a0\n") }
+    else if op == TK_SHL { o("  sll a0, t1, a0\n") }
+    else if op == TK_SHR { o("  sra a0, t1, a0\n") }
     else if op == sym('<') { o("  slt a0, t1, a0\n") }
     else if op == sym('>') { o("  slt a0, a0, t1\n") }
     else if op == TK_EQ { o("  xor a0, t1, a0\n  seqz a0, a0\n") }
@@ -4537,10 +4707,20 @@ fn emit_binop_left_primary(op:i64, ty:i64) {
     if op == sym('+') { o("  add rax, rcx\n") }
     if op == sym('-') { o("  sub rax, rcx\n") }
     if op == sym('*') { o("  imul rax, rcx\n") }
+    if op == sym('&') { o("  and rax, rcx\n") }
+    if op == sym('|') { o("  or rax, rcx\n") }
+    if op == sym('^') { o("  xor rax, rcx\n") }
+    if op == TK_SHL { o("  shl rax, cl\n") }
+    if op == TK_SHR { o("  sar rax, cl\n") }
   } else {
     if op == sym('+') { o("  add a0, a0, t1\n") }
     if op == sym('-') { o("  sub a0, a0, t1\n") }
     if op == sym('*') { o("  mul a0, a0, t1\n") }
+    if op == sym('&') { o("  and a0, a0, t1\n") }
+    if op == sym('|') { o("  or a0, a0, t1\n") }
+    if op == sym('^') { o("  xor a0, a0, t1\n") }
+    if op == TK_SHL { o("  sll a0, a0, t1\n") }
+    if op == TK_SHR { o("  sra a0, a0, t1\n") }
   }
   wrap_ty(ty)
 }
@@ -4880,6 +5060,8 @@ fn gen_expr(e:i64) !io {
       } else if is_x86() { o("  neg rax\n") }
       else { o("  neg a0, a0\n") }
       if nty[e] == TY_I32 { wrap_ty(TY_I32) }
+    } else if na[e] == sym('~') {
+      if is_x86() { o("  not rax\n") } else { o("  not a0, a0\n") }
     } else {
       if is_x86() { o("  xor rax, 1\n") } else { o("  xori a0, a0, 1\n") }
     }

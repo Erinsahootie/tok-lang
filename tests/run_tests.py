@@ -319,6 +319,47 @@ fn main() !io {
 }
 """, "true 8\n", 0),
 
+ ("bitwise", "fn main() !io { x := 0x1234; print(x & 0xff);"
+             " print(\" \"); print(x | 0x0f00); print(\" \");"
+             " print(x ^ 0xffff); print(\" \"); print(~0);"
+             " print(\" \"); print(~x & 0xff); print(\"\\n\") }",
+  "52 7988 60875 -1 203\n", 0),
+ ("bitwise-precedence",
+  "fn main() !io { print(1 | 2 & 3 ^ 4 << 1); print(\" \");"
+  " print(6 & 3 == 2); print(\" \"); print(1 << 2 + 1);"
+  " print(\" \"); print(8 >> 1 + 1); print(\" \");"
+  " print(true && 1 & 1 == 1); print(\"\\n\") }",
+  "11 true 8 2 true\n", 0),
+ ("shift-mask-arith",
+  "fn main() !io { print(1 << 64); print(\" \");"
+  " print(1 << 65); print(\" \"); print(-256 >> 4);"
+  " print(\" \"); print(-1 >> 63); print(\" \");"
+  " n := 0 - 1; print(8 >> n); print(\" \");"
+  " print(1 << n); print(\"\\n\") }",
+  "1 2 -16 -1 0 -9223372036854775808\n", 0),
+ ("bitwise-compound",
+  "struct P { x:i64 } fn main() !io { y := 5; y <<= 3; y |= 2;"
+  " y &= 0x3c; y ^= 0xff; y >>= 2; print(y); print(\" \");"
+  " xs := [16, 32]; xs[0] >>= 2; xs[1] |= 1; print(xs[0] + xs[1]);"
+  " print(\" \"); p := P{x: 240}; p.x &= 0x0f; p.x <<= 4;"
+  " print(p.x); print(\"\\n\") }",
+  "53 37 0\n", 0),
+ ("bitwise-swar-pack",
+  "fn pack(r:i64, g:i64, b:i64, a:i64) -> i64 {"
+  " ret (r << 24) | (g << 16) | (b << 8) | a }"
+  " fn main() !io { px := pack(0x12, 0x34, 0x56, 0x78);"
+  " print(px); print(\" \"); print((px >> 16) & 0xff);"
+  " print(\"\\n\") }",
+  "305419896 52\n", 0),
+ ("bitwise-vec-map",
+  "fn main() !io { a := alloc(i64, 7); b := alloc(i64, 7);"
+  " for i in 0..len(a) { a[i] = i * 37 }"
+  " for i in 0..len(b) { b[i] = a[i] & 0x0f }"
+  " for i in 0..len(a) { a[i] ^= 0xff }"
+  " s := 0; for i in 0..len(b) { s += b[i] + a[i] }"
+  " print(s); print(\"\\n\") }",
+  "1065\n", 0),
+
 ]
 
 # (name, source, substring expected in the compile error)
@@ -406,6 +447,13 @@ ERR_CASES = [
  ("err-ok-no-context", "fn main() !io { x := ok(1); print(1) }", "needs a !T context"),
  ("err-double-result", "fn f() -> !!i64 { ret ok(1) } fn main() !io { print(1) }", "one ! is enough"),
  ("err-slice-of-result", "fn f(xs:[]!i64) -> i64 { ret 1 } fn main() !io { print(1) }", "slice of !T"),
+ ("bitwise-f64", "fn main() !io { print(1.5 & 1) }", "i64-only"),
+ ("bitwise-u8", "fn main() !io { x := u8(3); print(x & 1) }", "i64-only"),
+ ("bitwise-bool", "fn main() !io { print(true & false) }", "i64-only"),
+ ("bitnot-f64", "fn main() !io { print(~1.5) }", "i64-only"),
+ ("shift-f64-count", "fn main() !io { print(1 << 1.5) }", "i64-only"),
+ ("bitwise-compound-u8", "fn main() !io { x := u8(3); x &= 1; print(x) }",
+  "i64-only"),
  ("float-mod", "fn main() !io { print(1.5 % 1.0) }", "% needs integers"),
  ("float-int-mix", "fn main() !io { x := 1; print(x + 1.5) }", "differ"),
  ("err-match-not-exhaustive", "fn f() -> !i64 { ret ok(1) } fn main() !io { print(match f() { Ok(v) => v }) }", "not exhaustive"),

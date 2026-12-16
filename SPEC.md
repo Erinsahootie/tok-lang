@@ -142,8 +142,13 @@ Rules:
 ## 4. Expressions **[subset]**
 
 Precedence, low to high: `||`, `&&`, comparison
-(`== != < <= > >=`), `+ -`, `* / %`, unary `- !`, indexing `xs[i]`,
-calls. Parentheses group. `&&`/`||` short-circuit.
+(`== != < <= > >=`), `|`, `^`, `&`, `<< >>`, `+ -`, `* / %`,
+unary `- ! ~`, indexing `xs[i]`, calls. Parentheses group.
+`&&`/`||` short-circuit. This is Rust-like, not C-like: bitwise
+binds tighter than comparison, so `x & 0xff == 0` is
+`(x & 0xff) == 0`, and shift sits below `+ -`, so `a << 1 + 2`
+is `a << (1 + 2)`. Single `&`/`|` are bitwise; `&&`/`||` are
+the short-circuit logical operators on `bool`.
 
 - Arithmetic on `i64`/`i32`/`u8` **wraps** modulo 2ⁿ — defined,
   always, on every target, optimised or not (including narrow
@@ -154,6 +159,21 @@ calls. Parentheses group. `&&`/`||` short-circuit.
   `trap: division by zero`, exits 1. `i64` minimum `/ -1` wraps
   to `i64` minimum and `% -1` is 0 on every target (x86-64
   special-cases it; `idiv` would otherwise raise SIGFPE).
+- Bitwise `& | ^`, unary `~`, and shifts `<< >>` are
+  **i64-only** (the SWAR width): both operands must be `i64`
+  (untyped literals adapt); `f64`/`i32`/`u8`/`bool` operands
+  are compile errors — convert explicitly, `i64(x) & 0xff`.
+  `>>` is arithmetic (sign-extending). The shift count is
+  **masked to 6 bits** (`count & 63`) on every target, exactly
+  as the hardware does: `1 << 64` is 1, `8 >> -1` is
+  `8 >> 63`. No trap, no undefined behaviour. Compound forms
+  `&= |= ^= <<= >>=` assign in place (variable, `xs[i]`, or
+  struct field), also i64-only. The optimiser constant-folds
+  bitwise/shift expressions, applies identities that keep
+  evaluation of the other side (`x & -1`, `x | 0`, `x ^ 0`,
+  `x << 0`, `~~x`), and vectorises proven i64 `& | ^`
+  elementwise maps (SSE2 `pand`/`por`/`pxor`, §10); shifts
+  stay scalar.
 - An untyped literal adapting to a narrow type must fit it,
   including negated literals and literals in binary operations:
   `ret -1` from a `u8` function and `x + 300` on a `u8` are
@@ -720,7 +740,7 @@ could make inconsistently and a class of bugs that comes with it.
 In the spec but **not yet in the subset**: `ptr T`
 (pointers are `i64` + `addr()` today, §9),
 named arenas with free,
-shifts `<<`/`>>`, bitwise `& | ^`, nested slices (`[][]u8`),
+nested slices (`[][]u8`),
 slices/arrays of `!T`, more than 6 (x86-64) / 8 (RISC-V)
 argument registers for Tok functions (extern calls spill to
 the stack, §9), `arm64-macos` codegen in `tokc.tok`

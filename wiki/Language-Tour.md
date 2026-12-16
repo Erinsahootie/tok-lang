@@ -100,7 +100,7 @@ struct to C as a real pointer. See `examples/structs.tok`.
 
 ## What is not there yet
 
-Raw pointers, shifts/bitwise operators,
+Raw pointers and named arenas,
 nested slices, and named arenas are specified but not
 implemented. Modules (`use`), error values (`!T`, `?`) and
 floats (`f64`) have landed — see `examples/modules/`,

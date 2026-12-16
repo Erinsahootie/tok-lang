@@ -80,7 +80,7 @@ one global arena with `arena_mark`/`arena_reset` reclaim, and
 `extern fn` C interop (including f64 per platform ABI) — all in
 both compilers, except `arm64-macos` codegen, which is
 `tokc.py`-only in this stage (`tokc.tok` does not emit arm64 yet).
-Raw pointers, shifts/bitwise operators, and named arenas are
+Raw pointers and named arenas are
 designed in the specification but **not yet implemented** — see
 [[FAQ]]. Twin goals: fewest tokens, fastest compiled code;
 `bench/` measures both against C `clang -O2` and clang still

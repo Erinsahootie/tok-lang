@@ -10,6 +10,23 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Bitwise/shift operators in both compilers (arm64-macos
+  tokc.py-only, as usual): `& | ^ ~ << >>` plus compound
+  `&= |= ^= <<= >>=`, for SWAR-style packed-lane work
+  (tok-ui blending). i64-only — `f64`/`i32`/`u8`/`bool`
+  operands are compile errors, convert with `i64(x)`.
+  Rust-like precedence: shift > `&` > `^` > `|`, all above
+  comparison (`x & 0xff == 0` is `(x & 0xff) == 0`), shift
+  below `+ -`. `>>` arithmetic; shift count masked `& 63`
+  on every target (hardware semantics, no trap). Optimiser
+  constant-folds, applies evaluation-preserving identities,
+  and vectorises proven i64 `& | ^` maps (pand/por/pxor);
+  shifts stay scalar. SPEC §4, books, llms.txt updated.
+  Platform 75/0, version pass, bootstrap fixpoint
+  byte-identical; x86-64 run/differential green (RISC-V
+  run proof pending emulator rebuild in sandbox; RISC-V
+  assembly assembles clean).
+
 - `export fn` + `--lib` in both compilers (arm64-macos
   tokc.py-only, as usual): Tok as a static library for a
   C/Rust host. `--lib` emits no entry point and requires no
