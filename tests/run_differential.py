@@ -85,6 +85,60 @@ for name in sorted(os.listdir(exdir)):
     if name.endswith(".tok") and name != "bench.tok":
         corpus.append((name, open(os.path.join(exdir, name)).read()))
 corpus += [(f"gen{i}", s) for i, s in enumerate(generated())]
+# vectorisation idioms (bench/VECTORISATION.md): opt must agree
+# with --no-opt on map/fill/copy/sum, remainders (odd lengths),
+# overlapping sub() views (scalar fallback), short src (trap),
+# in-place ops, and f64 reduction (never vectorised: order kept)
+for n in (0, 1, 2, 3, 7, 64):
+    corpus.append((f"vec-map{n}",
+        f"fn main() !io {{ a := alloc(f64, {n}); b := alloc(f64, {n});"
+        f" for i in 0..len(a) {{ a[i] = 1.5 }}"
+        f" for i in 0..len(b) {{ b[i] = a[i] * 3.0 }}"
+        f" s := 0.0; for i in 0..len(b) {{ s += b[i] }}"
+        f" print(s); print(\"\\n\") }}"))
+    corpus.append((f"vec-sum{n}",
+        f"fn main() !io {{ c := alloc(i64, {n});"
+        f" for i in 0..len(c) {{ c[i] = i * 3 - 1 }}"
+        f" s := 5; for i in 0..len(c) {{ s += c[i] }}"
+        f" print(s); print(\"\\n\") }}"))
+corpus += [
+    ("vec-overlap-fwd",
+     "fn main() !io { c := alloc(i64, 8);"
+     " for i in 0..len(c) { c[i] = i }"
+     " d := sub(c, 1, 8);"
+     " for i in 0..len(d) { d[i] = c[i] + 100 }"
+     " for i in 0..len(c) { print(c[i]); print(\" \") }"
+     " print(\"\\n\") }"),
+    ("vec-overlap-back",
+     "fn main() !io { c := alloc(i64, 8);"
+     " for i in 0..len(c) { c[i] = i }"
+     " d := sub(c, 0, 7); e := sub(c, 1, 8);"
+     " for i in 0..len(d) { d[i] = e[i] + 100 }"
+     " for i in 0..len(c) { print(c[i]); print(\" \") }"
+     " print(\"\\n\") }"),
+    ("vec-inplace",
+     "fn main() !io { a := alloc(f64, 5);"
+     " for i in 0..len(a) { a[i] = 2.0 }"
+     " for i in 0..len(a) { a[i] *= a[i] }"
+     " for i in 0..len(a) { a[i] = 10.0 - a[i] }"
+     " print(a[4]); print(\"\\n\") }"),
+    ("vec-two-src",
+     "fn main() !io { a := alloc(i64, 9); b := alloc(i64, 9);"
+     " d := alloc(i64, 9);"
+     " for i in 0..len(a) { a[i] = i }"
+     " for i in 0..len(b) { b[i] = i * 10 }"
+     " for i in 0..len(d) { d[i] = b[i] - a[i] }"
+     " print(d[8]); print(\"\\n\") }"),
+    ("vec-short-src-trap",
+     "fn main() !io { a := alloc(i64, 8); b := alloc(i64, 3);"
+     " for i in 0..len(a) { a[i] = b[i] + 1 }"
+     " print(a[0]); print(\"\\n\") }"),
+    ("vec-f64-reduction-order",
+     "fn main() !io { a := alloc(f64, 4);"
+     " a[0] = 1e16; a[1] = 1.0; a[2] = -1e16; a[3] = 1.0;"
+     " s := 0.0; for i in 0..len(a) { s += a[i] }"
+     " print(s); print(\"\\n\") }"),
+]
 
 for idx, (name, src) in enumerate(corpus):
     try:

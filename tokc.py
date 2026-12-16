@@ -1820,6 +1820,267 @@ class Gen:
         for st in stmts: s.stmt(st)
         s.scopes.pop(); s.env=saved
 
+    # ---- vectorisation (x86-64 SSE2, 2 lanes; bench/VECTORISATION.md)
+    # Only proven idioms: elementwise map/fill/copy and i64 sum
+    # reduction over 0..len(x). Runtime length + overlap checks
+    # gate the vector path; any doubt falls back to the scalar
+    # loop unchanged, so bounds traps and aliasing semantics are
+    # preserved exactly. f64 reductions are NOT vectorised: FP
+    # reassociation is not licensed, order must be preserved.
+    # i64 multiply is not vectorised: SSE2 has no packed 64-bit
+    # multiply. Unaligned loads/stores throughout: alloc is
+    # 16-byte aligned but sub() views may shift by one element.
+    def vec_pattern(s,st):
+        if not s.opt or s.t.arch!="x86": return None
+        if st[3][0]!="int" or st[3][2]!=0: return None
+        if st[4][0]!="call" or st[4][2]!="len" or \
+           len(st[4][3])!=1 or st[4][3][0][0]!="var": return None
+        hi_name=st[4][3][0][2]; ivar=st[2]
+        if len(st[5])!=1 or st[5][0][0]!="assign": return None
+        _,_,tgt,op,val=st[5][0]
+        def slice_et(name):
+            ty=s.env.get(name)
+            if ty in ("[]i64","[]f64"): return ty[2:]
+            return None
+        def is_index(e):
+            return e[0]=="index" and e[2][0]=="var" and \
+                   e[3][0]=="var" and e[3][2]==ivar and \
+                   slice_et(e[2][2]) is not None
+        def scalar(e,et):
+            bits=s.float_literal_bits(e)
+            if et=="f64" and bits is not None:
+                return ("const",bits)
+            if et=="i64" and e[0]=="int":
+                return ("const",_wrap64(e[2]))
+            if e[0]=="var" and e[2]!=ivar and \
+               s.env.get(e[2])==et:
+                return ("var",e[2])
+            return None
+        # i64 sum reduction: s += a[i]  /  s = s + a[i]
+        if tgt[0]=="var" and s.env.get(tgt[2])=="i64" and \
+           tgt[2]!=ivar:
+            src=None
+            if op=="+=" and is_index(val) and \
+               slice_et(val[2][2])=="i64":
+                src=val[2][2]
+            elif op=="=" and val[0]=="bin" and val[2]=="+" and \
+                 ((val[3][0]=="var" and val[3][2]==tgt[2] and
+                   is_index(val[4])) or
+                  (val[4][0]=="var" and val[4][2]==tgt[2] and
+                   is_index(val[3]))):
+                idx=val[4] if val[3][0]=="var" else val[3]
+                if slice_et(idx[2][2])=="i64": src=idx[2][2]
+            if src and hi_name==src:
+                return {"kind":"sum","src":src,"acc":tgt[2],
+                        "hi":hi_name,"et":"i64"}
+            return None
+        # elementwise: a[i] = expr / a[i] op= expr
+        if not is_index(tgt): return None
+        dst=tgt[2][2]; et=slice_et(dst)
+        if op in ("+=","-=","*="):
+            if et=="i64" and op=="*=": return None
+            val=("bin",val[1],op[0],tgt,val); op="="
+        if op!="=": return None
+        pat={"kind":"map","dst":dst,"et":et,"hi":hi_name,
+             "src":None,"src2":None,"scalar":None,"op":None,
+             "swap":False,"prescale":False}
+        if is_index(val):
+            if slice_et(val[2][2])!=et: return None
+            pat["src"]=val[2][2]; return pat
+        sc=scalar(val,et)
+        if sc is not None:
+            pat["scalar"]=sc; return pat
+        if val[0]=="bin" and val[2] in ("+","-") and et=="f64" and \
+           val[3][0]=="bin" and val[3][2]=="*" and \
+           is_index(val[3][3]) and scalar(val[3][4],et) is not None and \
+           is_index(val[4]):
+            # a[i] = b[i] * c +/- d[i]: mul then add, no FMA
+            if slice_et(val[3][3][2][2])!=et or \
+               slice_et(val[4][2][2])!=et: return None
+            pat["src"]=val[3][3][2][2]; pat["src2"]=val[4][2][2]
+            pat["scalar"]=scalar(val[3][4],et); pat["op"]=val[2]
+            pat["prescale"]=True
+            return pat
+        if val[0]=="bin" and val[2] in ("+","-","*"):
+            if et=="i64" and val[2]=="*": return None
+            l,r=val[3],val[4]; pat["op"]=val[2]
+            if is_index(l) and is_index(r):
+                if slice_et(l[2][2])!=et or \
+                   slice_et(r[2][2])!=et: return None
+                pat["src"]=l[2][2]; pat["src2"]=r[2][2]
+                return pat
+            if is_index(l) and scalar(r,et) is not None:
+                if slice_et(l[2][2])!=et: return None
+                pat["src"]=l[2][2]; pat["scalar"]=scalar(r,et)
+                return pat
+            if is_index(r) and scalar(l,et) is not None:
+                if slice_et(r[2][2])!=et: return None
+                pat["src"]=r[2][2]; pat["scalar"]=scalar(l,et)
+                pat["swap"]=val[2]=="-"
+                return pat
+        return None
+
+    def vec_slice(s,name,ptr_reg):
+        """ptr_reg = slice ptr; rax = slice len (x86 only)."""
+        t=s.t; off=s.lookup_slot(name)
+        if isinstance(off,tuple):
+            t.e(f"  mov {ptr_reg}, [rip+__g_{off[1]}]")
+            t.e(f"  mov rax, [rip+__g_{off[1]}+8]")
+        else:
+            t.e(f"  mov {ptr_reg}, [rbp{off:+d}]")
+            t.e(f"  mov rax, [rbp{off+8:+d}]")
+
+    def vec_scalar_rax(s,sc):
+        t=s.t
+        if sc[0]=="const":
+            t.e(f"  mov rax, {sc[1]}"); return
+        off=s.lookup_slot(sc[1])
+        if isinstance(off,tuple) and off[0]=="f":
+            t.e(f"  movq rax, {off[1]}")
+        elif isinstance(off,tuple) and off[0]=="r":
+            t.e(f"  mov rax, {off[1]}")
+        elif isinstance(off,tuple):
+            t.e(f"  mov rax, [rip+__g_{off[1]}]")
+        else:
+            t.e(f"  mov rax, [rbp{off:+d}]")
+
+    def emit_vec(s,pat,var_off,hi_off,lscalar,lend):
+        t=s.t; et=pat["et"]
+        t.comment("vectorised loop (SSE2 2-lane); runtime "
+                  "length/overlap checks, scalar fallback")
+        t.e(f"  mov rdx, [rbp{hi_off:+d}]")   # n
+        t.e("  cmp rdx, 2"); t.e(f"  jl {lscalar}")
+        t.e("  mov rax, 1152921504606846976")
+        t.e("  cmp rdx, rax"); t.e(f"  jae {lscalar}")
+        slices=[]
+        if pat["kind"]=="map": slices.append((pat["dst"],"rsi"))
+        if pat["src"]: slices.append((pat["src"],"rdi"))
+        if pat.get("src2"): slices.append((pat["src2"],"r8"))
+        seen=set()
+        for name,reg in slices:
+            if name in seen:
+                # same slice again: ptr already loaded in its
+                # first register; copy if a different reg wants it
+                first=[r for n2,r in slices if n2==name][0]
+                if reg!=first: t.e(f"  mov {reg}, {first}")
+                continue
+            seen.add(name)
+            s.vec_slice(name,reg)
+            if name!=pat["hi"]:
+                t.e("  cmp rax, rdx"); t.e(f"  jl {lscalar}")
+        if pat["kind"]=="map":
+            for name,reg in slices[1:]:
+                if name==pat["dst"]: continue
+                lok=s.new_label("vecok")
+                t.e(f"  cmp {reg}, rsi"); t.e(f"  je {lok}")
+                t.e("  lea r9, [rsi+rdx*8]")
+                t.e(f"  cmp {reg}, r9"); t.e(f"  jae {lok}")
+                t.e(f"  lea r9, [{reg}+rdx*8]")
+                t.e("  cmp rsi, r9"); t.e(f"  jae {lok}")
+                t.e(f"  jmp {lscalar}"); t.label(lok)
+        if pat.get("scalar") is not None:
+            s.vec_scalar_rax(pat["scalar"])
+            t.e("  mov r9, rax")
+            t.e("  movq xmm2, rax")
+            t.e("  shufpd xmm2, xmm2, 0")
+        lvec=s.new_label("vec"); lrem=s.new_label("vecrem")
+        t.e("  xor rcx, rcx")
+        t.e("  mov r10, rdx"); t.e("  and r10, -2")
+        if pat["kind"]=="sum": t.e("  pxor xmm0, xmm0")
+        t.label(lvec)
+        t.e("  cmp rcx, r10"); t.e(f"  jae {lrem}")
+        if pat["kind"]=="sum":
+            t.e("  movupd xmm1, [rdi+rcx*8]")
+            t.e("  paddq xmm0, xmm1")
+        else:
+            if pat["src"]:
+                t.e("  movupd xmm0, [rdi+rcx*8]")
+            else:
+                t.e("  movaps xmm0, xmm2")
+            if pat.get("prescale"):
+                t.e("  mulpd xmm0, xmm2")
+            if pat["op"]:
+                if pat.get("src2"):
+                    t.e("  movupd xmm1, [r8+rcx*8]"); rhs="xmm1"
+                else:
+                    rhs="xmm2"
+                if et=="f64":
+                    m={"+":"addpd","-":"subpd","*":"mulpd"}[pat["op"]]
+                else:
+                    m={"+":"paddq","-":"psubq"}[pat["op"]]
+                if pat["swap"]:
+                    t.e("  movaps xmm1, xmm2")
+                    t.e(f"  {m} xmm1, xmm0")
+                    t.e("  movaps xmm0, xmm1")
+                else:
+                    t.e(f"  {m} xmm0, {rhs}")
+            t.e("  movupd [rsi+rcx*8], xmm0")
+        t.e("  add rcx, 2"); t.e(f"  jmp {lvec}")
+        t.label(lrem)
+        if pat["kind"]=="sum":
+            t.e("  movq rax, xmm0")
+            t.e("  psrldq xmm0, 8"); t.e("  movq r9, xmm0")
+            t.e("  add rax, r9")
+            ldone=s.new_label("vecdone")
+            t.e("  cmp rcx, rdx"); t.e(f"  jae {ldone}")
+            t.e("  add rax, [rdi+rcx*8]")
+            t.label(ldone)
+            off=s.lookup_slot(pat["acc"])
+            if isinstance(off,tuple) and off[0]=="r":
+                t.e(f"  add {off[1]}, rax")
+            elif isinstance(off,tuple):
+                t.e(f"  add [rip+__g_{off[1]}], rax")
+            else:
+                t.e(f"  add [rbp{off:+d}], rax")
+        else:
+            ldone=s.new_label("vecdone")
+            t.e("  cmp rcx, rdx"); t.e(f"  jae {ldone}")
+            if et=="f64":
+                if pat["src"]:
+                    t.e("  movsd xmm0, [rdi+rcx*8]")
+                else:
+                    t.e("  movaps xmm0, xmm2")
+                if pat.get("prescale"):
+                    t.e("  mulsd xmm0, xmm2")
+                if pat["op"]:
+                    if pat.get("src2"):
+                        t.e("  movsd xmm1, [r8+rcx*8]"); rhs="xmm1"
+                    else:
+                        rhs="xmm2"
+                    m={"+":"addsd","-":"subsd","*":"mulsd"}[pat["op"]]
+                    if pat["swap"]:
+                        t.e("  movaps xmm1, xmm2")
+                        t.e(f"  {m} xmm1, xmm0")
+                        t.e("  movaps xmm0, xmm1")
+                    else:
+                        t.e(f"  {m} xmm0, {rhs}")
+                t.e("  movsd [rsi+rcx*8], xmm0")
+            else:
+                if pat["src"]:
+                    t.e("  mov rax, [rdi+rcx*8]")
+                else:
+                    t.e("  mov rax, r9")
+                if pat["op"]:
+                    if pat.get("src2"):
+                        t.e("  mov r11, [r8+rcx*8]"); rhs="r11"
+                    else:
+                        rhs="r9"
+                    m={"+":"add","-":"sub"}[pat["op"]]
+                    if pat["swap"]:
+                        t.e("  mov r11, r9")
+                        t.e(f"  {m} r11, rax")
+                        t.e("  mov rax, r11")
+                    else:
+                        t.e(f"  {m} rax, {rhs}")
+                t.e("  mov [rsi+rcx*8], rax")
+            t.label(ldone)
+        if isinstance(var_off,tuple) and var_off[0]=="r":
+            t.e(f"  mov {var_off[1]}, rdx")
+        else:
+            t.e(f"  mov [rbp{var_off:+d}], rdx")
+        t.e(f"  jmp {lend}")
+        t.label(lscalar)
+
     def stmt(s,st):
         t=s.t; tag,line=st[0],st[1]
         s.src_comment(line)
@@ -2018,6 +2279,10 @@ class Gen:
             s.expr(st[3],"i64"); t.store_local(var_off)
             s.expr(st[4],"i64"); t.store_local(hi_off)
             ltop=s.new_label("for"); lcont=s.new_label("cont"); lend=s.new_label("endfor")
+            pat=s.vec_pattern(st)
+            if pat is not None:
+                s.emit_vec(pat,var_off,hi_off,
+                           s.new_label("vecscalar"),lend)
             t.label(ltop)
             if s.opt and isinstance(var_off,tuple) and var_off[0]=="r":
                 if t.arch=="riscv":

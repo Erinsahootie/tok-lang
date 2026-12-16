@@ -703,7 +703,10 @@ fixpoint byte-identical — §15).
   calls where the ABI makes them caller-saved; pure `f64`
   arithmetic trees (no calls in the tree) evaluate in float temp
   registers. Declare hot floats early; keep call-free arithmetic
-  in one expression. No vectorisation yet (SPEC §10 rationale).
+  in one expression. Vectorisation: x86-64 SSE2 2-lane for
+  proven `0..len(x)` map/fill/copy and i64 sum idioms, runtime
+  overlap/length guards with scalar fallback; f64 reductions
+  never reassociated (SPEC §10, bench/VECTORISATION.md).
 - Tail calls (§6) and peephole cleanup (push/pop pairs, self-moves,
   jump-to-next-label).
 - Defined behaviour is preserved: a folded expression traps exactly when

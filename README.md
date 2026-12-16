@@ -59,7 +59,7 @@ Family version **0.2.0**, semantic versioning bumped by stage
 - **Tests:** language 268/0, self-host 71/0, differential 249/0,
   platform 65/0, tools 103/103, MCP 55/55, web IDE 147 AI + 47
   engine, native IDE selftest 128 PASS.
-- **Next:** vectorisation (float register allocation landed;
+- **Next:** AVX2 vectorisation behind cpuid (SSE2 2-lane landed;
   Tok writes in fewer tokens than C in our benchmarks and the
   float kernels are now at parity with clang `-O2` within
   noise, but clang still wins the integer/scan races —
@@ -267,9 +267,10 @@ locals and loop variables in callee-saved registers, float
 register allocation (first eight `f64` locals/params in
 `xmm8`–`xmm15` / `fs0`–`fs7`, pure float arithmetic trees in
 float temp registers, pooled float literals), tail calls,
-peephole cleanup. No vectoriser yet — deferred with rationale
-in SPEC §10 (aliasing/bounds/alignment proofs, remainder
-handling, CPU-feature dispatch, FP reassociation rules). Optimised assembly stays source-annotated and
+peephole cleanup, and SSE2 2-lane vectorisation of proven
+`0..len(x)` map/fill/copy + i64 sum idioms on x86-64 (runtime
+length/overlap guards, scalar fallback; f64 reductions never
+reassociated — SPEC §10, bench/VECTORISATION.md). Optimised assembly stays source-annotated and
 comments say what was removed and why.
 
 `examples/bench.tok`, same source and output: x86-64 native
@@ -322,7 +323,7 @@ check bounds/div-zero behaviour at runtime.
 ## Benchmarks: fewest tokens, fastest code — the evidence
 
 Twin goals: fewest tokens to write, fastest compiled code.
-`bench/run_bench.py` runs the same seven programs in Tok
+`bench/run_bench.py` runs the same eight programs in Tok
 (optimised) and C (`clang -O2`), median of 5, outputs checked
 equal; Rust timings are not claimed (no `rustc` in the sandbox
 where these were measured). Measured 2026-12-15 in the sandbox:
@@ -330,21 +331,24 @@ where these were measured). Measured 2026-12-15 in the sandbox:
 | program | Tok tokens | C tokens | Tok s | Tok --no-opt s | C -O2 s |
 |---|---:|---:|---:|---:|---:|
 | fib | 82 | 102 | 0.020 | 0.023 | 0.011 |
-| loopsum | 120 | 187 | 0.124 | 0.587 | 0.044 |
+| loopsum | 120 | 187 | 0.075 | 0.576 | 0.044 |
 | sieve | 171 | 220 | 0.023 | 0.033 | 0.011 |
 | floatloop | 65 | 102 | 0.161 | 0.676 | 0.165 |
 | dot | 174 | 257 | 0.034 | 0.130 | 0.025 |
 | mandel | 275 | 339 | 0.151 | 0.326 | 0.134 |
-| strscan | 189 | 270 | 0.887 | 1.057 | 0.125 |
+| strscan | 189 | 270 | 0.882 | 1.034 | 0.126 |
+| vec | 311 | 442 | 0.016 | 0.088 | 0.008 |
 
 Honest reading: Tok is consistently fewer tokens to write.
 Float register allocation took floatloop 0.655 s → 0.161 s,
 dot 0.134 s → 0.034 s and mandel 0.327 s → 0.151 s (before/
 after, same sandbox): the float kernels are now at parity
 with clang -O2 within run-to-run noise, while clang still
-wins dot and every integer/scan race — it vectorises
-reductions/scans and Tok has no vectoriser yet (SPEC §10
-says what a safe one needs). "Fastest" is the goal the
+wins dot and the scan race. SSE2 vectorisation landed for
+proven map/fill/i64-sum idioms (new vec kernel 0.088 s
+no-opt -> 0.016 s, C -O2 0.008 s; loopsum 0.075 s vs C
+0.044 s) — clang's AVX2/FMA/reassociation still wins where
+Tok's proofs stop. "Fastest" is the goal the
 optimiser is built toward, not a claim these numbers support
 across the board.
 

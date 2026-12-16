@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = Path(__file__).resolve().parent
 NAMES = ["fib", "loopsum", "sieve", "floatloop", "dot",
-         "mandel", "strscan"]
+         "mandel", "strscan", "vec"]
 
 
 def tokens(path):

@@ -10,6 +10,20 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Vectorisation in both compilers (optimised, x86-64 SSE2
+  2-lane): proven `0..len(x)` elementwise map/fill/copy
+  ([]i64/[]f64, f64 scaled map with separate mul/add, no FMA)
+  and i64 sum reduction, gated by runtime length/overlap/
+  wraparound checks with scalar fallback (shifted-overlap
+  sub() views and short sources keep scalar trap semantics).
+  Proofs/design in bench/VECTORISATION.md. Not vectorised:
+  f64 reductions/dot (reassociation not licensed), i64
+  multiply maps (no SSE2 packed 64-bit multiply), RISC-V
+  (no V assumed), arm64. Bench: new vec 0.088 s no-opt ->
+  0.016 s (C -O2 0.008 s, 311 vs 442 tokens), loopsum
+  0.075 s (C 0.044 s). Language 272/0, self-host 75/0
+  fixpoint byte-identical, differential 271/0, platform 65/0.
+
 - Float register allocation in both compilers (optimised only):
   first eight f64 locals/params in `xmm8`–`xmm15` (x86-64) /
   `fs0`–`fs7` (RISC-V), spilled around calls on SysV/macOS

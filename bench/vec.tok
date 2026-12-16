@@ -1,0 +1,18 @@
+fn main() !io {
+  n := 100003
+  a := alloc(f64, n)
+  b := alloc(f64, n)
+  xs := alloc(i64, n)
+  for i in 0..len(a) { a[i] = f64(i % 97) * 0.25 }
+  for i in 0..len(b) { b[i] = 1.5 }
+  for i in 0..len(xs) { xs[i] = i % 13 }
+  for r in 0..50 {
+    for i in 0..len(a) { a[i] = a[i] * 0.5 + b[i] }
+  }
+  total := 0
+  for r in 0..200 {
+    for i in 0..len(xs) { total += xs[i] }
+  }
+  for i in 0..len(a) { total += i64(a[i] * 8.0) }
+  print(total); print("\n")
+}

@@ -75,7 +75,8 @@ Twin goals, in order:
    tail calls where safe. Evidence, not adjectives: `bench/`
    runs the same programs in Tok and C (`clang -O2`) and reports
    tokens-to-write beside seconds-to-run (see README). Tok does
-   not beat clang -O2 across the board yet — no vectorisation;
+   not beat clang -O2 across the board yet — vectorisation is
+   SSE2 2-lane for proven idioms only (below);
    f64 locals/temps now live in float registers (below), which
    brought the float kernels to parity in `bench/` — and the
    table says so.
@@ -590,15 +591,25 @@ All targets, optimised or not (arm64 via `tokc.py` only):
   place. `arm64-macos` (`tokc.py`-only) keeps f64 as bits in
   integer registers for now. No reassociation is ever done:
   floating-point results are bit-identical optimised or not.
-- No vectorisation yet, deliberately: a safe vectoriser needs
-  loop-idiom recognition in both compilers, aliasing/bounds/
-  alignment proofs for slice stores (slices can overlap via
-  `sub`), a remainder strategy, and a CPU-feature story
-  (x86-64 baseline is SSE2; RISC-V output is `rv64imfd`, no V).
-  FP reductions additionally cannot be reassociated without
-  changing IEEE results, which Tok does not license. Until that
-  analysis exists, loops stay scalar — `bench/` shows where
-  that leaves us against clang `-O2`.
+- Vectorisation (optimised, x86-64 only, both compilers):
+  proven loop idioms over `0..len(x)` — elementwise map/fill/
+  copy for `[]i64`/`[]f64` (`+`/`-`, plus f64 `*` and scaled
+  `a[i] = b[i] * c +/- d[i]` with separate mul/add, no FMA)
+  and i64 sum reduction — lower to SSE2 2-lane packed ops
+  (architectural baseline, no cpuid) with unaligned loads/
+  stores and a scalar remainder. Runtime length, extent-
+  wraparound and overlap checks gate the vector path before
+  the first store; shifted-overlap `sub()` views, short
+  sources and tiny trips fall back to the scalar loop
+  unchanged, so bounds traps and aliasing semantics are
+  preserved exactly (proofs: `bench/VECTORISATION.md`).
+  Exact-overlap (in-place) maps are safe and vectorise.
+  Deliberately not vectorised: f64 reductions/dot (FP
+  reassociation is not licensed — order is preserved),
+  i64 multiply maps (no packed 64-bit multiply in SSE2),
+  and everything on RISC-V (`rv64imfd`, no V assumed) and
+  arm64 (NEON is future work). AVX2 is future work behind a
+  runtime cpuid check.
 - Runtime: RISC-V output is a bare-metal ELF for risky
   (`--system`): entry at `0x80000000`, UART at `0x10000000`, halt
   via `ebreak` with `a0=0xdead`, exit code in `a1`. x86-64 Linux

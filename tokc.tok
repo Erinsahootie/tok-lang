@@ -3390,6 +3390,380 @@ fn f_store(val:i64, off:i64, gi:i64) -> bool !io {
   }
   ret true
 }
+// ---- vectorisation (x86-64 SSE2, 2 lanes; bench/VECTORISATION.md)
+// Mirrors tokc.py vec_pattern/emit_vec: elementwise map/fill/copy
+// and i64 sum reduction over 0..len(x), gated by runtime length +
+// overlap checks with scalar fallback. f64 reductions are NOT
+// vectorised (FP reassociation not licensed); i64 multiply is not
+// (no packed 64-bit multiply in SSE2). Unaligned loads/stores:
+// alloc is 16-byte aligned but sub() views may shift an element.
+fn vec_var_ty(off:i64, n:i64) -> i64 {
+  li := find_local(off, n)
+  if li >= 0 { ret lty[li] }
+  gi := find_global(off, n)
+  if gi >= 0 { ret gty[gi] }
+  ret 0 - 1
+}
+fn vec_index_et(e:i64, ioff:i64, ilen:i64) -> i64 {
+  if ntag[e] != ND_INDEX { ret 0 - 1 }
+  base := nchild[e]
+  idx := nnext[base]
+  if ntag[base] != ND_VAR || ntag[idx] != ND_VAR { ret 0 - 1 }
+  if !name_eq(noff[idx], nnlen[idx], ioff, ilen) { ret 0 - 1 }
+  ty := vec_var_ty(noff[base], nnlen[base])
+  if ty == 100 + TY_I64 { ret TY_I64 }
+  if ty == 100 + TY_F64 { ret TY_F64 }
+  ret 0 - 1
+}
+fn vec_is_scalar(e:i64, et:i64, ioff:i64, ilen:i64) -> bool {
+  if et == TY_F64 && ntag[e] == ND_FLOAT { ret true }
+  if et == TY_I64 && ntag[e] == ND_INT { ret true }
+  if ntag[e] == ND_VAR &&
+     !name_eq(noff[e], nnlen[e], ioff, ilen) &&
+     vec_var_ty(noff[e], nnlen[e]) == et { ret true }
+  ret false
+}
+fn vec_jmp(l:i64) { o("  jmp .L"); on(l); o("\n") }
+fn vec_jcc(cc:[]u8, l:i64) {
+  o("  "); o(cc); o(" .L"); on(l); o("\n")
+}
+fn vec_load_slice(v:i64, reg:[]u8) {
+  li := find_local(noff[v], nnlen[v])
+  if li >= 0 {
+    o("  mov "); o(reg); o(", [rbp")
+    if lslot[li] >= 0 { oc('+') }
+    on(lslot[li])
+    o("]\n  mov rax, [rbp")
+    if lslot[li] + 8 >= 0 { oc('+') }
+    on(lslot[li] + 8)
+    o("]\n")
+  } else {
+    gi := find_global(noff[v], nnlen[v])
+    o("  mov "); o(reg); o(", [rip+__g_")
+    o_src(gname_off[gi], gname_len[gi])
+    o("]\n  mov rax, [rip+__g_")
+    o_src(gname_off[gi], gname_len[gi])
+    o("+8]\n")
+  }
+}
+fn vec_scalar_rax(e:i64) {
+  if ntag[e] == ND_FLOAT {
+    o("  mov rax, [rip+.Lf"); on(e); o("]\n")
+    ret
+  }
+  if ntag[e] == ND_INT {
+    o("  mov rax, "); on(nval[e]); o("\n")
+    ret
+  }
+  li := find_local(noff[e], nnlen[e])
+  if li >= 0 { load_slot(lslot[li]) }
+  else { load_global(find_global(noff[e], nnlen[e])) }
+}
+fn vec_same_name(a:i64, b:i64) -> bool {
+  ret name_eq(noff[a], nnlen[a], noff[b], nnlen[b])
+}
+// Emits vector path + jump to lend, then scalar label; the caller
+// emits the ordinary scalar loop after it. Returns false (emitting
+// nothing) when the loop is not a proven idiom.
+fn vec_try(st:i64, lend:i64) -> bool {
+  if !opt || !is_x86() { ret false }
+  lo := nchild[st]
+  hi := nnext[lo]
+  body := nnext[hi]
+  if ntag[lo] != ND_INT || nval[lo] != 0 { ret false }
+  if ntag[hi] != ND_CALL || !src_eq(noff[hi], nnlen[hi], "len") {
+    ret false
+  }
+  if arg_count(hi) != 1 { ret false }
+  hiv := arg_at(hi, 0)
+  if ntag[hiv] != ND_VAR { ret false }
+  asg := nchild[body]
+  if asg < 0 || nnext[asg] >= 0 || ntag[asg] != ND_ASSIGN {
+    ret false
+  }
+  tgt := nchild[asg]
+  val := nnext[tgt]
+  ioff := noff[st]
+  ilen := nnlen[st]
+  // pattern state: kind 1=sum 2=map; nodes or -1
+  kind := 0
+  dstv := 0 - 1
+  srcv := 0 - 1
+  src2v := 0 - 1
+  scal := 0 - 1
+  accv := 0 - 1
+  et := 0
+  op := 0
+  swap := false
+  prescale := false
+  if ntag[tgt] == ND_VAR &&
+     vec_var_ty(noff[tgt], nnlen[tgt]) == TY_I64 &&
+     !name_eq(noff[tgt], nnlen[tgt], ioff, ilen) {
+    idx := 0 - 1
+    if na[asg] == TK_PLUSEQ && vec_index_et(val, ioff, ilen) == TY_I64 {
+      idx = val
+    } else if na[asg] == sym('=') && ntag[val] == ND_BIN &&
+              na[val] == sym('+') {
+      l := nchild[val]
+      r := nnext[l]
+      if ntag[l] == ND_VAR && vec_same_name(l, tgt) &&
+         vec_index_et(r, ioff, ilen) == TY_I64 { idx = r }
+      if ntag[r] == ND_VAR && vec_same_name(r, tgt) &&
+         vec_index_et(l, ioff, ilen) == TY_I64 { idx = l }
+    }
+    if idx < 0 { ret false }
+    srcv = nchild[idx]
+    if !vec_same_name(srcv, hiv) { ret false }
+    kind = 1
+    et = TY_I64
+    accv = tgt
+  } else {
+    et = vec_index_et(tgt, ioff, ilen)
+    if et < 0 { ret false }
+    dstv = nchild[tgt]
+    if na[asg] == TK_PLUSEQ || na[asg] == TK_MINUSEQ ||
+       na[asg] == TK_MULEQ {
+      if et == TY_I64 && na[asg] == TK_MULEQ { ret false }
+      op = compound_op(na[asg])
+      srcv = dstv
+      if vec_index_et(val, ioff, ilen) == et { src2v = nchild[val] }
+      else if vec_is_scalar(val, et, ioff, ilen) { scal = val }
+      else { ret false }
+    } else if na[asg] != sym('=') {
+      ret false
+    } else if vec_index_et(val, ioff, ilen) == et {
+      srcv = nchild[val]
+    } else if vec_is_scalar(val, et, ioff, ilen) {
+      scal = val
+    } else if et == TY_F64 && ntag[val] == ND_BIN &&
+              (na[val] == sym('+') || na[val] == sym('-')) &&
+              ntag[nchild[val]] == ND_BIN &&
+              na[nchild[val]] == sym('*') &&
+              vec_index_et(nchild[nchild[val]], ioff, ilen) == et &&
+              vec_is_scalar(nnext[nchild[nchild[val]]], et, ioff, ilen) &&
+              vec_index_et(nnext[nchild[val]], ioff, ilen) == et {
+      // a[i] = b[i] * c +/- d[i]: mul then add, no FMA
+      op = na[val]
+      srcv = nchild[nchild[nchild[val]]]
+      scal = nnext[nchild[nchild[val]]]
+      src2v = nchild[nnext[nchild[val]]]
+      prescale = true
+    } else if ntag[val] == ND_BIN &&
+              (na[val] == sym('+') || na[val] == sym('-') ||
+               na[val] == sym('*')) {
+      if et == TY_I64 && na[val] == sym('*') { ret false }
+      op = na[val]
+      l := nchild[val]
+      r := nnext[l]
+      if vec_index_et(l, ioff, ilen) == et &&
+         vec_index_et(r, ioff, ilen) == et {
+        srcv = nchild[l]
+        src2v = nchild[r]
+      } else if vec_index_et(l, ioff, ilen) == et &&
+                vec_is_scalar(r, et, ioff, ilen) {
+        srcv = nchild[l]
+        scal = r
+      } else if vec_index_et(r, ioff, ilen) == et &&
+                vec_is_scalar(l, et, ioff, ilen) {
+        srcv = nchild[r]
+        scal = l
+        swap = op == sym('-')
+      } else { ret false }
+    } else { ret false }
+    kind = 2
+  }
+  // ---- emit
+  lscalar := new_label()
+  o("# vectorised loop (SSE2 2-lane); runtime length/overlap checks, scalar fallback\n")
+  o("  mov rdx, [rbp")
+  if na[st] >= 0 { oc('+') }
+  on(na[st])
+  o("]\n  cmp rdx, 2\n")
+  vec_jcc("jl", lscalar)
+  o("  mov rax, 1152921504606846976\n  cmp rdx, rax\n")
+  vec_jcc("jae", lscalar)
+  if kind == 2 {
+    vec_load_slice(dstv, "rsi")
+    if !vec_same_name(dstv, hiv) {
+      o("  cmp rax, rdx\n")
+      vec_jcc("jl", lscalar)
+    }
+  }
+  if srcv >= 0 {
+    if kind == 2 && vec_same_name(srcv, dstv) {
+      o("  mov rdi, rsi\n")
+    } else {
+      vec_load_slice(srcv, "rdi")
+      if !vec_same_name(srcv, hiv) {
+        o("  cmp rax, rdx\n")
+        vec_jcc("jl", lscalar)
+      }
+    }
+  }
+  if src2v >= 0 {
+    if vec_same_name(src2v, dstv) { o("  mov r8, rsi\n") }
+    else if vec_same_name(src2v, srcv) { o("  mov r8, rdi\n") }
+    else {
+      vec_load_slice(src2v, "r8")
+      if !vec_same_name(src2v, hiv) {
+        o("  cmp rax, rdx\n")
+        vec_jcc("jl", lscalar)
+      }
+    }
+  }
+  if kind == 2 && srcv >= 0 && !vec_same_name(srcv, dstv) {
+    lok := new_label()
+    o("  cmp rdi, rsi\n")
+    vec_jcc("je", lok)
+    o("  lea r9, [rsi+rdx*8]\n  cmp rdi, r9\n")
+    vec_jcc("jae", lok)
+    o("  lea r9, [rdi+rdx*8]\n  cmp rsi, r9\n")
+    vec_jcc("jae", lok)
+    vec_jmp(lscalar)
+    emit_label(lok)
+  }
+  if kind == 2 && src2v >= 0 && !vec_same_name(src2v, dstv) {
+    lok := new_label()
+    o("  cmp r8, rsi\n")
+    vec_jcc("je", lok)
+    o("  lea r9, [rsi+rdx*8]\n  cmp r8, r9\n")
+    vec_jcc("jae", lok)
+    o("  lea r9, [r8+rdx*8]\n  cmp rsi, r9\n")
+    vec_jcc("jae", lok)
+    vec_jmp(lscalar)
+    emit_label(lok)
+  }
+  if scal >= 0 {
+    vec_scalar_rax(scal)
+    o("  mov r9, rax\n  movq xmm2, rax\n  shufpd xmm2, xmm2, 0\n")
+  }
+  lvec := new_label()
+  lrem := new_label()
+  o("  xor rcx, rcx\n  mov r10, rdx\n  and r10, -2\n")
+  if kind == 1 { o("  pxor xmm0, xmm0\n") }
+  emit_label(lvec)
+  o("  cmp rcx, r10\n")
+  vec_jcc("jae", lrem)
+  if kind == 1 {
+    o("  movupd xmm1, [rdi+rcx*8]\n  paddq xmm0, xmm1\n")
+  } else {
+    if srcv >= 0 { o("  movupd xmm0, [rdi+rcx*8]\n") }
+    else { o("  movaps xmm0, xmm2\n") }
+    if prescale { o("  mulpd xmm0, xmm2\n") }
+    if op != 0 {
+      m := "addpd"
+      if et == TY_I64 { m = "paddq" }
+      if op == sym('-') {
+        if et == TY_F64 { m = "subpd" } else { m = "psubq" }
+      }
+      if op == sym('*') { m = "mulpd" }
+      if swap {
+        o("  movaps xmm1, xmm2\n  ")
+        o(m)
+        o(" xmm1, xmm0\n  movaps xmm0, xmm1\n")
+      } else if src2v >= 0 {
+        o("  movupd xmm1, [r8+rcx*8]\n  ")
+        o(m)
+        o(" xmm0, xmm1\n")
+      } else {
+        o("  ")
+        o(m)
+        o(" xmm0, xmm2\n")
+      }
+    }
+    o("  movupd [rsi+rcx*8], xmm0\n")
+  }
+  o("  add rcx, 2\n")
+  vec_jmp(lvec)
+  emit_label(lrem)
+  if kind == 1 {
+    ldone := new_label()
+    o("  movq rax, xmm0\n  psrldq xmm0, 8\n  movq r9, xmm0\n")
+    o("  add rax, r9\n  cmp rcx, rdx\n")
+    vec_jcc("jae", ldone)
+    o("  add rax, [rdi+rcx*8]\n")
+    emit_label(ldone)
+    li := find_local(noff[accv], nnlen[accv])
+    if li >= 0 && is_reg_slot(lslot[li]) {
+      o("  add ")
+      o(callee_reg(lslot[li] - 1000000))
+      o(", rax\n")
+    } else if li >= 0 {
+      o("  add [rbp")
+      if lslot[li] >= 0 { oc('+') }
+      on(lslot[li])
+      o("], rax\n")
+    } else {
+      gi := find_global(noff[accv], nnlen[accv])
+      o("  add [rip+__g_")
+      o_src(gname_off[gi], gname_len[gi])
+      o("], rax\n")
+    }
+  } else {
+    ldone := new_label()
+    o("  cmp rcx, rdx\n")
+    vec_jcc("jae", ldone)
+    if et == TY_F64 {
+      if srcv >= 0 { o("  movsd xmm0, [rdi+rcx*8]\n") }
+      else { o("  movaps xmm0, xmm2\n") }
+      if prescale { o("  mulsd xmm0, xmm2\n") }
+      if op != 0 {
+        m := "addsd"
+        if op == sym('-') { m = "subsd" }
+        if op == sym('*') { m = "mulsd" }
+        if swap {
+          o("  movaps xmm1, xmm2\n  ")
+          o(m)
+          o(" xmm1, xmm0\n  movaps xmm0, xmm1\n")
+        } else if src2v >= 0 {
+          o("  movsd xmm1, [r8+rcx*8]\n  ")
+          o(m)
+          o(" xmm0, xmm1\n")
+        } else {
+          o("  ")
+          o(m)
+          o(" xmm0, xmm2\n")
+        }
+      }
+      o("  movsd [rsi+rcx*8], xmm0\n")
+    } else {
+      if srcv >= 0 { o("  mov rax, [rdi+rcx*8]\n") }
+      else { o("  mov rax, r9\n") }
+      if op != 0 {
+        m := "add"
+        if op == sym('-') { m = "sub" }
+        if swap {
+          o("  mov r11, r9\n  ")
+          o(m)
+          o(" r11, rax\n  mov rax, r11\n")
+        } else if src2v >= 0 {
+          o("  mov r11, [r8+rcx*8]\n  ")
+          o(m)
+          o(" rax, r11\n")
+        } else {
+          o("  ")
+          o(m)
+          o(" rax, r9\n")
+        }
+      }
+      o("  mov [rsi+rcx*8], rax\n")
+    }
+    emit_label(ldone)
+  }
+  if is_reg_slot(nslot[st]) {
+    o("  mov ")
+    o(callee_reg(nslot[st] - 1000000))
+    o(", rdx\n")
+  } else {
+    o("  mov [rbp")
+    if nslot[st] >= 0 { oc('+') }
+    on(nslot[st])
+    o("], rdx\n")
+  }
+  vec_jmp(lend)
+  emit_label(lscalar)
+  ret true
+}
 fn gen_stmt(st:i64) !io {
   o_line_comment(nline[st])
   tag := ntag[st]
@@ -3704,6 +4078,7 @@ fn gen_stmt(st:i64) !io {
     ltop := new_label()
     lcont := new_label()
     lend := new_label()
+    vec_try(st, lend)
     emit_label(ltop)
     if is_reg_slot(nslot[st]) {
       reg := callee_reg(nslot[st] - 1000000)
