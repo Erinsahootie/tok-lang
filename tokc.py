@@ -1024,7 +1024,9 @@ class RiscV(Target):
     def mov(s,d,src):
         if d!=src: s.e(f"  mv {d}, {src}")
     def load_local(s,off):
-        if isinstance(off,tuple) and off[0]=="r": s.e(f"  mv a0, {off[1]}")
+        if isinstance(off,tuple) and off[0]=="f":
+            s.e(f"  fmv.x.d a0, {off[1]}")
+        elif isinstance(off,tuple) and off[0]=="r": s.e(f"  mv a0, {off[1]}")
         elif isinstance(off,tuple):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  ld a0, 0(t0)")
         else: s.e(f"  ld a0, {off}(s0)")
@@ -1033,7 +1035,9 @@ class RiscV(Target):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  ld a1, 8(t0)")
         else: s.e(f"  ld a1, {off+8}(s0)")
     def store_local(s,off):
-        if isinstance(off,tuple) and off[0]=="r": s.e(f"  mv {off[1]}, a0")
+        if isinstance(off,tuple) and off[0]=="f":
+            s.e(f"  fmv.d.x {off[1]}, a0")
+        elif isinstance(off,tuple) and off[0]=="r": s.e(f"  mv {off[1]}, a0")
         elif isinstance(off,tuple):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  sd a0, 0(t0)")
         else: s.e(f"  sd a0, {off}(s0)")
@@ -1065,14 +1069,18 @@ class X86(Target):
     def mov(s,d,src):
         if d!=src: s.e(f"  mov {d}, {src}")
     def load_local(s,off):
-        if isinstance(off,tuple) and off[0]=="r": s.e(f"  mov rax, {off[1]}")
+        if isinstance(off,tuple) and off[0]=="f":
+            s.e(f"  movq rax, {off[1]}")
+        elif isinstance(off,tuple) and off[0]=="r": s.e(f"  mov rax, {off[1]}")
         elif isinstance(off,tuple): s.e(f"  mov rax, [rip+__g_{off[1]}]")
         else: s.e(f"  mov rax, [rbp{off:+d}]")
     def load_local2(s,off):
         if isinstance(off,tuple): s.e(f"  mov rdx, [rip+__g_{off[1]}+8]")
         else: s.e(f"  mov rdx, [rbp{off+8:+d}]")
     def store_local(s,off):
-        if isinstance(off,tuple) and off[0]=="r": s.e(f"  mov {off[1]}, rax")
+        if isinstance(off,tuple) and off[0]=="f":
+            s.e(f"  movq {off[1]}, rax")
+        elif isinstance(off,tuple) and off[0]=="r": s.e(f"  mov {off[1]}, rax")
         elif isinstance(off,tuple): s.e(f"  mov [rip+__g_{off[1]}], rax")
         else: s.e(f"  mov [rbp{off:+d}], rax")
     def store_local2(s,off):
@@ -1172,7 +1180,8 @@ class Gen:
         s.global_types={}
         s.t=target; s.lines=src_lines
         s.has_extern=any(f[6] is None for f in s.fns.values())
-        s.strings=[]; s.label_n=0; s.loops=[]
+        s.strings=[]; s.fconsts=[]; s.used_fregs=[]
+        s.label_n=0; s.loops=[]
     def new_label(s,p="L"):
         s.label_n+=1; return f".L{p}{s.label_n}"
     def src_comment(s,line):
@@ -1188,6 +1197,131 @@ class Gen:
             txt=s.lines[line-1].strip()[:90].replace("\\","/")
             s.t.comment(f"tok line {line}: {txt}")
 
+    def fconst(s,bits):
+        """Intern an f64 literal's bits in the constant pool;
+        returns its .Lf label index. Used only by the optimised
+        float fast paths, so --no-opt assembly is unchanged."""
+        if bits not in s.fconsts: s.fconsts.append(bits)
+        return s.fconsts.index(bits)
+    def float_literal_bits(s,e):
+        """Bits if e is an f64 literal (or int literal adapting
+        to f64, optionally negated), else None."""
+        if e[0]=="float":
+            return struct.unpack("<q",struct.pack("<d",e[2]))[0]
+        if e[0]=="int":
+            return struct.unpack("<q",struct.pack("<d",float(e[2])))[0]
+        if e[0]=="un" and e[2]=="-":
+            b=s.float_literal_bits(e[3])
+            if b is not None: return b ^ (-9223372036854775808)
+        return None
+    # Float expression temps: a pure f64 arithmetic tree (no
+    # calls anywhere in it, so nothing can clobber caller-saved
+    # xmm/fa temps mid-tree) is evaluated register-to-register
+    # in a small temp pool instead of round-tripping every
+    # sub-result through the integer primary + push/pop.
+    # Anything impure (calls, match, conversions) keeps the
+    # generic stack-machine path. Depth is capped by the pool.
+    FTEMP={"x86":["xmm1","xmm0","xmm2","xmm3","xmm4","xmm5",
+                  "xmm6","xmm7"],
+           "riscv":["fa1","fa0","fa2","fa3","fa4","fa5","fa6",
+                    "fa7"]}
+    def pure_f(s,e):
+        tag=e[0]
+        if tag=="bin" and e[2] in ("+","-","*","/"):
+            return s.pure_f(e[3]) and s.pure_f(e[4])
+        if tag=="un" and e[2]=="-": return s.pure_f(e[3])
+        if tag in ("float","int","var"): return True
+        if tag in ("index","field"):
+            def has_call(x):
+                return isinstance(x,tuple) and (
+                    x[0]=="call" or
+                    any(has_call(y) for y in x[2:]
+                        if isinstance(y,tuple)))
+            return not has_call(e)
+        return False
+    def f_depth(s,e):
+        if e[0]=="bin":
+            return 1+max(s.f_depth(e[3]),s.f_depth(e[4]))
+        if e[0]=="un": return s.f_depth(e[3])
+        return 0
+    def eval_f(s,e,depth):
+        """Evaluate pure f64 tree e into FTEMP[depth]."""
+        t=s.t; dst=s.FTEMP[t.arch][depth]
+        bits=s.float_literal_bits(e)
+        if bits is not None:
+            if t.arch=="x86":
+                t.e(f"  movsd {dst}, [rip+.Lf{s.fconst(bits)}]")
+            else:
+                t.e(f"  la t0, .Lf{s.fconst(bits)}")
+                t.e(f"  fld {dst}, 0(t0)")
+            return
+        if e[0]=="var":
+            off=s.lookup_slot(e[2])
+            if isinstance(off,tuple) and off[0]=="f":
+                if t.arch=="x86": t.e(f"  movaps {dst}, {off[1]}")
+                else: t.e(f"  fmv.d {dst}, {off[1]}")
+                return
+            s.expr(e)
+        elif e[0]=="bin":
+            s.eval_f(e[3],depth)
+            s.eval_f(e[4],depth+1)
+            src=s.FTEMP[t.arch][depth+1]
+            if t.arch=="x86":
+                m={"+":"addsd","-":"subsd","*":"mulsd",
+                   "/":"divsd"}[e[2]]
+                t.e(f"  {m} {dst}, {src}")
+            else:
+                m={"+":"fadd","-":"fsub","*":"fmul",
+                   "/":"fdiv"}[e[2]]
+                t.e(f"  {m}.d {dst}, {dst}, {src}")
+            return
+        elif e[0]=="un":  # unary minus: flip the sign bit
+            s.eval_f(e[3],depth)
+            if t.arch=="x86":
+                sign=s.fconst(-9223372036854775808)
+                t.e(f"  xorpd {dst}, [rip+.Lf{sign}]")
+            else:
+                t.e(f"  fneg.d {dst}, {dst}")
+            return
+        else:  # index / field: bits arrive in the primary
+            s.expr(e)
+        if t.arch=="x86": t.e(f"  movq {dst}, rax")
+        else: t.e(f"  fmv.d.x {dst}, a0")
+    def f_tree_ok(s,e):
+        return s.opt and s.t.arch in s.FTEMP and s.pure_f(e) \
+            and s.f_depth(e)<len(s.FTEMP[s.t.arch])
+    def f_store(s,val,off):
+        """decl/assign of a pure f64 tree straight into its
+        slot/register, skipping the integer primary."""
+        if val[0] not in ("bin","un") or not s.f_tree_ok(val):
+            return False
+        s.eval_f(val,0)
+        t=s.t
+        if isinstance(off,tuple) and off[0]=="f":
+            if t.arch=="x86": t.e(f"  movaps {off[1]}, xmm1")
+            else: t.e(f"  fmv.d {off[1]}, fa1")
+        else:
+            if t.arch=="x86": t.e("  movq rax, xmm1")
+            else: t.e("  fmv.x.d a0, fa1")
+            t.store_local(off)
+        return True
+    def spill_fregs(s):
+        # x86-64 SysV/macOS: xmm regs are caller-saved, so a
+        # callee (Tok, runtime or extern C) may clobber xmm8-15.
+        # Park f64 locals in their home slots across the call.
+        # RISC-V fs regs are callee-saved: nothing to do. The
+        # spill uses [rbp+home], so callers must emit it while
+        # rbp is still the frame pointer (extern-call alignment
+        # sequences re-purpose rbp; see the extern path).
+        if s.t.arch=="x86":
+            for r,home in s.used_fregs:
+                s.t.e(f"  movsd [rbp{home:+d}], {r}")
+    def reload_fregs(s):
+        if s.t.arch=="x86":
+            for r,home in s.used_fregs:
+                s.t.e(f"  movsd {r}, [rbp{home:+d}]")
+    def call(s,name):
+        s.spill_fregs(); s.t.call(name); s.reload_fregs()
     def esize(s,ty): return type_size(ty,s.types)
     def is_agg(s,ty): return is_agg(ty,s.types)
     def lea_slot(s,off):
@@ -1320,10 +1454,26 @@ class Gen:
     CALLEE={"riscv":["s1","s2","s3","s4","s5","s6"],
             "x86":["rbx","r12","r13","r14","r15"],
             "arm64":["x19","x20","x21","x22","x23","x24"]}
+    # Float registers for f64 locals/params (opt only). x86-64:
+    # xmm8-xmm15, above every internal/extern-argument use
+    # (xmm0/xmm1 temps, xmm0-xmm7 SysV args, xmm0-xmm3 Win64);
+    # SysV/macOS xmm are caller-saved, so Gen.call spills them
+    # to home slots around every call, and Win64 (xmm6-xmm15
+    # callee-saved) also saves/restores them in the prologue.
+    # RISC-V: fs0-fs7, callee-saved in lp64d, saved/restored in
+    # the prologue, no call spill needed. arm64-macos keeps f64
+    # as bits in GPRs for now (tokc.py-only target; stated in
+    # SPEC). A scalar local's address is never taken (addr()
+    # rejects scalars), so an f-register local cannot be aliased.
+    FREG={"riscv":[f"fs{i}" for i in range(8)],
+          "x86":[f"xmm{i}" for i in range(8,16)],
+          "arm64":[]}
     def layout(s,fn):
         s.slots={}; s.next_off=16
         s.free_regs=list(s.CALLEE[s.t.arch]) if s.opt else []
         s.used_regs=[]
+        s.free_fregs=list(s.FREG[s.t.arch]) if s.opt else []
+        s.used_fregs=[]  # (reg, home_slot) in allocation order
         def scalar_slot():
             if s.free_regs:
                 r=s.free_regs.pop(0); s.used_regs.append(r); return ("r",r)
@@ -1334,6 +1484,10 @@ class Gen:
             if is_slice(ty): return alloc_slot(16)
             if is_agg(ty,s.types):
                 return alloc_slot((s.esize(ty)+7)//8*8)
+            if ty=="f64" and s.free_fregs:
+                r=s.free_fregs.pop(0); home=alloc_slot()
+                s.used_fregs.append((r,home))
+                return ("f",r,home)
             return scalar_slot()
         def walk_expr(e,env):
             if not isinstance(e,tuple): return
@@ -1400,11 +1554,12 @@ class Gen:
             if is_slice(ty): s.param_slots[name]=alloc_slot(16)
             elif is_agg(ty,s.types):
                 s.param_slots[name]=alloc_slot((s.esize(ty)+7)//8*8)
-            else: s.param_slots[name]=scalar_slot()
+            else: s.param_slots[name]=slot_for(ty)
         walk(fn[6],{**s.global_types,**dict(fn[3])})
         # hidden temps for array literals / index stores: 4 spare slots
         s.temps=[alloc_slot() for _ in range(4)]
         s.save_slots={r:alloc_slot() for r in s.used_regs}
+        s.fsave_slots={r:alloc_slot() for r,_ in s.used_fregs}
         s.frame=(s.next_off+31)//16*16
         return s.frame
 
@@ -1511,6 +1666,15 @@ class Gen:
             t.e(f".Lstr{i}:")
             bs=txt.encode()
             t.e("  .byte "+",".join(str(b) for b in bs) if bs else "  .byte 0")
+        for i,bits in enumerate(s.fconsts):
+            if bits==-9223372036854775808:
+                # xorpd sign mask: memory operand must be
+                # 16-byte aligned, and 16 bytes wide
+                al=".align 4" if t.os=="macos" else ".align 16"
+                t.e(al); t.e(f".Lf{i}: .quad {bits}, 0")
+            else:
+                al=".align 3" if t.os=="macos" else ".align 8"
+                t.e(al); t.e(f".Lf{i}: .quad {bits}")
         for name,msg in MSGS.items():
             t.e(f".Lmsg_{name}:")
             t.e("  .byte "+",".join(str(b) for b in msg.encode()))
@@ -1570,8 +1734,14 @@ class Gen:
             # them would overlap slots at [rbp-24] and below)
             for r in s.used_regs:
                 t.e(f"  mov [rbp{s.save_slots[r]:+d}], {r}")
+            if t.os=="windows":
+                # Win64 xmm6-xmm15 are callee-saved
+                for r,_ in s.used_fregs:
+                    t.e(f"  movsd [rbp{s.fsave_slots[r]:+d}], {r}")
         if t.arch=="riscv":
             for r in s.used_regs: t.e(f"  sd {r}, {s.save_slots[r]}(s0)")
+            for r,_ in s.used_fregs:
+                t.e(f"  fsd {r}, {s.fsave_slots[r]}(s0)")
         # spill params from arg registers to their slots
         # (>16-byte aggregate return: hidden sret pointer first)
         reg_i=0
@@ -1586,7 +1756,10 @@ class Gen:
             off=s.param_slots[pname]
             src=f"a{reg_i}" if t.arch=="riscv" else t.argregs[reg_i]
             reg_i+=1
-            if isinstance(off,tuple) and off[0]=="r":
+            if isinstance(off,tuple) and off[0]=="f":
+                if t.arch=="riscv": t.e(f"  fmv.d.x {off[1]}, {src}")
+                else: t.e(f"  movq {off[1]}, {src}")
+            elif isinstance(off,tuple) and off[0]=="r":
                 t.mov(off[1],src)
             elif t.arch=="riscv":
                 t.e(f"  sd {src}, {off}(s0)")
@@ -1617,6 +1790,8 @@ class Gen:
     def teardown(s,frame):
         t=s.t
         if t.arch=="riscv":
+            for r,_ in s.used_fregs:
+                t.e(f"  fld {r}, {s.fsave_slots[r]}(s0)")
             for r in s.used_regs: t.e(f"  ld {r}, {s.save_slots[r]}(s0)")
             t.e(f"  ld ra, {frame+8}(sp)"); t.e(f"  ld s0, {frame}(sp)")
             t.e(f"  addi sp, sp, {frame+16}")
@@ -1625,6 +1800,9 @@ class Gen:
             t.e("  mov sp, x29")
             t.e("  ldp x29, x30, [sp], #16")
         else:
+            if t.os=="windows":
+                for r,_ in s.used_fregs:
+                    t.e(f"  movsd {r}, [rbp{s.fsave_slots[r]:+d}]")
             for r in s.used_regs:
                 t.e(f"  mov {r}, [rbp{s.save_slots[r]:+d}]")
             t.e("  mov rsp, rbp")
@@ -1648,8 +1826,11 @@ class Gen:
         if tag=="decl":
             ty=s.type_of(st[3],s.env)
             if ty=="int": ty="i64"
-            s.expr(st[3],ty)
             off=s.slots[id(st)]
+            if ty=="f64" and s.f_store(st[3],off):
+                s.scopes[-1][st[2]]=off; s.env[st[2]]=ty
+                return
+            s.expr(st[3],ty)
             if is_agg(ty,s.types):
                 t.push(); s.lea_slot(off); s.copy_mem(s.esize(ty))
             else:
@@ -1662,6 +1843,8 @@ class Gen:
             if target[0]=="var":
                 ty=s.env[target[2]]; off=s.lookup_slot(target[2])
                 if op=="=":
+                    if ty=="f64" and s.f_store(val,off):
+                        return
                     s.expr(val,ty)
                     if is_agg(ty,s.types):
                         t.push(); s.lea_slot(off)
@@ -1674,7 +1857,86 @@ class Gen:
                         return isinstance(x,tuple) and (
                             x[0]=="call" or
                             any(has_call(y) for y in x[2:] if isinstance(y,tuple)))
-                    if s.opt and ty!="f64" and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
+                    if s.opt and ty=="f64" and isinstance(off,tuple) \
+                       and off[0] in ("f","r"):
+                        # Direct FP compound assign: the value
+                        # stays in its float register (or, when
+                        # float registers ran out / on arm64, in
+                        # its GPR as bits) across the operation.
+                        # RHS is evaluated first; a call in it
+                        # cannot touch this local (address never
+                        # taken, register callee-saved or spilled
+                        # around the call by Gen.call).
+                        bits=s.float_literal_bits(val)
+                        if bits is None and s.f_tree_ok(val) \
+                           and val[0] in ("bin","un","index",
+                                          "field","var"):
+                            s.eval_f(val,1)  # xmm0 / fa0
+                            if t.arch=="x86":
+                                m={"+":"addsd","-":"subsd",
+                                   "*":"mulsd"}[op[0]]
+                                if off[0]=="f":
+                                    t.e(f"  {m} {off[1]}, xmm0")
+                                else:
+                                    t.e(f"  movq xmm1, {off[1]}")
+                                    t.e(f"  {m} xmm1, xmm0")
+                                    t.e(f"  movq {off[1]}, xmm1")
+                            else:
+                                m={"+":"fadd","-":"fsub",
+                                   "*":"fmul"}[op[0]]
+                                if off[0]=="f":
+                                    t.e(f"  {m}.d {off[1]}, "
+                                        f"{off[1]}, fa0")
+                                else:
+                                    t.e(f"  fmv.d.x fa1, {off[1]}")
+                                    t.e(f"  {m}.d fa1, fa1, fa0")
+                                    t.e(f"  fmv.x.d {off[1]}, fa1")
+                        elif t.arch=="x86":
+                            m={"+":"addsd","-":"subsd",
+                               "*":"mulsd"}[op[0]]
+                            if off[0]=="f" and bits is not None:
+                                t.e(f"  {m} {off[1]}, "
+                                    f"[rip+.Lf{s.fconst(bits)}]")
+                            elif off[0]=="f":
+                                s.expr(val,ty)
+                                t.e("  movq xmm0, rax")
+                                t.e(f"  {m} {off[1]}, xmm0")
+                            elif bits is not None:
+                                t.e(f"  movsd xmm1, "
+                                    f"[rip+.Lf{s.fconst(bits)}]")
+                                t.e(f"  movq xmm0, {off[1]}")
+                                t.e(f"  {m} xmm0, xmm1")
+                                t.e(f"  movq {off[1]}, xmm0")
+                            else:
+                                s.expr(val,ty)
+                                t.e("  movq xmm0, rax")
+                                t.e(f"  movq xmm1, {off[1]}")
+                                t.e(f"  {m} xmm1, xmm0")
+                                t.e(f"  movq {off[1]}, xmm1")
+                        elif t.arch=="riscv":
+                            m={"+":"fadd","-":"fsub",
+                               "*":"fmul"}[op[0]]
+                            if bits is not None:
+                                t.e(f"  la t0, .Lf{s.fconst(bits)}")
+                                t.e("  fld fa0, 0(t0)")
+                            else:
+                                s.expr(val,ty)
+                                t.e("  fmv.d.x fa0, a0")
+                            if off[0]=="f":
+                                t.e(f"  {m}.d {off[1]}, {off[1]}, fa0")
+                            else:
+                                t.e(f"  fmv.d.x fa1, {off[1]}")
+                                t.e(f"  {m}.d fa1, fa1, fa0")
+                                t.e(f"  fmv.x.d {off[1]}, fa1")
+                        else:  # arm64: f64 in a GPR as bits
+                            s.expr(val,ty)
+                            m={"+":"fadd","-":"fsub",
+                               "*":"fmul"}[op[0]]
+                            t.e("  fmov d0, x0")
+                            t.e(f"  fmov d1, {off[1]}")
+                            t.e(f"  {m} d1, d1, d0")
+                            t.e(f"  fmov {off[1]}, d1")
+                    elif s.opt and ty!="f64" and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
                         s.expr(val,ty)
                         if t.arch=="riscv":
                             m={"+":"add","-":"sub","*":"mul"}[op[0]]
@@ -2248,7 +2510,7 @@ class Gen:
             if e[2][0]=="var" and e[2][2] in s.types:
                 # enum variant without payload
                 info=s.types[e[2][2]]
-                t.const(info["size"]); t.call("__alloc")
+                t.const(info["size"]); s.call("__alloc")
                 if t.arch=="riscv":
                     t.e(f"  li t1, {info['tags'][e[3]]}")
                     t.e("  sd t1, 0(a0)")
@@ -2262,7 +2524,7 @@ class Gen:
         if tag=="dotcall":
             info=s.types[e[2][2]]; variant=e[3]
             pty=dict(info["members"])[variant]
-            t.const(info["size"]); t.call("__alloc")
+            t.const(info["size"]); s.call("__alloc")
             tmp=s.temp_slots[id(e)]; t.store_local(tmp)
             if t.arch=="riscv":
                 t.e(f"  li t1, {info['tags'][variant]}")
@@ -2282,7 +2544,7 @@ class Gen:
             t.load_local(tmp); return
         if tag=="structlit":
             info=s.types[e[2]]
-            t.const(info["size"]); t.call("__alloc")
+            t.const(info["size"]); s.call("__alloc")
             tmp=s.temp_slots[id(e)]; t.store_local(tmp)
             fields=dict(info["members"])
             for fname,fexpr in e[3]:
@@ -2304,7 +2566,7 @@ class Gen:
             s.gen_match(e); return
         if tag=="array":
             et=elem(s.type_of(e,s.env)); n=len(e[2])
-            t.const(n*s.esize(et)); t.call("__alloc")
+            t.const(n*s.esize(et)); s.call("__alloc")
             t.push()                        # ptr on stack (nesting-safe)
             for i,x in enumerate(e[2]):
                 s.expr(x,et)
@@ -2463,6 +2725,85 @@ class Gen:
                     elif t.arch=="arm64": t.e(f"  and x0, x0, #{e[4][2]-1}")
                     else: t.e(f"  and rax, {e[4][2]-1}")
                 return
+            if ty=="f64" and op in ("+","-","*","/") \
+               and s.f_tree_ok(e):
+                s.eval_f(e,0)
+                if t.arch=="x86": t.e("  movq rax, xmm1")
+                else: t.e("  fmv.x.d a0, fa1")
+                return
+            if s.opt and ty=="f64" and op in ("+","-","*","/"):
+                # One operand is an f64 local in a float
+                # register: operate on it in place instead of
+                # round-tripping both operands through the
+                # integer primary + push/pop. The other operand
+                # is evaluated first (a call in it cannot touch
+                # the local; see compound assign). Comparisons
+                # keep the generic path (NaN flag logic lives
+                # in binop, one copy).
+                def freg_of(x):
+                    if x[0]=="var":
+                        o=s.lookup_slot(x[2])
+                        if isinstance(o,tuple) and o[0]=="f":
+                            return o[1]
+                    return None
+                lf,rf=freg_of(e[3]),freg_of(e[4])
+                if lf or rf:
+                    lb=s.float_literal_bits(e[3])
+                    rb=s.float_literal_bits(e[4])
+                    if t.arch=="x86":
+                        m={"+":"addsd","-":"subsd","*":"mulsd",
+                           "/":"divsd"}[op]
+                        if lf and rf:
+                            t.e(f"  movaps xmm1, {lf}")
+                            t.e(f"  {m} xmm1, {rf}")
+                        elif lf and rb is not None and op in ("+","*"):
+                            # commutative: constant first, no copy
+                            # of the register operand needed
+                            t.e(f"  movsd xmm1, [rip+.Lf{s.fconst(rb)}]")
+                            t.e(f"  {m} xmm1, {lf}")
+                        elif lf and rb is not None:
+                            t.e(f"  movaps xmm1, {lf}")
+                            t.e(f"  {m} xmm1, [rip+.Lf{s.fconst(rb)}]")
+                        elif rf and lb is not None:
+                            t.e(f"  movsd xmm1, [rip+.Lf{s.fconst(lb)}]")
+                            t.e(f"  {m} xmm1, {rf}")
+                        elif lf and op in ("+","*"):
+                            s.expr(e[4],ty)
+                            t.e("  movq xmm1, rax")
+                            t.e(f"  {m} xmm1, {lf}")
+                        elif lf:
+                            s.expr(e[4],ty)
+                            t.e("  movq xmm0, rax")
+                            t.e(f"  movaps xmm1, {lf}")
+                            t.e(f"  {m} xmm1, xmm0")
+                        else:
+                            s.expr(e[3],ty)
+                            t.e("  movq xmm1, rax")
+                            t.e(f"  {m} xmm1, {rf}")
+                        t.e("  movq rax, xmm1")
+                    else:  # riscv (arm64 has no f-register locals)
+                        m={"+":"fadd","-":"fsub","*":"fmul",
+                           "/":"fdiv"}[op]
+                        if lf and rf:
+                            t.e(f"  {m}.d fa0, {lf}, {rf}")
+                        elif lf and rb is not None:
+                            t.e(f"  la t0, .Lf{s.fconst(rb)}")
+                            t.e("  fld fa0, 0(t0)")
+                            t.e(f"  {m}.d fa0, {lf}, fa0")
+                        elif rf and lb is not None:
+                            t.e(f"  la t0, .Lf{s.fconst(lb)}")
+                            t.e("  fld fa1, 0(t0)")
+                            t.e(f"  {m}.d fa0, fa1, {rf}")
+                        elif lf:
+                            s.expr(e[4],ty)
+                            t.e("  fmv.d.x fa0, a0")
+                            t.e(f"  {m}.d fa0, {lf}, fa0")
+                        else:
+                            s.expr(e[3],ty)
+                            t.e("  fmv.d.x fa1, a0")
+                            t.e(f"  {m}.d fa0, fa1, {rf}")
+                        t.e("  fmv.x.d a0, fa0")
+                    return
             s.expr(e[3],ty); t.push()
             s.expr(e[4],ty)
             s.binop(op,ty)
@@ -2479,7 +2820,7 @@ class Gen:
             if t.arch=="riscv": t.e(f"  beqz a0, {lok}")
             elif t.arch=="arm64": t.e(f"  cbz x0, {lok}")
             else: t.e("  test rax, rax"); t.e(f"  jz {lok}")
-            t.const(s.esize(s.cur_ret())); t.call("__alloc")
+            t.const(s.esize(s.cur_ret())); s.call("__alloc")
             t.store_local(tmp2)
             t.const(1); t.push(); t.load_local(tmp2)
             s.rotate_store("i64")
@@ -2520,7 +2861,7 @@ class Gen:
                 info=s.types[want]
                 tagv=0 if name=="ok" else 1
                 pty=result_inner(want) if name=="ok" else "i64"
-                t.const(info["size"]); t.call("__alloc")
+                t.const(info["size"]); s.call("__alloc")
                 tmp=s.temp_slots[id(e)]; t.store_local(tmp)
                 if t.arch=="riscv":
                     t.e(f"  li t1, {tagv}"); t.e("  sd t1, 0(a0)")
@@ -2634,7 +2975,7 @@ class Gen:
                     t.const_reg("x2",s.esize(et)); t.e("  mul x0, x0, x2")
                 else:
                     t.e(f"  imul rax, rax, {s.esize(et)}")
-                t.call("__alloc")           # ptr in primary
+                s.call("__alloc")           # ptr in primary
                 if t.arch=="riscv": t.pop("a1")
                 elif t.arch=="arm64": t.pop("x1")
                 else: t.pop("rdx")
@@ -2643,29 +2984,29 @@ class Gen:
                 ty=s.type_of(args[0],s.env)
                 s.expr(args[0])
                 pre="__print" if name=="print" else "__eprint"
-                if ty=="[]u8": t.call(pre+"_str")
-                elif ty=="bool": t.call(pre+"_bool")
+                if ty=="[]u8": s.call(pre+"_str")
+                elif ty=="bool": s.call(pre+"_bool")
                 elif ty=="f64":
                     # prelude is a Tok fn: arg in first arg reg
                     if t.arch=="x86": t.e("  mov rdi, rax")
-                    t.call("__tok_print_f64" if name=="print"
+                    s.call("__tok_print_f64" if name=="print"
                            else "__tok_eprint_f64")
-                else: t.call(pre+"_i64")
+                else: s.call(pre+"_i64")
                 return
             if name=="exit":
-                s.expr(args[0],"i64"); t.call("__exit"); return
+                s.expr(args[0],"i64"); s.call("__exit"); return
             if name=="arena_mark":
-                t.call("__arena_mark"); return
+                s.call("__arena_mark"); return
             if name=="arena_reset":
-                s.expr(args[0],"i64"); t.call("__arena_reset"); return
+                s.expr(args[0],"i64"); s.call("__arena_reset"); return
             if name=="nargs":
-                t.call("__nargs"); return
+                s.call("__nargs"); return
             if name=="arg":
-                s.expr(args[0],"i64"); t.call("__arg"); return
+                s.expr(args[0],"i64"); s.call("__arg"); return
             if name=="readfile":
-                s.expr(args[0]); t.call("__readfile"); return
+                s.expr(args[0]); s.call("__readfile"); return
             if name=="tryreadfile":
-                s.expr(args[0]); t.call("__tryreadfile"); return
+                s.expr(args[0]); s.call("__tryreadfile"); return
             if name=="writefile":
                 s.expr(args[0]); t.push(); t.push2()
                 s.expr(args[1]); t.push(); t.push2()
@@ -2675,7 +3016,7 @@ class Gen:
                     t.pop("x3"); t.pop("x2"); t.pop("x1"); t.pop("x0")
                 else:
                     t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
-                t.call("__writefile"); return
+                s.call("__writefile"); return
             if name=="trywritefile":
                 s.expr(args[0]); t.push(); t.push2()
                 s.expr(args[1]); t.push(); t.push2()
@@ -2685,7 +3026,7 @@ class Gen:
                     t.pop("x3"); t.pop("x2"); t.pop("x1"); t.pop("x0")
                 else:
                     t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
-                t.call("__trywritefile"); return
+                s.call("__trywritefile"); return
             f=s.fns[name]
             if f[6] is None:
                 # extern fn: the platform C ABI. A slice crosses
@@ -2716,6 +3057,7 @@ class Gen:
                 if t.arch=="x86" and t.os=="windows":
                     winregs=["rcx","rdx","r8","r9"]
                     K=(32+max(0,R-4)*8+15)//16*16
+                    s.spill_fregs()  # before rbp is re-purposed
                     t.e("  push rbp"); t.e("  mov rbp, rsp")
                     t.e("  and rsp, -16"); t.e(f"  sub rsp, {K}")
                     for i in range(4,R):
@@ -2731,6 +3073,7 @@ class Gen:
                     t.call(sym)
                     t.e("  mov rsp, rbp"); t.e("  pop rbp")
                     if R: t.e(f"  add rsp, {R*8}")
+                    s.reload_fregs()
                 elif t.arch=="x86":
                     nreg=6
                     if nf:
@@ -2741,6 +3084,7 @@ class Gen:
                             raise Err("extern fn with f64 stack "
                                       "arguments is not in the "
                                       "subset on this target",line)
+                        s.spill_fregs()
                         t.e("  push rbp"); t.e("  mov rbp, rsp")
                         t.e("  and rsp, -16")
                         ii=fi=0
@@ -2756,15 +3100,19 @@ class Gen:
                         t.e(f"  mov eax, {nf}"); t.call(sym)
                         t.e("  mov rsp, rbp"); t.e("  pop rbp")
                         if R: t.e(f"  add rsp, {R*8}")
+                        s.reload_fregs()
                     elif R<=nreg:
                         for i in range(R-1,-1,-1):
                             t.pop(t.argregs[i])
+                        s.spill_fregs()
                         t.e("  push rbp"); t.e("  mov rbp, rsp")
                         t.e("  and rsp, -16"); t.e("  xor eax, eax")
                         t.call(sym)
                         t.e("  mov rsp, rbp"); t.e("  pop rbp")
+                        s.reload_fregs()
                     else:
                         K=((R-nreg)*8+15)//16*16
+                        s.spill_fregs()
                         t.e("  push rbp"); t.e("  mov rbp, rsp")
                         t.e("  and rsp, -16"); t.e(f"  sub rsp, {K}")
                         for i in range(nreg,R):
@@ -2776,6 +3124,7 @@ class Gen:
                         t.e("  xor eax, eax"); t.call(sym)
                         t.e("  mov rsp, rbp"); t.e("  pop rbp")
                         t.e(f"  add rsp, {R*8}")
+                        s.reload_fregs()
                 elif nf:
                     # AAPCS64 / RISC-V lp64d: integer and FP
                     # registers counted separately
@@ -2795,7 +3144,7 @@ class Gen:
                             else:
                                 t.e(f"  ldr x{ii}, [x29, #{off}]")
                                 ii+=1
-                        t.call(sym)
+                        s.call(sym)
                         t.e("  mov sp, x29")
                         t.e("  ldr x29, [sp], #16")
                         t.e(f"  add sp, sp, #{R*16}")
@@ -2811,13 +3160,13 @@ class Gen:
                             else:
                                 t.e(f"  ld a{ii}, {off}(s0)")
                                 ii+=1
-                        t.call(sym)
+                        s.call(sym)
                         t.e("  mv sp, s0"); t.e("  ld s0, 0(sp)")
                         t.e(f"  addi sp, sp, {16+R*16}")
                 elif R<=8:
                     for i in range(R-1,-1,-1):
                         t.pop(t.argregs[i])
-                    t.call(sym)
+                    s.call(sym)
                 elif t.arch=="arm64":
                     # x0-x7, rest on stack at [sp], sp 16-aligned;
                     # pushed slots are 16 bytes.
@@ -2829,7 +3178,7 @@ class Gen:
                         t.e(f"  str x16, [sp, #{(i-8)*8}]")
                     for i in range(8):
                         t.e(f"  ldr x{i}, [x29, #{16+(R-1-i)*16}]")
-                    t.call(sym)
+                    s.call(sym)
                     t.e("  mov sp, x29"); t.e("  ldr x29, [sp], #16")
                     t.e(f"  add sp, sp, #{R*16}")
                 else:
@@ -2843,7 +3192,7 @@ class Gen:
                         t.e(f"  sd t0, {(i-8)*8}(sp)")
                     for i in range(8):
                         t.e(f"  ld a{i}, {16+(R-1-i)*16}(s0)")
-                    t.call(sym)
+                    s.call(sym)
                     t.e("  mv sp, s0"); t.e("  ld s0, 0(sp)")
                     t.e(f"  addi sp, sp, {16+R*16}")
                 if f[4]=="f64":
@@ -2866,7 +3215,7 @@ class Gen:
             # copy. >16 return: hidden sret pointer first.
             nregs=0
             if is_agg(f[4],s.types) and s.esize(f[4])>16:
-                t.const(s.esize(f[4])); t.call("__alloc")
+                t.const(s.esize(f[4])); s.call("__alloc")
                 tmp=s.temp_slots[id(e)]; t.store_local(tmp)
                 t.push(); nregs+=1
             for a,(pn,pt) in zip(args,f[3]):
@@ -2884,7 +3233,7 @@ class Gen:
                         t.push(); t.push2(); nregs+=2
                     else:
                         t.push()      # src ptr
-                        t.const(s.esize(pt)); t.call("__alloc")
+                        t.const(s.esize(pt)); s.call("__alloc")
                         s.copy_mem(s.esize(pt))  # primary=copy
                         t.push(); nregs+=1
                 else:
@@ -2892,12 +3241,12 @@ class Gen:
                     if is_slice(pt): t.push2(); nregs+=1
             for i in range(nregs-1,-1,-1):
                 t.pop(t.argregs[i])
-            t.call(name if name!="main" else "tok_main")
+            s.call(name if name!="main" else "tok_main")
             if is_agg(f[4],s.types):
                 if s.esize(f[4])<=16:
                     # materialise pair into arena storage
                     t.push(); t.push2()
-                    t.const(16); t.call("__alloc")
+                    t.const(16); s.call("__alloc")
                     if t.arch=="riscv":
                         t.e("  ld t1, 16(sp)"); t.e("  sd t1, 0(a0)")
                         t.e("  ld t1, 0(sp)"); t.e("  sd t1, 8(a0)")

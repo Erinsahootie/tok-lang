@@ -194,6 +194,20 @@ QUIRK_CASES = [
     # alloc stores its element type in the call node's na[] (u8=3);
     # the optimiser must not read that as function index 3 and
     # inline is_digit over the alloc (trapped compiling tokdigest)
+    # f64 locals in float registers must survive calls (x86
+    # caller-saved xmm spill/reload) and recursion, opt/no-opt
+    ("float-regalloc",
+     "fn clob(x:f64) -> f64 { a := x + 1.5; b := a * 2.25;"
+     " c := b - 0.75; d := c / 3.0; e := d + a; f := e * b;"
+     " g := f - c; h := g + d; i := h * 1.125; ret i - e + f }\n"
+     "fn rec(n:i64, acc:f64) -> f64 { if n == 0 { ret acc }"
+     " x := acc * 1.000001 + 0.5; y := rec(n - 1, x);"
+     " ret y + acc * 0.25 }\n"
+     "fn main() !io { x := 1.5; y := 2.25;"
+     " z := x * y + clob(x) - y / x; x += clob(y); x *= 1.5;"
+     " x -= z * 0.5; print(x); print(\" \"); print(z);"
+     " print(\" \"); print(rec(50, 1.0)); print(\"\\n\") }",
+     "121.857666 64.09375 191.628419\n"),
     ("alloc-not-inlined",
      "g := alloc(u8, 16)\n"
      "fn a(c:u8) -> bool { ret c >= 'a' }\n"

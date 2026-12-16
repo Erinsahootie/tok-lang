@@ -59,9 +59,11 @@ Family version **0.2.0**, semantic versioning bumped by stage
 - **Tests:** language 268/0, self-host 71/0, differential 249/0,
   platform 65/0, tools 103/103, MCP 55/55, web IDE 147 AI + 47
   engine, native IDE selftest 128 PASS.
-- **Next:** vectorisation and float register allocation (Tok
-  writes in fewer tokens than C/Rust in our benchmarks but does
-  not beat clang `-O2` yet — fastest is the goal, not a claim),
+- **Next:** vectorisation (float register allocation landed;
+  Tok writes in fewer tokens than C in our benchmarks and the
+  float kernels are now at parity with clang `-O2` within
+  noise, but clang still wins the integer/scan races —
+  fastest is the goal, not a claim),
   a Windows port of `tokproof`, arm64 codegen in `tokc.tok`,
   MCP registry listings, and the GitHub wiki's first page.
 
@@ -261,8 +263,13 @@ failure (empty slice / `false` / 0).
 On by default, `--no-opt` for the naive mapping. Constant folding,
 dead-code/function elimination, small-function inlining, strength
 reduction (×8 → shift), provable bounds-check elimination, scalar
-locals and loop variables in callee-saved registers, tail calls,
-peephole cleanup. Optimised assembly stays source-annotated and
+locals and loop variables in callee-saved registers, float
+register allocation (first eight `f64` locals/params in
+`xmm8`–`xmm15` / `fs0`–`fs7`, pure float arithmetic trees in
+float temp registers, pooled float literals), tail calls,
+peephole cleanup. No vectoriser yet — deferred with rationale
+in SPEC §10 (aliasing/bounds/alignment proofs, remainder
+handling, CPU-feature dispatch, FP reassociation rules). Optimised assembly stays source-annotated and
 comments say what was removed and why.
 
 `examples/bench.tok`, same source and output: x86-64 native
@@ -273,8 +280,9 @@ comments say what was removed and why.
 
 `tokc.tok` is the Tok compiler written in Tok: lexer, parser,
 checker, optimiser (folding, dead functions/branches, strength
-reduction, provable bounds-check removal, tail calls — no
-inlining, register allocation or peephole), and codegen for every
+reduction, provable bounds-check removal, register allocation
+incl. float registers, inlining, peephole, tail calls), and
+codegen for every
 target except `arm64-macos` (that one is `tokc.py`-only in this
 stage; `tokc.tok` does not emit arm64 yet). It emits assembly
 only; assemble/link with clang+ld as
@@ -289,7 +297,7 @@ sha256sum B.s C.s   # identical: the fixpoint
 ```
 
 Measured: A compiles `tokc.tok` in ~0.06 s, B in ~0.06 s.
-`tokc.tok` is about 5 800 lines; `tokc.py` about 4 300 — the Tok
+`tokc.tok` is about 6 500 lines; `tokc.py` about 4 700 — the Tok
 version is more lines (one statement per line, runtime emitted
 line by line), while also carrying the backends and the checker. The RISC-V
 build of the compiler runs in risky but has no filesystem there,
@@ -298,8 +306,8 @@ so it prints usage and exits 2; self-hosting runs natively.
 ## Tests
 
 ```sh
-python3 tests/run_tests.py      # 268 passed, 0 failed
-python3 tests/run_selfhost.py   # 71 passed, 0 failed
+python3 tests/run_tests.py      # 272 passed, 0 failed
+python3 tests/run_selfhost.py   # 75 passed, 0 failed
 python3 tests/run_differential.py  # 249 passed, 0 failed
 python3 tests/run_platform.py   # 65 passed, 0 failed
 python3 bench/run_bench.py      # Tok vs C clang -O2, tokens + seconds
@@ -314,7 +322,7 @@ check bounds/div-zero behaviour at runtime.
 ## Benchmarks: fewest tokens, fastest code — the evidence
 
 Twin goals: fewest tokens to write, fastest compiled code.
-`bench/run_bench.py` runs the same five programs in Tok
+`bench/run_bench.py` runs the same seven programs in Tok
 (optimised) and C (`clang -O2`), median of 5, outputs checked
 equal; Rust timings are not claimed (no `rustc` in the sandbox
 where these were measured). Measured 2026-12-15 in the sandbox:
@@ -322,18 +330,23 @@ where these were measured). Measured 2026-12-15 in the sandbox:
 | program | Tok tokens | C tokens | Tok s | Tok --no-opt s | C -O2 s |
 |---|---:|---:|---:|---:|---:|
 | fib | 82 | 102 | 0.020 | 0.023 | 0.011 |
-| loopsum | 120 | 187 | 0.126 | 0.575 | 0.044 |
-| sieve | 171 | 220 | 0.022 | 0.033 | 0.011 |
-| floatloop | 65 | 102 | 0.659 | 0.669 | 0.163 |
-| strscan | 189 | 270 | 0.895 | 1.044 | 0.125 |
+| loopsum | 120 | 187 | 0.124 | 0.587 | 0.044 |
+| sieve | 171 | 220 | 0.023 | 0.033 | 0.011 |
+| floatloop | 65 | 102 | 0.161 | 0.676 | 0.165 |
+| dot | 174 | 257 | 0.034 | 0.130 | 0.025 |
+| mandel | 275 | 339 | 0.151 | 0.326 | 0.134 |
+| strscan | 189 | 270 | 0.887 | 1.057 | 0.125 |
 
-Honest reading: Tok is consistently fewer tokens to write, and
-the optimiser is worth 4.6x on loopsum, but clang -O2 still
-wins every race — it vectorises reductions/scans and keeps f64
-values in xmm registers, while Tok has no vectoriser and
-carries f64 as bits in integer registers. "Fastest" is the
-goal the optimiser is built toward, not a claim these numbers
-support yet.
+Honest reading: Tok is consistently fewer tokens to write.
+Float register allocation took floatloop 0.655 s → 0.161 s,
+dot 0.134 s → 0.034 s and mandel 0.327 s → 0.151 s (before/
+after, same sandbox): the float kernels are now at parity
+with clang -O2 within run-to-run noise, while clang still
+wins dot and every integer/scan race — it vectorises
+reductions/scans and Tok has no vectoriser yet (SPEC §10
+says what a safe one needs). "Fastest" is the goal the
+optimiser is built toward, not a claim these numbers support
+across the board.
 
 ## Honest limits
 

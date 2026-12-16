@@ -5,14 +5,15 @@ Tok: tokc.py --target x86_64 --exe (optimised), plus --no-opt for
 reference. C: clang -O2. Rust: rustc -O if rustc is on PATH
 (.rs sources are not shipped; reported as unavailable when absent).
 Timings are medians of 5 runs on this machine; outputs must match
-(floatloop compared numerically, print formats differ).
+(floatloop/dot compared numerically, print formats differ).
 """
 import os, re, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = Path(__file__).resolve().parent
-NAMES = ["fib", "loopsum", "sieve", "floatloop", "strscan"]
+NAMES = ["fib", "loopsum", "sieve", "floatloop", "dot",
+         "mandel", "strscan"]
 
 
 def tokens(path):
@@ -53,7 +54,7 @@ def main():
         t_noopt, out_noopt = run_timed(Path(str(tok_noopt) + ".elf"), reps=3)
         t_c, out_c = run_timed(c_exe)
         assert out_tok == out_noopt, (name, out_tok, out_noopt)
-        if name == "floatloop":
+        if name in ("floatloop", "dot"):
             assert abs(float(out_tok) - float(out_c)) < 1e-3, (out_tok, out_c)
         else:
             assert out_tok == out_c, (name, out_tok, out_c)

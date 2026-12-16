@@ -226,6 +226,18 @@ prov_top := 0
 used_regs := alloc(i64, 8)
 save_slots := alloc(i64, 8)
 nused_regs := 0
+// Float register allocation (opt): f64 locals/params in
+// xmm8-xmm15 (x86-64) / fs0-fs7 (RISC-V), encoded as slot
+// >= 2000000 + index, each with a home frame slot. SysV/macOS
+// xmm are caller-saved, so call sites spill/reload them around
+// every call; Win64 xmm6-xmm15 and RISC-V fs regs are
+// callee-saved and are saved/restored in prologue/epilogue.
+// Mirrors tokc.py Gen.FREG; arm64-macos is tokc.py-only and
+// keeps f64 as bits in GPRs there.
+used_fregs := alloc(i64, 8)
+fhome_slots := alloc(i64, 8)
+fsave_slots := alloc(i64, 8)
+nused_fregs := 0
 strtab_off := alloc(i64, 8192)
 strtab_len := alloc(i64, 8192)
 nstrs := 0
@@ -2624,6 +2636,18 @@ fn mov_to(r:[]u8) {
   else { o("  mv "); o(r); o(", a0\n") }
 }
 fn load_slot(off:i64) {
+  if is_freg_slot(off) {
+    if is_x86() {
+      o("  movq rax, ")
+      o(freg_reg(off - 2000000))
+      o("\n")
+    } else {
+      o("  fmv.x.d a0, ")
+      o(freg_reg(off - 2000000))
+      o("\n")
+    }
+    ret
+  }
   if is_reg_slot(off) {
     if is_x86() {
       o("  mov rax, ")
@@ -2656,6 +2680,18 @@ fn load_slot2(off:i64) {
   }
 }
 fn store_slot(off:i64) {
+  if is_freg_slot(off) {
+    if is_x86() {
+      o("  movq ")
+      o(freg_reg(off - 2000000))
+      o(", rax\n")
+    } else {
+      o("  fmv.d.x ")
+      o(freg_reg(off - 2000000))
+      o(", a0\n")
+    }
+    ret
+  }
   if is_reg_slot(off) {
     if is_x86() {
       o("  mov ")
@@ -2741,10 +2777,38 @@ fn store_global2(g:i64) {
     o("\n  sd a1, 8(t0)\n")
   }
 }
+fn spill_fregs() {
+  // x86-64 only: park f64 locals in home slots across a call
+  // (caller-saved xmm). Must run while rbp is the frame
+  // pointer; extern-call alignment re-purposes rbp, so those
+  // sites spill before / reload after that sequence by hand.
+  if !is_x86() { ret }
+  for i in 0..nused_fregs {
+    o("  movsd [rbp")
+    if fhome_slots[i] >= 0 { oc('+') }
+    on(fhome_slots[i])
+    o("], ")
+    o(freg_reg(used_fregs[i]))
+    o("\n")
+  }
+}
+fn reload_fregs() {
+  if !is_x86() { ret }
+  for i in 0..nused_fregs {
+    o("  movsd ")
+    o(freg_reg(used_fregs[i]))
+    o(", [rbp")
+    if fhome_slots[i] >= 0 { oc('+') }
+    on(fhome_slots[i])
+    o("]\n")
+  }
+}
 fn call_lit(name:[]u8) {
+  spill_fregs()
   o("  call ")
   o(name)
   o("\n")
+  reload_fregs()
 }
 fn is_inode64_fn(f:i64) -> bool {
   // Darwin x86-64 stat/dirent family: $INODE64 symbol suffix
@@ -2802,7 +2866,30 @@ fn callee_reg(i:i64) -> []u8 {
   if i == 4 { ret "s5" }
   ret "s6"
 }
-fn is_reg_slot(off:i64) -> bool { ret off >= 1000000 }
+fn is_reg_slot(off:i64) -> bool {
+  ret off >= 1000000 && off < 2000000
+}
+fn is_freg_slot(off:i64) -> bool { ret off >= 2000000 }
+fn freg_reg(i:i64) -> []u8 {
+  if is_x86() {
+    if i == 0 { ret "xmm8" }
+    if i == 1 { ret "xmm9" }
+    if i == 2 { ret "xmm10" }
+    if i == 3 { ret "xmm11" }
+    if i == 4 { ret "xmm12" }
+    if i == 5 { ret "xmm13" }
+    if i == 6 { ret "xmm14" }
+    ret "xmm15"
+  }
+  if i == 0 { ret "fs0" }
+  if i == 1 { ret "fs1" }
+  if i == 2 { ret "fs2" }
+  if i == 3 { ret "fs3" }
+  if i == 4 { ret "fs4" }
+  if i == 5 { ret "fs5" }
+  if i == 6 { ret "fs6" }
+  ret "fs7"
+}
 fn scalar_slot() -> i64 {
   if opt && nused_regs < max_callee() {
     idx := nused_regs
@@ -2815,6 +2902,13 @@ fn scalar_slot() -> i64 {
 fn slot_for(ty:i64) -> i64 {
   if is_slice_ty(ty) { ret alloc_slot(16) }
   if is_agg_ty(ty) { ret alloc_slot((esize(ty) + 7) / 8 * 8) }
+  if ty == TY_F64 && opt && nused_fregs < 8 {
+    idx := nused_fregs
+    used_fregs[nused_fregs] = idx
+    fhome_slots[nused_fregs] = alloc_slot(8)
+    nused_fregs += 1
+    ret 2000000 + idx
+  }
   ret scalar_slot()
 }
 fn layout_expr(e:i64) {
@@ -3103,10 +3197,208 @@ fn load_elem_slots(ptr_off:i64, idx_off:i64, et:i64) {
     else { o("  lbu a0, 0(t0)\n") }
   }
 }
+fn freg_of(e:i64) -> i64 {
+  // float-register index if e is an f64 local in one, else -1
+  if ntag[e] != ND_VAR { ret 0 - 1 }
+  li := find_local(noff[e], nnlen[e])
+  if li < 0 { ret 0 - 1 }
+  if is_freg_slot(lslot[li]) { ret lslot[li] - 2000000 }
+  ret 0 - 1
+}
+fn fop_x86(op:i64) -> []u8 {
+  if op == sym('+') { ret "addsd" }
+  if op == sym('-') { ret "subsd" }
+  if op == sym('*') { ret "mulsd" }
+  ret "divsd"
+}
+fn fop_rv(op:i64) -> []u8 {
+  if op == sym('+') { ret "fadd.d" }
+  if op == sym('-') { ret "fsub.d" }
+  if op == sym('*') { ret "fmul.d" }
+  ret "fdiv.d"
+}
+// Float expression temps (mirrors tokc.py): a pure f64
+// arithmetic tree (no calls anywhere in it) is evaluated
+// register-to-register in xmm1/xmm0/xmm2-xmm7 (fa1/fa0/fa2-fa7
+// on RISC-V) instead of round-tripping sub-results through
+// the integer primary + push/pop. Impure trees keep the
+// generic stack-machine path.
+fn subtree_has_call(e:i64) -> bool {
+  if ntag[e] == ND_CALL { ret true }
+  a := nchild[e]
+  for a >= 0 {
+    if subtree_has_call(a) { ret true }
+    a = nnext[a]
+  }
+  ret false
+}
+fn pure_f(e:i64) -> bool {
+  tag := ntag[e]
+  if tag == ND_BIN &&
+     (na[e] == sym('+') || na[e] == sym('-') ||
+      na[e] == sym('*') || na[e] == sym('/')) {
+    ret pure_f(nchild[e]) && pure_f(nnext[nchild[e]])
+  }
+  if tag == ND_UN && na[e] == sym('-') {
+    ret pure_f(nchild[e])
+  }
+  if tag == ND_FLOAT || tag == ND_INT || tag == ND_VAR {
+    ret true
+  }
+  if tag == ND_INDEX || tag == ND_FIELD {
+    ret !subtree_has_call(e)
+  }
+  ret false
+}
+fn f_depth(e:i64) -> i64 {
+  if ntag[e] == ND_BIN {
+    l := f_depth(nchild[e])
+    r := f_depth(nnext[nchild[e]])
+    if l > r { ret 1 + l }
+    ret 1 + r
+  }
+  if ntag[e] == ND_UN { ret f_depth(nchild[e]) }
+  ret 0
+}
+fn f_tree_ok(e:i64) -> bool {
+  ret opt && pure_f(e) && f_depth(e) < 8
+}
+fn ftemp_reg(d:i64) -> []u8 {
+  if is_x86() {
+    if d == 0 { ret "xmm1" }
+    if d == 1 { ret "xmm0" }
+    if d == 2 { ret "xmm2" }
+    if d == 3 { ret "xmm3" }
+    if d == 4 { ret "xmm4" }
+    if d == 5 { ret "xmm5" }
+    if d == 6 { ret "xmm6" }
+    ret "xmm7"
+  }
+  if d == 0 { ret "fa1" }
+  if d == 1 { ret "fa0" }
+  if d == 2 { ret "fa2" }
+  if d == 3 { ret "fa3" }
+  if d == 4 { ret "fa4" }
+  if d == 5 { ret "fa5" }
+  if d == 6 { ret "fa6" }
+  ret "fa7"
+}
+fn eval_f(e:i64, depth:i64) !io {
+  dst := ftemp_reg(depth)
+  if ntag[e] == ND_FLOAT {
+    if is_x86() {
+      o("  movsd ")
+      o(dst)
+      o(", [rip+.Lf")
+      on(e)
+      o("]\n")
+    } else {
+      o("  la t0, .Lf")
+      on(e)
+      o("\n  fld ")
+      o(dst)
+      o(", 0(t0)\n")
+    }
+    ret
+  }
+  if ntag[e] == ND_VAR && freg_of(e) >= 0 {
+    if is_x86() {
+      o("  movaps ")
+      o(dst)
+      o(", ")
+      o(freg_reg(freg_of(e)))
+      o("\n")
+    } else {
+      o("  fmv.d ")
+      o(dst)
+      o(", ")
+      o(freg_reg(freg_of(e)))
+      o("\n")
+    }
+    ret
+  }
+  if ntag[e] == ND_BIN {
+    eval_f(nchild[e], depth)
+    eval_f(nnext[nchild[e]], depth + 1)
+    if is_x86() {
+      o("  ")
+      o(fop_x86(na[e]))
+      o(" ")
+      o(dst)
+      o(", ")
+      o(ftemp_reg(depth + 1))
+      o("\n")
+    } else {
+      o("  ")
+      o(fop_rv(na[e]))
+      o(" ")
+      o(dst)
+      o(", ")
+      o(dst)
+      o(", ")
+      o(ftemp_reg(depth + 1))
+      o("\n")
+    }
+    ret
+  }
+  if ntag[e] == ND_UN {
+    eval_f(nchild[e], depth)
+    if is_x86() {
+      o("  xorpd ")
+      o(dst)
+      o(", [rip+.Lf_sign]\n")
+    } else {
+      o("  fneg.d ")
+      o(dst)
+      o(", ")
+      o(dst)
+      o("\n")
+    }
+    ret
+  }
+  gen_expr(e)
+  if is_x86() {
+    o("  movq ")
+    o(dst)
+    o(", rax\n")
+  } else {
+    o("  fmv.d.x ")
+    o(dst)
+    o(", a0\n")
+  }
+}
+fn f_store(val:i64, off:i64, gi:i64) -> bool !io {
+  // decl/assign of a pure f64 tree straight into its
+  // slot/register (gi >= 0: global instead of local off)
+  if ntag[val] != ND_BIN && ntag[val] != ND_UN { ret false }
+  if !f_tree_ok(val) { ret false }
+  eval_f(val, 0)
+  if gi < 0 && is_freg_slot(off) {
+    if is_x86() {
+      o("  movaps ")
+      o(freg_reg(off - 2000000))
+      o(", xmm1\n")
+    } else {
+      o("  fmv.d ")
+      o(freg_reg(off - 2000000))
+      o(", fa1\n")
+    }
+  } else {
+    if is_x86() { o("  movq rax, xmm1\n") }
+    else { o("  fmv.x.d a0, fa1\n") }
+    if gi >= 0 { store_global(gi) } else { store_slot(off) }
+  }
+  ret true
+}
 fn gen_stmt(st:i64) !io {
   o_line_comment(nline[st])
   tag := ntag[st]
   if tag == ND_DECL {
+    if nty[st] == TY_F64 &&
+       f_store(nchild[st], nslot[st], 0 - 1) {
+      push_local(noff[st], nnlen[st], nty[st], nslot[st])
+      ret
+    }
     gen_expr(nchild[st])
     if is_agg_ty(nty[st]) {
       push_p()
@@ -3125,6 +3417,13 @@ fn gen_stmt(st:i64) !io {
     if ntag[tgt] == ND_VAR {
       li := find_local(noff[tgt], nnlen[tgt])
       if na[st] == sym('=') {
+        if nty[tgt] == TY_F64 {
+          off := 0
+          gi := 0 - 1
+          if li >= 0 { off = lslot[li] }
+          else { gi = find_global(noff[tgt], nnlen[tgt]) }
+          if f_store(val, off, gi) { ret }
+        }
         gen_expr(val)
         if is_agg_ty(nty[tgt]) {
           push_p()
@@ -3138,6 +3437,117 @@ fn gen_stmt(st:i64) !io {
           gi := find_global(noff[tgt], nnlen[tgt])
           store_global(gi)
           if is_slice_ty(gty[gi]) { store_global2(gi) }
+        }
+      } else if li >= 0 && opt && nty[tgt] == TY_F64 &&
+                (is_freg_slot(lslot[li]) ||
+                 is_reg_slot(lslot[li])) {
+        // Direct FP compound assign (mirrors tokc.py): value
+        // stays in its float register, or in its GPR as bits
+        // when float registers ran out. RHS first; a call in
+        // it cannot touch this local.
+        op := compound_op(na[st])
+        if ntag[val] != ND_FLOAT && f_tree_ok(val) &&
+           (ntag[val] == ND_BIN || ntag[val] == ND_UN ||
+            ntag[val] == ND_INDEX || ntag[val] == ND_FIELD ||
+            ntag[val] == ND_VAR) {
+          eval_f(val, 1)
+          if is_x86() {
+            if is_freg_slot(lslot[li]) {
+              o("  ")
+              o(fop_x86(op))
+              o(" ")
+              o(freg_reg(lslot[li] - 2000000))
+              o(", xmm0\n")
+            } else {
+              o("  movq xmm1, ")
+              o(callee_reg(lslot[li] - 1000000))
+              o("\n  ")
+              o(fop_x86(op))
+              o(" xmm1, xmm0\n  movq ")
+              o(callee_reg(lslot[li] - 1000000))
+              o(", xmm1\n")
+            }
+          } else {
+            if is_freg_slot(lslot[li]) {
+              o("  ")
+              o(fop_rv(op))
+              o(" ")
+              o(freg_reg(lslot[li] - 2000000))
+              o(", ")
+              o(freg_reg(lslot[li] - 2000000))
+              o(", fa0\n")
+            } else {
+              o("  fmv.d.x fa1, ")
+              o(callee_reg(lslot[li] - 1000000))
+              o("\n  ")
+              o(fop_rv(op))
+              o(" fa1, fa1, fa0\n  fmv.x.d ")
+              o(callee_reg(lslot[li] - 1000000))
+              o(", fa1\n")
+            }
+          }
+        } else if is_x86() {
+          if is_freg_slot(lslot[li]) && ntag[val] == ND_FLOAT {
+            o("  ")
+            o(fop_x86(op))
+            o(" ")
+            o(freg_reg(lslot[li] - 2000000))
+            o(", [rip+.Lf")
+            on(val)
+            o("]\n")
+          } else if is_freg_slot(lslot[li]) {
+            gen_expr(val)
+            o("  movq xmm0, rax\n  ")
+            o(fop_x86(op))
+            o(" ")
+            o(freg_reg(lslot[li] - 2000000))
+            o(", xmm0\n")
+          } else if ntag[val] == ND_FLOAT {
+            o("  movsd xmm1, [rip+.Lf")
+            on(val)
+            o("]\n  movq xmm0, ")
+            o(callee_reg(lslot[li] - 1000000))
+            o("\n  ")
+            o(fop_x86(op))
+            o(" xmm0, xmm1\n  movq ")
+            o(callee_reg(lslot[li] - 1000000))
+            o(", xmm0\n")
+          } else {
+            gen_expr(val)
+            o("  movq xmm0, rax\n  movq xmm1, ")
+            o(callee_reg(lslot[li] - 1000000))
+            o("\n  ")
+            o(fop_x86(op))
+            o(" xmm1, xmm0\n  movq ")
+            o(callee_reg(lslot[li] - 1000000))
+            o(", xmm1\n")
+          }
+        } else {
+          if ntag[val] == ND_FLOAT {
+            o("  la t0, .Lf")
+            on(val)
+            o("\n  fld fa0, 0(t0)\n")
+          } else {
+            gen_expr(val)
+            o("  fmv.d.x fa0, a0\n")
+          }
+          if is_freg_slot(lslot[li]) {
+            o("  ")
+            o(fop_rv(op))
+            o(" ")
+            o(freg_reg(lslot[li] - 2000000))
+            o(", ")
+            o(freg_reg(lslot[li] - 2000000))
+            o(", fa0\n")
+          } else {
+            o("  fmv.d.x fa1, ")
+            o(callee_reg(lslot[li] - 1000000))
+            o("\n  ")
+            o(fop_rv(op))
+            o(" fa1, fa1, fa0\n  fmv.x.d ")
+            o(callee_reg(lslot[li] - 1000000))
+            o(", fa1\n")
+          }
         }
       } else if li >= 0 && is_reg_slot(lslot[li]) &&
                 nty[tgt] != TY_F64 {
@@ -4129,6 +4539,127 @@ fn gen_bin(e:i64) !io {
     }
     ret
   }
+  if ty == TY_F64 &&
+     (op == sym('+') || op == sym('-') || op == sym('*') ||
+      op == sym('/')) && f_tree_ok(e) {
+    eval_f(e, 0)
+    if is_x86() { o("  movq rax, xmm1\n") }
+    else { o("  fmv.x.d a0, fa1\n") }
+    ret
+  }
+  if opt && ty == TY_F64 &&
+     (op == sym('+') || op == sym('-') || op == sym('*') ||
+      op == sym('/')) {
+    // One operand is an f64 local in a float register:
+    // operate on it in place (mirrors tokc.py). The other
+    // operand is evaluated first; comparisons keep the
+    // generic path (NaN flag logic lives in emit_binop).
+    lf := freg_of(l)
+    rf := freg_of(r)
+    if lf >= 0 || rf >= 0 {
+      if is_x86() {
+        if lf >= 0 && rf >= 0 {
+          o("  movaps xmm1, ")
+          o(freg_reg(lf))
+          o("\n  ")
+          o(fop_x86(op))
+          o(" xmm1, ")
+          o(freg_reg(rf))
+          o("\n")
+        } else if lf >= 0 && ntag[r] == ND_FLOAT &&
+                  (op == sym('+') || op == sym('*')) {
+          o("  movsd xmm1, [rip+.Lf")
+          on(r)
+          o("]\n  ")
+          o(fop_x86(op))
+          o(" xmm1, ")
+          o(freg_reg(lf))
+          o("\n")
+        } else if lf >= 0 && ntag[r] == ND_FLOAT {
+          o("  movaps xmm1, ")
+          o(freg_reg(lf))
+          o("\n  ")
+          o(fop_x86(op))
+          o(" xmm1, [rip+.Lf")
+          on(r)
+          o("]\n")
+        } else if rf >= 0 && ntag[l] == ND_FLOAT {
+          o("  movsd xmm1, [rip+.Lf")
+          on(l)
+          o("]\n  ")
+          o(fop_x86(op))
+          o(" xmm1, ")
+          o(freg_reg(rf))
+          o("\n")
+        } else if lf >= 0 &&
+                  (op == sym('+') || op == sym('*')) {
+          gen_expr(r)
+          o("  movq xmm1, rax\n  ")
+          o(fop_x86(op))
+          o(" xmm1, ")
+          o(freg_reg(lf))
+          o("\n")
+        } else if lf >= 0 {
+          gen_expr(r)
+          o("  movq xmm0, rax\n  movaps xmm1, ")
+          o(freg_reg(lf))
+          o("\n  ")
+          o(fop_x86(op))
+          o(" xmm1, xmm0\n")
+        } else {
+          gen_expr(l)
+          o("  movq xmm1, rax\n  ")
+          o(fop_x86(op))
+          o(" xmm1, ")
+          o(freg_reg(rf))
+          o("\n")
+        }
+        o("  movq rax, xmm1\n")
+      } else {
+        if lf >= 0 && rf >= 0 {
+          o("  ")
+          o(fop_rv(op))
+          o(" fa0, ")
+          o(freg_reg(lf))
+          o(", ")
+          o(freg_reg(rf))
+          o("\n")
+        } else if lf >= 0 && ntag[r] == ND_FLOAT {
+          o("  la t0, .Lf")
+          on(r)
+          o("\n  fld fa0, 0(t0)\n  ")
+          o(fop_rv(op))
+          o(" fa0, ")
+          o(freg_reg(lf))
+          o(", fa0\n")
+        } else if rf >= 0 && ntag[l] == ND_FLOAT {
+          o("  la t0, .Lf")
+          on(l)
+          o("\n  fld fa1, 0(t0)\n  ")
+          o(fop_rv(op))
+          o(" fa0, fa1, ")
+          o(freg_reg(rf))
+          o("\n")
+        } else if lf >= 0 {
+          gen_expr(r)
+          o("  fmv.d.x fa0, a0\n  ")
+          o(fop_rv(op))
+          o(" fa0, ")
+          o(freg_reg(lf))
+          o(", fa0\n")
+        } else {
+          gen_expr(l)
+          o("  fmv.d.x fa1, a0\n  ")
+          o(fop_rv(op))
+          o(" fa0, fa1, ")
+          o(freg_reg(rf))
+          o("\n")
+        }
+        o("  fmv.x.d a0, fa0\n")
+      }
+      ret
+    }
+  }
   gen_expr(l)
   push_p()
   gen_expr(r)
@@ -4289,15 +4820,19 @@ fn gen_call(e:i64) !io {
     if nty[a] == TY_F64 {
       // float printing prelude is a Tok fn: arg in argreg 0
       if is_x86() { o("  mov rdi, rax\n") }
+      spill_fregs()
       if src_eq(off, n, "eprint") { o("  call __tok_eprint_f64\n") }
       else { o("  call __tok_print_f64\n") }
+      reload_fregs()
       ret
     }
+    spill_fregs()
     o("  call ")
     o(pre)
     if nty[a] == 100 + TY_U8 { o("_str\n") }
     else if nty[a] == TY_BOOL { o("_bool\n") }
     else { o("_i64\n") }
+    reload_fregs()
     ret
   }
   if src_eq(off, n, "exit") {
@@ -4419,6 +4954,7 @@ fn gen_call(e:i64) !io {
       }
       k := (32 + regs * 8 + 15) / 16 * 16
       if regs <= 4 { k = 32 }
+      spill_fregs()
       o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, ")
       on(k)
       o("\n")
@@ -4455,6 +4991,7 @@ fn gen_call(e:i64) !io {
         on(regs * 8)
         o("\n")
       }
+      reload_fregs()
       if fret[f] == TY_F64 { o("  movq rax, xmm0\n") }
       if fret[f] == TY_I32 || fret[f] == TY_U8 { wrap_ty(fret[f]) }
       if fret[f] == TY_BOOL { o("  and rax, 1\n") }
@@ -4477,6 +5014,7 @@ fn gen_call(e:i64) !io {
         a = nnext[a]
       }
       if is_x86() {
+        spill_fregs()
         o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n")
         ii := 0
         fi := 0
@@ -4504,6 +5042,7 @@ fn gen_call(e:i64) !io {
         o("\n  mov rsp, rbp\n  pop rbp\n  add rsp, ")
         on(regs * 8)
         o("\n")
+        reload_fregs()
       } else {
         o("  addi sp, sp, -16\n  sd s0, 0(sp)\n  mv s0, sp\n")
         ii := 0
@@ -4558,6 +5097,7 @@ fn gen_call(e:i64) !io {
       nreg := max_argregs()
       k := ((regs - nreg) * 8 + 15) / 16 * 16
       if is_x86() {
+        spill_fregs()
         o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, ")
         on(k)
         o("\n")
@@ -4580,6 +5120,7 @@ fn gen_call(e:i64) !io {
         o("\n  mov rsp, rbp\n  pop rbp\n  add rsp, ")
         on(regs * 8)
         o("\n")
+        reload_fregs()
       } else {
         o("  addi sp, sp, -16\n  sd s0, 0(sp)\n  mv s0, sp\n")
         o("  addi sp, sp, -")
@@ -4624,10 +5165,12 @@ fn gen_call(e:i64) !io {
     // and al=0 for variadic callees; align around the call,
     // saving rsp via rbp (callee-saved in C).
     if is_x86() {
+      spill_fregs()
       o("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n")
       o("  xor eax, eax\n  call ")
       fn_label(f)
       o("\n  mov rsp, rbp\n  pop rbp\n")
+      reload_fregs()
     } else {
       o("  call ")
       fn_label(f)
@@ -4644,9 +5187,11 @@ fn gen_call(e:i64) !io {
     }
     ret
   }
+  spill_fregs()
   o("  call ")
   fn_label(f)
   o("\n")
+  reload_fregs()
   if is_agg_ty(fret[f]) {
     if esize(fret[f]) <= 16 {
       push_p()
@@ -4679,6 +5224,17 @@ fn gen_prologue() {
       o(callee_reg(used_regs[i]))
       o("\n")
     }
+    if is_windows() {
+      // Win64 xmm6-xmm15 are callee-saved
+      for i in 0..nused_fregs {
+        o("  movsd [rbp")
+        if fsave_slots[i] >= 0 { oc('+') }
+        on(fsave_slots[i])
+        o("], ")
+        o(freg_reg(used_fregs[i]))
+        o("\n")
+      }
+    }
   } else {
     o("  addi sp, sp, -"); on(frame_size + 16); o("\n")
     o("  sd ra, "); on(frame_size + 8); o("(sp)\n")
@@ -4691,10 +5247,27 @@ fn gen_prologue() {
       on(save_slots[i])
       o("(s0)\n")
     }
+    for i in 0..nused_fregs {
+      o("  fsd ")
+      o(freg_reg(used_fregs[i]))
+      o(", ")
+      on(fsave_slots[i])
+      o("(s0)\n")
+    }
   }
 }
 fn gen_epilogue() {
   if is_x86() {
+    if is_windows() {
+      for i in 0..nused_fregs {
+        o("  movsd ")
+        o(freg_reg(used_fregs[i]))
+        o(", [rbp")
+        if fsave_slots[i] >= 0 { oc('+') }
+        on(fsave_slots[i])
+        o("]\n")
+      }
+    }
     for i in 0..nused_regs {
       o("  mov ")
       o(callee_reg(used_regs[i]))
@@ -4705,6 +5278,13 @@ fn gen_epilogue() {
     }
     o("  mov rsp, rbp\n  pop rbp\n")
   } else {
+    for i in 0..nused_fregs {
+      o("  fld ")
+      o(freg_reg(used_fregs[i]))
+      o(", ")
+      on(fsave_slots[i])
+      o("(s0)\n")
+    }
     for i in 0..nused_regs {
       o("  ld ")
       o(callee_reg(used_regs[i]))
@@ -4718,6 +5298,22 @@ fn gen_epilogue() {
   }
 }
 fn spill_reg(off:i64, r:[]u8) {
+  if is_freg_slot(off) {
+    if is_x86() {
+      o("  movq ")
+      o(freg_reg(off - 2000000))
+      o(", ")
+      o(r)
+      o("\n")
+    } else {
+      o("  fmv.d.x ")
+      o(freg_reg(off - 2000000))
+      o(", ")
+      o(r)
+      o("\n")
+    }
+    ret
+  }
   if is_reg_slot(off) {
     if is_x86() {
       o("  mov ")
@@ -4752,6 +5348,7 @@ fn spill_reg(off:i64, r:[]u8) {
 fn gen_fn(f:i64) !io {
   next_off = 16  // s0-8/s0-16 hold saved ra/s0 on riscv
   nused_regs = 0
+  nused_fregs = 0
   cur_ret_ty = fret[f]
   cur_sret_slot = 0
   if is_agg_ty(fret[f]) && esize(fret[f]) > 16 {
@@ -4769,6 +5366,7 @@ fn gen_fn(f:i64) !io {
   }
   layout_block(fbody[f])
   for i in 0..nused_regs { save_slots[i] = alloc_slot(8) }
+  for i in 0..nused_fregs { fsave_slots[i] = alloc_slot(8) }
   frame_size = (next_off + 15) / 16 * 16
   o_line_comment(fline[f])
   fn_label(f)
@@ -4818,8 +5416,10 @@ fn gen_fn(f:i64) !io {
 fn gen_init_globals() !io {
   next_off = 16
   nused_regs = 0
+  nused_fregs = 0
   for g in 0..nglobals { layout_expr(ginit[g]) }
   for i in 0..nused_regs { save_slots[i] = alloc_slot(8) }
+  for i in 0..nused_fregs { fsave_slots[i] = alloc_slot(8) }
   frame_size = (next_off + 15) / 16 * 16
   o("__init_globals:\n")
   gen_prologue()
@@ -4907,6 +5507,9 @@ fn gen_program() !io {
       o("\n")
     }
   }
+  // xorpd sign mask: 16-byte aligned, 16 bytes wide
+  if is_macos() { o(".align 4\n") } else { o(".align 16\n") }
+  o(".Lf_sign: .quad -9223372036854775808, 0\n")
   emit_bytes(".Lmsg_bounds", "trap: index out of bounds\n")
   emit_bytes(".Lmsg_div0", "trap: division by zero\n")
   emit_bytes(".Lmsg_alloc", "trap: arena exhausted\n")

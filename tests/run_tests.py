@@ -264,6 +264,52 @@ fn main() !io {
   print(n != n); print("\\n")
 }
 """, "7.0 true true true true false true\n", 0),
+ ("float-regalloc", """
+fn clobber(x:f64) -> f64 {
+  a := x + 1.5
+  b := a * 2.25
+  c := b - 0.75
+  d := c / 3.0
+  e := d + a
+  f := e * b
+  g := f - c
+  h := g + d
+  i := h * 1.125
+  j := i - e
+  ret j + f
+}
+fn rec(n:i64, acc:f64) -> f64 {
+  if n == 0 { ret acc }
+  x := acc * 1.000001 + 0.5
+  y := rec(n - 1, x)
+  ret y + acc * 0.25
+}
+enum E { V(f64), W }
+fn main() !io {
+  x := 1.5
+  y := 2.25
+  z := x * y + clobber(x) - y / x
+  x += clobber(y)
+  x *= 1.5
+  x -= z * 0.5
+  print(x); print(" ")
+  print(z); print(" ")
+  print(rec(50, 1.0)); print(" ")
+  xs := [1.0, 2.0, 3.5, 4.25]
+  s := 0.0
+  for v in xs { s += v * v }
+  for i in 0..len(xs) { s += xs[i] }
+  print(s); print(" ")
+  e := E.V(6.5)
+  print(match e { V(v) => v * 2.0, W => 0.0 }); print(" ")
+  a1 := 1.0; a2 := 2.0; a3 := 3.0; a4 := 4.0; a5 := 5.0
+  a6 := 6.0; a7 := 7.0; a8 := 8.0; a9 := 9.0; a10 := 10.0
+  a9 += a1 * a2
+  a10 *= a3 + a4
+  print(a1+a2+a3+a4+a5+a6+a7+a8+a9+a10); print(" ")
+  print(-a1 * -a2 + -(a1 - a2)); print("\\n")
+}
+""", "121.857666 64.09375 191.628419 46.0625 13.0 117.0 3.0\n", 0),
  ("struct-addr-layout", """
 struct Ev { kind:i32, pad:i32, x:i64 }
 fn main() !io {

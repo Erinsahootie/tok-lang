@@ -75,9 +75,10 @@ Twin goals, in order:
    tail calls where safe. Evidence, not adjectives: `bench/`
    runs the same programs in Tok and C (`clang -O2`) and reports
    tokens-to-write beside seconds-to-run (see README). Tok does
-   not beat clang -O2 on those programs yet — no vectorisation,
-   f64 values travel as bits in integer registers — and the table
-   says so.
+   not beat clang -O2 across the board yet — no vectorisation;
+   f64 locals/temps now live in float registers (below), which
+   brought the float kernels to parity in `bench/` — and the
+   table says so.
 2. **One way to do each thing.** One loop keyword, one conditional
    statement, no `++`/`--`, no ternary, no comma operator.
 3. **No undefined behaviour.** Every operation is defined or traps
@@ -444,8 +445,10 @@ fn main() !io {
   notation with 6 fractional digits, trailing zeros trimmed to
   one digit (`3.75`, `7.0`), scientific outside `[1e-4, 1e15)`,
   plus `inf`/`-inf`/`nan`/`-0.0`; it is not shortest-roundtrip.
-  Internally an f64 travels as its bits in the primary integer
-  register, preserving the calling convention. `extern fn`
+  Internally an f64 crosses function boundaries as its bits in
+  the primary integer register, preserving the calling
+  convention; optimised, f64 locals/parameters live in float
+  registers (xmm8-xmm15 / fs0-fs7, §10). `extern fn`
   f64 arguments/returns follow each platform ABI (SysV xmm
   counted separately, Win64 position-wise xmm, AAPCS64 d-regs,
   RISC-V lp64d fa-regs); extern f64 beyond register capacity
@@ -556,15 +559,46 @@ All targets, optimised or not (arm64 via `tokc.py` only):
   reduction (×2ⁿ → shift; u8 ÷/%2ⁿ → shift/mask), provable
   bounds-check elimination, register allocation for scalar locals
   and loop variables (callee-saved `s1`–`s6` / `rbx,r12`–`r15`),
-  tail calls, and peephole cleanup (push/pop pairs, self-moves,
-  jumps to the next label). Defined behaviour is never traded for
-  speed: a folded expression traps exactly when the unfolded one
-  would, and an identity rule never deletes a trapping subexpression.
-  The self-hosted compiler (`tokc.tok`) implements the same list
-  minus inlining, register allocation and peephole; its locals are
-  frame slots, so its output is correct and deterministic (that is
-  what makes the bootstrap fixpoint byte-identical) but slower
-  than the Python compiler's on hot loops.
+  float register allocation, tail calls, and peephole cleanup
+  (push/pop pairs, self-moves, jumps to the next label). Defined
+  behaviour is never traded for speed: a folded expression traps
+  exactly when the unfolded one would, and an identity rule never
+  deletes a trapping subexpression. The self-hosted compiler
+  (`tokc.tok`) implements the same list, float registers
+  included; the bootstrap fixpoint stays byte-identical.
+- Float register allocation (optimised, both compilers): the
+  first eight f64 locals/parameters (incl. `for x in xs` element
+  and `match` bindings) live in `xmm8`–`xmm15` on x86-64 /
+  `fs0`–`fs7` on RISC-V instead of as bits in integer registers
+  or frame slots; further f64 locals fall back to integer
+  registers, then slots. A scalar local's address is never taken
+  (`addr()` rejects scalars), so a float-register local cannot be
+  aliased. x86-64 SysV/macOS xmm registers are caller-saved, so
+  they are spilled to home slots around every call (Tok, runtime
+  and `extern fn` alike; the spill is emitted before the
+  extern-call sequence re-purposes `rbp`); Win64 `xmm6`–`xmm15`
+  and RISC-V `fs` registers are callee-saved and are
+  saved/restored in the prologue/epilogue. Pure f64 arithmetic
+  trees (no calls anywhere in the tree) are evaluated
+  register-to-register in a temp pool (`xmm1,xmm0,xmm2`–`xmm7` /
+  `fa1,fa0,fa2`–`fa7`, depth-capped), compound assignment and
+  declaration/assignment of such trees operate directly on the
+  destination register, and float literals are pooled constants
+  usable as memory operands (`addsd xmm8, [rip+.Lf0]`).
+  Comparisons and impure trees (calls, `match`, conversions)
+  keep the generic path, so NaN/flag semantics live in one
+  place. `arm64-macos` (`tokc.py`-only) keeps f64 as bits in
+  integer registers for now. No reassociation is ever done:
+  floating-point results are bit-identical optimised or not.
+- No vectorisation yet, deliberately: a safe vectoriser needs
+  loop-idiom recognition in both compilers, aliasing/bounds/
+  alignment proofs for slice stores (slices can overlap via
+  `sub`), a remainder strategy, and a CPU-feature story
+  (x86-64 baseline is SSE2; RISC-V output is `rv64imfd`, no V).
+  FP reductions additionally cannot be reassociated without
+  changing IEEE results, which Tok does not license. Until that
+  analysis exists, loops stay scalar — `bench/` shows where
+  that leaves us against clang `-O2`.
 - Runtime: RISC-V output is a bare-metal ELF for risky
   (`--system`): entry at `0x80000000`, UART at `0x10000000`, halt
   via `ebreak` with `a0=0xdead`, exit code in `a1`. x86-64 Linux

@@ -1,0 +1,14 @@
+fn main() !io {
+  n := 100000
+  a := alloc(f64, n)
+  b := alloc(f64, n)
+  for i in 0..n {
+    a[i] = f64(i) * 0.001
+    b[i] = f64(n - i) * 0.002
+  }
+  s := 0.0
+  for r in 0..200 {
+    for i in 0..len(a) { s += a[i] * b[i] }
+  }
+  print(s); print("\n")
+}

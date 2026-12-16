@@ -1,0 +1,20 @@
+fn main() !io {
+  count := 0
+  for py in 0..800 {
+    ci := f64(py) * 0.00375 - 1.5
+    for px in 0..800 {
+      cr := f64(px) * 0.00375 - 2.0
+      zr := 0.0
+      zi := 0.0
+      n := 0
+      for n < 100 && zr * zr + zi * zi <= 4.0 {
+        tmp := zr * zr - zi * zi + cr
+        zi = 2.0 * zr * zi + ci
+        zr = tmp
+        n += 1
+      }
+      count += n
+    }
+  }
+  print(count); print("\n")
+}

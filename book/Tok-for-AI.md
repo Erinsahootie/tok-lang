@@ -670,10 +670,9 @@ in order).
 
 ## 11. Optimiser
 
-On by default; `--no-opt` disables everything below. Python `tokc.py`
-does all of it; self-hosted `tokc.tok` does the same **minus inlining,
-register allocation, and peephole** (its locals stay in frame slots, so
-its output is slower on hot loops but byte-deterministic — §15).
+On by default; `--no-opt` disables everything below. Both compilers
+do all of it, float register allocation included (bootstrap
+fixpoint byte-identical — §15).
 
 - Constant folding (arithmetic with wrapping, comparisons, `len` of a
   string/array literal, literal conversions, `!`/`-` of constants).
@@ -695,10 +694,16 @@ its output is slower on hot loops but byte-deterministic — §15).
   `for i in 0..len(xs)` where `xs` is a plain variable. Write loops in
   that exact shape for hot code; do not reassign `xs` inside such a loop
   (the proof assumes the length is stable).
-- Register allocation (Python only): first scalar params/locals/loop
+- Register allocation: first scalar params/locals/loop
   variables go in callee-saved registers (RISC-V `s1`–`s6`, x86-64 `rbx`,
   `r12`–`r15`); slices always live in frame slots. Source order decides,
   so declare hot scalars early.
+- Float register allocation: first eight `f64` params/locals go in
+  `xmm8`–`xmm15` (x86-64) / `fs0`–`fs7` (RISC-V), spilled around
+  calls where the ABI makes them caller-saved; pure `f64`
+  arithmetic trees (no calls in the tree) evaluate in float temp
+  registers. Declare hot floats early; keep call-free arithmetic
+  in one expression. No vectorisation yet (SPEC §10 rationale).
 - Tail calls (§6) and peephole cleanup (push/pop pairs, self-moves,
   jump-to-next-label).
 - Defined behaviour is preserved: a folded expression traps exactly when

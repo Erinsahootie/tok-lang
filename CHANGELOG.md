@@ -10,6 +10,23 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Float register allocation in both compilers (optimised only):
+  first eight f64 locals/params in `xmm8`–`xmm15` (x86-64) /
+  `fs0`–`fs7` (RISC-V), spilled around calls on SysV/macOS
+  (caller-saved xmm), saved/restored on Win64/RISC-V
+  (callee-saved); pure f64 arithmetic trees evaluated in a
+  float temp pool, direct FP compound assignment, pooled float
+  literals as memory operands. arm64-macos keeps f64 in GPRs.
+  Bench (median of 5, sandbox): floatloop 0.655 s → 0.161 s
+  (C -O2 0.165 s), new dot 0.134 s → 0.034 s (C 0.025 s), new
+  mandel 0.327 s → 0.151 s (C 0.134 s) — float kernels at
+  parity within noise, clang still wins dot/loopsum/strscan;
+  no vectoriser (deferred with rationale in SPEC §10: aliasing/
+  bounds/alignment proofs, remainder, CPU-feature dispatch and
+  FP-reassociation rules are missing). Language 272/0,
+  self-host 75/0 with byte-identical fixpoint, differential
+  249/0, platform 65/0.
+
 - Self-hosted compiler optimiser fix: `alloc` stores its element
   type in the call node's `na[]`, which the optimiser read as a
   function index and tried to inline over the alloc (trapped

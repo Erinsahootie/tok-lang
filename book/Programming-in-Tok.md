@@ -1619,7 +1619,11 @@ functions, strength reduction (multiplying by a power of two becomes a
 shift; dividing a `u8` by a power of two becomes a shift or mask),
 provable bounds-check elimination, register allocation for scalar
 locals and loop variables (in callee-saved registers: `s1`–`s6` on
-RISC-V, `rbx` and `r12`–`r15` on x86-64), tail calls, and peephole
+RISC-V, `rbx` and `r12`–`r15` on x86-64), float register allocation
+(the first eight `f64` locals/parameters in `xmm8`–`xmm15` on
+x86-64, `fs0`–`fs7` on RISC-V, with pure float arithmetic trees
+evaluated register-to-register in float temp registers), tail
+calls, and peephole
 cleanup of the generated assembly (removing push/pop pairs,
 self-moves, and jumps to the next instruction). Two rules bind all of
 it: defined behaviour is never traded for speed, and the assembly
@@ -1735,13 +1739,8 @@ generates — no drift, no "mostly works". Each stage compiles
 Three honest qualifications. First, the self-hosted compiler is
 assembly-only: it has no `--exe`/`--elf` flag, so you assemble and link its
 output with `clang` and `ld` as in the commands above. Second, it
-implements the same optimiser list minus inlining, register
-allocation, and peephole cleanup; its locals are frame slots, so its
-output is correct and deterministic — determinism is what makes the
-fixpoint byte-identical — but slower on hot loops than the Python
-compiler's output. It does do constant folding, dead-function and
-dead-branch elimination, strength reduction, provable bounds-check
-removal, and tail calls. Third, it does not emit `arm64-macos` yet:
+implements the same optimiser list, float register allocation
+included; determinism is what makes the fixpoint byte-identical. Third, it does not emit `arm64-macos` yet:
 that target is `tokc.py`-only in this stage.
 
 And the bare-metal coda from Chapter 10: the RISC-V build of the
