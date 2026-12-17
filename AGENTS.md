@@ -60,7 +60,8 @@ structs/enums with exhaustive `match` (C layout, value copies,
 `:=` declares; one loop (`for i in 0..n`, `for x in xs`,
 `for cond`); `ret`; overflow wraps (defined); bounds and
 divide-by-zero trap; `!io` effect must propagate to callers;
-`alloc(T, n)` arena allocation, `arena_mark()`/`arena_reset(mark)`
+`alloc(T, n)` arena allocation (64 MiB default,
+`--arena-mib N` 1..4096 both compilers/all targets), `arena_mark()`/`arena_reset(mark)`
 to reclaim scratch in loops/long-running programs; `print(x)` no
 format string; globals are top-level `name := expr`;
 `extern fn` for C interop (scalar/void return, slices cross as

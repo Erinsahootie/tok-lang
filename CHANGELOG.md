@@ -10,6 +10,21 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- `--arena-mib N` in both compilers (all targets, `--lib`
+  included; arm64-macos tokc.py-only as usual): sizes the BSS
+  bump arena at compile time, default 64 MiB, range 1..4096,
+  anything else a usage error (exit 2). Default output is
+  byte-for-byte unchanged; `--arena-mib 256` emits
+  `__arena: .skip 268435456` from both compilers. Motivating
+  case: embedders such as tok-js in Pluto outgrowing 64 MiB.
+  SPEC §7/§9, both books, wiki updated. Proven: a 100 MiB
+  alloc runs on x86-64 with `--arena-mib 256` (both compilers)
+  and traps `arena exhausted` at the default; 256 MiB assembly
+  assembles for every target. Language 345/0, self-host 106/0
+  (bootstrap fixpoint byte-identical, also under
+  `--arena-mib 256`), differential 281/0, platform 75/0,
+  version pass.
+
 - Bitwise/shift operators in both compilers (arm64-macos
   tokc.py-only, as usual): `& | ^ ~ << >>` plus compound
   `&= |= ^= <<= >>=`, for SWAR-style packed-lane work

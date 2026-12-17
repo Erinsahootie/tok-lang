@@ -707,6 +707,79 @@ try:
 except Exception as ex:
     check("lib", False, str(ex)[:200])
 
+# --arena-mib N: BSS bump-arena size (default 64 MiB, 1..4096),
+# both compilers (tokc.tok side in run_selfhost.py). Embedders
+# (tok-js in Pluto, via --lib) raise it; small programs lower it.
+try:
+    arena_src = 'fn main() !io { print("hi\\n") }'
+    for target in ("riscv64", "x86_64", "x86_64-windows",
+                   "x86_64-macos", "arm64-macos"):
+        asm = tokc.compile_source(arena_src, target)
+        check(f"arena-default/{target}",
+              "\n__arena: .skip 67108864\n" in asm, "default not 64MiB")
+        asm = tokc.compile_source(arena_src, target, arena_mib=256)
+        check(f"arena-256/{target}",
+              "\n__arena: .skip 268435456\n" in asm, "not 256MiB")
+    for mib, nbytes in ((1, 1048576), (4096, 4294967296)):
+        asm = tokc.compile_source(arena_src, "x86_64",
+                                  arena_mib=mib, lib=True)
+        check(f"arena-{mib}/lib",
+              f"\n__arena: .skip {nbytes}\n" in asm, "wrong .skip")
+    for bad in (0, 4097, -1):
+        try:
+            tokc.compile_source(arena_src, "x86_64", arena_mib=bad)
+            check(f"arena-err/{bad}", False, "compiled")
+        except tokc.Err as ex:
+            check(f"arena-err/{bad}", "1..4096" in str(ex), str(ex))
+    # CLI: accepted, and usage errors (exit 2) for bad values
+    arena_prog = os.path.join(TMP, "arena.tok")
+    open(arena_prog, "w").write(
+        "fn main() !io { xs := alloc(u8, 104857600);"
+        " xs[0] = 65; xs[104857599] = 66;"
+        " print(len(xs)); print(\" \");"
+        " print(xs[0] + xs[104857599]); print(\"\\n\") }")
+    tokc_py = os.path.join(os.path.dirname(__file__), "..", "tokc.py")
+    base = os.path.join(TMP, "arena-cli")
+    r = subprocess.run([sys.executable, tokc_py, arena_prog,
+                        "--target", "x86_64", "--arena-mib", "256",
+                        "--exe", "-o", base],
+                       capture_output=True, text=True, timeout=60)
+    check("arena-cli-256-accepted", r.returncode == 0
+          and "\n__arena: .skip 268435456\n"
+          in open(base + ".s").read(), r.stderr)
+    # 100 MiB alloc: runs in a 256 MiB arena, traps in the default
+    r = subprocess.run([base + ".elf"], capture_output=True,
+                       text=True, timeout=30)
+    check("arena-100mib-runs/x86_64",
+          r.stdout == "104857600 131\n" and r.returncode == 0,
+          f"got {r.stdout!r} code={r.returncode}")
+    r = subprocess.run([sys.executable, tokc_py, arena_prog,
+                        "--target", "x86_64", "--exe", "-o",
+                        base + "-default"],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run([base + "-default.elf"],
+                       capture_output=True, text=True, timeout=30)
+    check("arena-100mib-traps-default/x86_64",
+          r.stdout == "trap: arena exhausted\n"
+          and r.returncode == 1,
+          f"got {r.stdout!r} code={r.returncode}")
+    for bad in ("0", "4097", "-1", "abc", "1.5", "+64", ""):
+        r = subprocess.run([sys.executable, tokc_py, arena_prog,
+                            "--arena-mib", bad, "-o", base + "-bad"],
+                           capture_output=True, text=True, timeout=30)
+        check(f"arena-cli-err/{bad!r}",
+              r.returncode == 2 and "--arena-mib" in r.stderr,
+              f"code={r.returncode} stderr={r.stderr!r}")
+    r = subprocess.run([sys.executable, tokc_py, arena_prog,
+                        "--arena-mib"],
+                       capture_output=True, text=True, timeout=30)
+    check("arena-cli-err/missing",
+          r.returncode == 2 and "--arena-mib" in r.stderr,
+          f"code={r.returncode} stderr={r.stderr!r}")
+except Exception as ex:
+    check("arena", False, str(ex)[:200])
+
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)
 sys.exit(1 if failed else 0)

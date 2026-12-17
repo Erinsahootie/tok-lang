@@ -324,11 +324,23 @@ buf := alloc(u8, 256)     // []u8, zero-filled by fresh arena pages
 xs  := alloc(i64, n)      // []i64
 ```
 
-In the subset there is one global arena (64 MiB of BSS; the stack
-is 16 MiB — a compiler compiling itself needs both); allocation
-is 16-byte aligned and exhaustion traps with
-`trap: arena exhausted`. Array literals allocate here too. Strings
-live in read-only data and must not be written through.
+In the subset there is one global arena (64 MiB of BSS by
+default; the stack is 16 MiB — a compiler compiling itself
+needs both); allocation is 16-byte aligned and exhaustion traps
+with `trap: arena exhausted`. Array literals allocate here too.
+Strings live in read-only data and must not be written through.
+
+`--arena-mib N` (both compilers, all targets, `--lib`
+included) sizes the arena at compile time: `N` MiB of BSS,
+default 64, range 1..4096; anything else (missing, non-numeric,
+out of range) is a usage error, exit 2. It changes only the
+emitted arena reservation (`__arena: .skip N*1048576`); the
+default output is byte-for-byte what it was before the flag.
+Embedders that outgrow 64 MiB — tok-js inside Pluto is the
+motivating case — compile with e.g. `--arena-mib 256`; small
+programs may shrink it. Note the arena is BSS: a larger arena
+reserves address space (and, once touched, memory), it does not
+grow the file.
 
 Long-running programs reclaim scratch space with a mark/reset pair
 (no `!io` needed; both compilers, all targets — arm64 via
@@ -618,7 +630,8 @@ themselves, so an export may call `extern fn`s and the host
 may call back into an export. The host must provide an
 adequate stack (deep Tok recursion wants a large thread stack,
 e.g. 16 MiB — the size the entry point would have used).
-State is global (globals, the 64 MiB arena, the init guard):
+State is global (globals, the arena — 64 MiB by default,
+`--arena-mib N` to size it, §7 — the init guard):
 calls must be **single-threaded / externally synchronised**,
 and one Tok library per host binary (a second Tok object's
 `tok_init`/runtime symbols would collide). In `--lib` mode

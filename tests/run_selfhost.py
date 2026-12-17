@@ -89,6 +89,83 @@ print(f"stage1 A->B assembly sha256 {sha(b_asm)}")
 print(f"stage2 B->C assembly sha256 {sha(c_asm)}")
 print(f"compile tokc.tok: A {t_a:.3f}s, B {t_b:.3f}s")
 
+# ---- B honours --arena-mib (default 64, 1..4096): same .skip
+# as tokc.py for the same input+flag on every target B emits
+# (the compilers' assembly otherwise differs in comments/frames;
+# the byte-identical guarantee is the B==C fixpoint above, also
+# checked under --arena-mib 256 below), usage error otherwise,
+# and a >64 MiB alloc runs in a 256 MiB arena on x86-64.
+arena_src = os.path.join(TMP, "arena.tok")
+open(arena_src, "w").write(
+    "fn main() !io { xs := alloc(u8, 104857600);"
+    " xs[0] = 65; xs[104857599] = 66;"
+    " print(len(xs)); print(\" \");"
+    " print(xs[0] + xs[104857599]); print(\"\\n\") }")
+for target in ("x86_64", "riscv64", "x86_64-windows",
+               "x86_64-macos"):
+    for mib, nbytes in ((None, 67108864), (256, 268435456),
+                        (1, 1048576)):
+        flag = [] if mib is None else ["--arena-mib", str(mib)]
+        asm_b = os.path.join(TMP, f"arena-B-{target}-{mib}.s")
+        asm_py = os.path.join(TMP, f"arena-py-{target}-{mib}.s")
+        r_b = run([b_elf, arena_src, "--target", target]
+                  + flag + ["-o", asm_b])
+        r_py = run([sys.executable,
+                    os.path.join(ROOT, "tokc.py"), arena_src,
+                    "--target", target] + flag
+                   + ["-o", asm_py[:-2]])
+        skip = f"\n__arena: .skip {nbytes}\n"
+        check(f"arena/{target}/{mib or 'default'}",
+              r_b.returncode == 0 and r_py.returncode == 0
+              and skip in open(asm_b).read()
+              and skip in open(asm_py).read(),
+              f"B code={r_b.returncode} py code={r_py.returncode}")
+arena_lib_src = os.path.join(TMP, "arena-lib.tok")
+open(arena_lib_src, "w").write(
+    "export fn bump() -> i64 { ret 1 }\n")
+asm_b = os.path.join(TMP, "arena-B-lib.s")
+r = run([b_elf, arena_lib_src, "--target", "x86_64", "--lib",
+         "--arena-mib", "256", "-o", asm_b])
+check("arena/lib-256", r.returncode == 0
+      and "\n__arena: .skip 268435456\n" in open(asm_b).read(),
+      r.stderr)
+for bad in ("0", "4097", "-1", "abc", "1.5", "+64", ""):
+    r = run([b_elf, arena_src, "--arena-mib", bad,
+             "-o", os.path.join(TMP, "arena-bad.s")])
+    check(f"arena-err/{bad!r}",
+          r.returncode == 2 and "--arena-mib" in r.stderr,
+          f"code={r.returncode} stderr={r.stderr!r}")
+r = run([b_elf, arena_src, "--arena-mib"])
+check("arena-err/missing",
+      r.returncode == 2 and "--arena-mib" in r.stderr,
+      f"code={r.returncode} stderr={r.stderr!r}")
+# 100 MiB alloc compiled by B with --arena-mib 256 runs natively
+arena_asm = os.path.join(TMP, "arena-run.s")
+r = run([b_elf, arena_src, "--target", "x86_64",
+         "--arena-mib", "256", "-o", arena_asm])
+ok = r.returncode == 0
+out = ""
+if ok:
+    assemble_x86(arena_asm, arena_asm + ".elf")
+    rr = run([arena_asm + ".elf"], timeout=30)
+    out, ok = rr.stdout, rr.returncode == 0
+check("arena-100mib-runs/x86_64", ok and out == "104857600 131\n",
+      f"got {out!r}")
+# fixpoint under the flag: A and B compiling tokc.tok with
+# --arena-mib 256 emit byte-identical assembly
+a256_asm = os.path.join(TMP, "A256.s")
+b256_asm = os.path.join(TMP, "B256.s")
+r_a = run([a_elf, tokc_tok, "--target", "x86_64",
+           "--arena-mib", "256", "-o", a256_asm])
+r_b = run([b_elf, tokc_tok, "--target", "x86_64",
+           "--arena-mib", "256", "-o", b256_asm])
+check("fixpoint-arena256-A-asm-eq-B-asm",
+      r_a.returncode == 0 and r_b.returncode == 0
+      and sha(a256_asm) == sha(b256_asm)
+      and "\n__arena: .skip 268435456\n" in open(b256_asm).read(),
+      f"A code={r_a.returncode} B code={r_b.returncode}")
+
+
 # ---- B compiles the examples, both targets, opt and no-opt
 EXPECTED = {
     "hello": "hello from tok\n",

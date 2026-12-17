@@ -29,6 +29,7 @@ python3 tokc.py prog.tok                         # RISC-V asm -> prog.s (default
 python3 tokc.py prog.tok --target x86_64 --exe   # static x86-64 Linux ELF + .s (proven)
 python3 tokc.py prog.tok --exe -o out.elf        # writes out.s and out.elf
 python3 tokc.py prog.tok --no-opt                # naive reference mapping
+python3 tokc.py prog.tok --arena-mib 256         # 256 MiB arena (default 64, 1..4096)
 ```
 
 | Target (`--target`) | Status / proven where | Build + run |
@@ -511,8 +512,10 @@ the top of the file, initialised in dependency order.
 - `alloc(T, n)` → `[]T`, T scalar or declared struct/enum written
   literally, `n:i64`. Aggregate elements zero-valued (enum: first
   variant). One global bump arena: 64 MiB of
-  BSS, 16-byte aligned, **never freed**, no per-object free, no GC, no
-  borrow checker. Fresh arena memory is zero-filled (BSS), so first-use
+  BSS by default (`--arena-mib N`, 1..4096, both compilers, all
+  targets incl. `--lib`, sizes it at compile time; bad value =
+  usage error exit 2), 16-byte aligned, **never freed**, no
+  per-object free, no GC, no borrow checker. Fresh arena memory is zero-filled (BSS), so first-use
   `alloc` results start zeroed. `alloc(T, 0)` is a valid empty slice.
   Negative or arena-exceeding counts trap `trap: arena exhausted`.
 - `arena_mark() -> i64` (bytes in use) and `arena_reset(mark)` rewind
@@ -524,7 +527,7 @@ the top of the file, initialised in dependency order.
   loop/redraw without reset leaks to exhaustion — do not do it.
   Array literals allocate here too. Budget: every array literal, `alloc`,
   `readfile`, and buffer growth permanently consumes arena; a loop that
-  allocates per iteration will exhaust 64 MiB — allocate once outside,
+  allocates per iteration will exhaust the arena (64 MiB default) — allocate once outside,
   reuse, or grow geometrically (§13).
 - Slices are views: `sub(xs, lo, hi)` returns the same slice type over
   `xs[lo..hi]`, aliasing the original; bounds-checked as a trap
@@ -681,8 +684,9 @@ in order).
   16 MiB stack, UART at `0x10000000` (byte stores), halt via `ebreak`
   with `a0=0xdead` and exit code in `a1` (traps: `a1=1`). No interrupts,
   threads, or syscalls are used or available to Tok code.
-- All targets: 64 MiB arena + 16 MiB stack in BSS, so binaries are
-  small on disk but reserve ~80 MiB of address space. Behaviour
+- All targets: 64 MiB arena (default; `--arena-mib N`, 1..4096)
+  + 16 MiB stack in BSS, so binaries are small on disk but
+  reserve ~80 MiB of address space by default. Behaviour
   (output, traps, exit codes) is identical across the proven targets
   (RISC-V, x86-64 Linux) and optimisation levels, with the documented
   exceptions: host builtins (§9), `eprint` destination. Windows/macOS
@@ -960,7 +964,8 @@ failure surface.
 8. Slices: no `==`, no writing string literals/`arg()` results, `sub`
    bounds valid, empty cases (`alloc(T,0)`, failed `readfile`) handled.
 9. Arena budget: total `alloc`/array-literal/`readfile` bytes over the
-   whole run < 64 MiB; no per-iteration allocation without reuse.
+   whole run < arena size (64 MiB default, `--arena-mib N`);
+   no per-iteration allocation without reuse.
 10. Division/modulo denominators provably non-zero or trap accepted;
     no `i64`-min/`-1`; wrap intended where overflow is possible.
 11. Narrow (`u8`/`i32`) wrap not dependent on folded literal
@@ -979,7 +984,7 @@ It implements the same subset, checker, and headline optimisations
 minus inlining, register allocation, and peephole (§11), emits
 assembly only (no `--exe`/`--elf`; assemble/link with clang+ld /
 lld-link / ld64.lld), and takes
-`tokc prog.tok [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [-o out.s]`
+`tokc prog.tok [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]`
 (usage error: message on stderr, exit 2; its RISC-V build in risky has
 no filesystem/argv, so it prints usage and exits 2 — self-hosting runs
 natively). Bootstrap proof: stage 0 `tokc.py` compiles `tokc.tok` to

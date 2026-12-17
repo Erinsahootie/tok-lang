@@ -19,6 +19,7 @@ out_cap := 4194304
 target := 0          // 0 riscv64, 1 x86_64-linux,
 // 2 x86_64-windows, 3 x86_64-macos
 opt := true
+arena_mib := 64      // --arena-mib N: BSS bump arena size
 pool := alloc(u8, 1048576)
 pool_len := 0
 line_starts := alloc(i64, 16384)
@@ -6333,7 +6334,9 @@ fn gen_program() !io {
     on(gsz)
     o("\n")
   }
-  o("__arena: .skip 67108864\n__arena_end:\n")
+  o("__arena: .skip ")
+  on(arena_mib * 1048576)
+  o("\n__arena_end:\n")
   if !lib_mode {
     // library code runs on the host's stack
     o("__stack: .skip 16777216\n__stack_top:\n")
@@ -6958,7 +6961,7 @@ fn gen_runtime_x86_windows() {
 
 // ------------------------------------------------------------- main
 fn usage() !io {
-  eprint("usage: tokc prog.tok [--version] [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [-o out.s]\n")
+  eprint("usage: tokc prog.tok [--version] [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]\n")
   eprint("assembly only; assemble/link with clang+ld/lld (see README)\n")
   eprint("arm64-macos is tokc.py only for now\n")
   exit(2)
@@ -7203,6 +7206,21 @@ fn main() !io {
       opt = false
     } else if lit_eq(a, "--lib") {
       lib_mode = true
+    } else if lit_eq(a, "--arena-mib") {
+      // digits only, 1..4096 — tokc.py accepts exactly the
+      // same values (no sign, no --arena-mib=N form)
+      i += 1
+      if i >= nargs() { usage() }
+      v := arg(i)
+      if len(v) == 0 { usage() }
+      n := 0
+      for j in 0..len(v) {
+        if !is_digit(v[j]) { usage() }
+        n = n * 10 + i64(v[j] - '0')
+        if n > 4096 { usage() }
+      }
+      if n < 1 { usage() }
+      arena_mib = n
     } else if lit_eq(a, "-o") {
       i += 1
       if i >= nargs() { usage() }

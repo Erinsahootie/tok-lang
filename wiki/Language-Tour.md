@@ -70,7 +70,8 @@ part := sub(xs, 1, 3)     // bounds-checked view
 word := "assembly"        // []u8
 ```
 
-Allocation is from one bump arena (64 MiB): no garbage
+Allocation is from one bump arena (64 MiB by default;
+`--arena-mib N`, 1..4096, sizes it): no garbage
 collection, no per-object free, exhaustion traps. Indexing is
 bounds-checked; the optimiser removes a check only when it can
 prove the index in range.

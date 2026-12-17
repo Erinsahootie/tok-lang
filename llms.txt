@@ -21,7 +21,8 @@ imports, closures, or implicit conversions. Bitwise/shift
 precedence (bitwise above comparison), `>>` arithmetic, shift
 count masked & 63. Types i64/i32/u8/bool/
 []T plus structs/enums with exhaustive match (C layout, value copies); one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
-effects; arena alloc + arena_mark/arena_reset; extern fn C interop;
+effects; arena alloc + arena_mark/arena_reset (arena 64 MiB
+default, `--arena-mib N` 1..4096 both compilers); extern fn C interop;
 export fn + --lib (C/Rust host calls Tok: no entry/main, tok_init +
 C-ABI wrappers, auto-init once, globals persist; SPEC §9).
 

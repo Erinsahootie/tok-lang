@@ -120,7 +120,8 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   pointer (+1 sret for large returns). Compile error, checked
   before optimisation.
 - No nested slices (`[][]u8` is rejected).
-- Arena 64 MiB, stack 16 MiB, allocation 16-byte aligned.
+- Arena 64 MiB by default (`--arena-mib N`, 1..4096, both
+  compilers), stack 16 MiB, allocation 16-byte aligned.
   `arena_mark`/`arena_reset` reclaim scratch space (SPEC §7);
   allocating in a loop without reset leaks to exhaustion.
 - Names starting `__` are reserved. Builtin names cannot be redefined.

@@ -23,6 +23,8 @@ Targets (--target NAME, default riscv64):
     tokc.py lib.tok --target x86_64 --lib   -> lib.s (no entry
         point, no main required; `export fn` symbols + tok_init
         for a C/Rust host to link)
+    --arena-mib N sizes the BSS bump arena in MiB (default 64,
+        1..4096; embedders such as tok-js in Pluto raise it)
 
 Assembly carries the source line above each block. Design notes
 live in SPEC.md. One readable pass per stage: lex -> parse ->
@@ -1245,8 +1247,9 @@ def make_target(name):
     raise Err(f"unknown target {name}")
 
 class Gen:
-    def __init__(s,fns,target,src_lines,opt=True,lib=False):
-        s.lib=lib
+    def __init__(s,fns,target,src_lines,opt=True,lib=False,
+                 arena_mib=64):
+        s.lib=lib; s.arena_mib=arena_mib
         s.exports=[f for f in fns if f[0]=="fn" and len(f)>7 and f[7]]
         s.opt=opt; s.proven=[]
         s.types=build_types(fns)
@@ -1775,7 +1778,8 @@ class Gen:
             gt=s.global_types[g[2]]
             gsize=max(16,(s.esize(gt)+7)//8*8)
             t.e(al8); t.e(f"__g_{g[2]}: .skip {gsize}")
-        t.e("__arena: .skip 67108864")  # 64 MiB bump arena
+        # bump arena, --arena-mib MiB (default 64)
+        t.e(f"__arena: .skip {s.arena_mib*1048576}")
         t.e("__arena_end:")
         if not s.lib:
             # library code runs on the host's stack; the 16 MiB
@@ -4814,7 +4818,10 @@ fn __tok_f64(x:f64, err:bool) !io {
 def _needs_float_prelude(src):
     return re.search(r"\bf64\b|\d\.\d|\d[eE][+-]?\d",src) is not None
 
-def compile_source(src,target_name,opt=True,base_dir=".",lib=False):
+def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
+                   arena_mib=64):
+    if type(arena_mib) is not int or not 1<=arena_mib<=4096:
+        raise Err("--arena-mib needs an integer 1..4096")
     src=expand_uses(src,base_dir)
     if _needs_float_prelude(src):
         src=src.rstrip()+"\n"+FLOAT_PRELUDE
@@ -4839,7 +4846,8 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False):
             raise Err(f"{f[2]} needs {n} argument registers; "
                       f"{target_name} subset allows {limit}",f[1])
     if opt: fns=optimise(fns)
-    return Gen(fns,tgt,lines,opt=opt,lib=lib).generate()
+    return Gen(fns,tgt,lines,opt=opt,lib=lib,
+               arena_mib=arena_mib).generate()
 
 def _tool(name):
     import shutil, glob
@@ -4944,7 +4952,7 @@ def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
 
 def main(argv):
     args=[]; target="riscv64"; exe=False; out=None; opt=True; libs=[]
-    lib=False
+    lib=False; arena_mib=64
     i=1
     while i<len(argv):
         a=argv[i]
@@ -4955,6 +4963,16 @@ def main(argv):
                 print("tokc: --target needs a value",file=sys.stderr)
                 return 2
             target=argv[i+1]; i+=2; continue
+        if a=="--arena-mib":
+            # digits only, 1..4096 — tokc.tok accepts exactly
+            # the same values (no sign, no --arena-mib=N form)
+            v=argv[i+1] if i+1<len(argv) else ""
+            if not v.isascii() or not v.isdigit() or \
+               len(v.lstrip("0"))>4 or not 1<=int(v)<=4096:
+                print("tokc: --arena-mib needs an integer "
+                      "1..4096",file=sys.stderr)
+                return 2
+            arena_mib=int(v); i+=2; continue
         if a in ("--exe","--elf"): exe=True
         elif a=="--no-opt": opt=False
         elif a=="--lib": lib=True
@@ -4974,6 +4992,7 @@ def main(argv):
     src=open(src_path).read()
     try:
         asm=compile_source(src,target,opt=opt,lib=lib,
+                           arena_mib=arena_mib,
                            base_dir=os.path.dirname(src_path) or ".")
     except Err as ex:
         print(f"tokc: {src_path}: {ex}",file=sys.stderr); return 1

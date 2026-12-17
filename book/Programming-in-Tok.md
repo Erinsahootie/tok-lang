@@ -1157,11 +1157,20 @@ Output: `42`.
 
 Tok has no garbage collector, no borrow checker, and no per-object
 `free`. Instead, all allocation comes from an **arena**: a large
-region of memory (64 MiB) from which allocations are carved by simply
+region of memory (64 MiB by default) from which allocations are carved by simply
 moving a pointer forward — "bump allocation". Allocation is therefore
 extremely cheap, 16-byte aligned, and never freed individually. When
 the arena runs out, allocation traps with `trap: arena exhausted`
 rather than returning a null pointer you might forget to check.
+
+The size is chosen at compile time with `--arena-mib N` (both
+compilers, every target, `--lib` included): `N` MiB, default 64,
+range 1..4096 — anything else is a usage error (exit 2). A program
+that legitimately needs more room, such as a JavaScript engine
+embedded in a browser, compiles with `--arena-mib 256`; a tiny
+program can shrink the arena just as easily. The arena lives in
+BSS, so a bigger arena reserves more address space without making
+the file bigger.
 
 This sounds limiting until you notice how much systems code already
 works this way: a compiler pass, a request handler, a frame of a game
@@ -1244,7 +1253,8 @@ The discipline the arena asks of you is: allocate what you need, and
 do not worry about giving it back. For programs that run to completion
 — compilers, tools, batch jobs, most of what Tok is for — this is not
 a compromise at all; it is simpler and faster than tracking lifetimes.
-For a program that runs forever allocating in a loop, 64 MiB will
+For a program that runs forever allocating in a loop, the arena
+(64 MiB by default) will
 eventually run out and trap, loudly, rather than corrupting memory
 quietly. The named-arena design in the specification is the intended
 answer for long-running programs: allocate a fresh arena per request
@@ -1460,7 +1470,7 @@ There are exactly three trap messages in the subset:
 |---|---|
 | `trap: index out of bounds` | indexing or `sub` outside the slice |
 | `trap: division by zero` | `/` or `%` with a zero divisor |
-| `trap: arena exhausted` | allocation beyond the 64 MiB arena |
+| `trap: arena exhausted` | allocation beyond the arena (64 MiB by default, `--arena-mib N`) |
 
 Here is division by zero happening. Note that the divisor is a
 variable: `10 / 0` written literally would be caught even earlier, but
@@ -2200,7 +2210,8 @@ and code fragments showing it will not compile today.
   (offset, length) pairs into one buffer.
 - **Named arenas with lifetimes**: allocate an arena, allocate from
   it, free the whole arena at scope exit. The subset has the one
-  global 64 MiB arena (mark/reset reclaim, no per-object free).
+  global arena, 64 MiB by default (`--arena-mib N` sizes it;
+  mark/reset reclaim, no per-object free).
 - **Modules and imports.** One file, for now (Chapter 12).
 - **String interpolation.** Print in pieces.
 - **More argument registers** than the target provides, and
@@ -2360,12 +2371,12 @@ them — they cost two tokens and remove all doubt.
 |---|---|
 | `trap: index out of bounds` | index or `sub` range outside the slice |
 | `trap: division by zero` | `/` or `%` by zero |
-| `trap: arena exhausted` | allocation beyond the 64 MiB arena |
+| `trap: arena exhausted` | allocation beyond the arena (64 MiB by default, `--arena-mib N`) |
 
 ### Compiler CLI
 
 ```
-python3 tokc.py FILE.tok [--target TARGET] [--exe] [--lib] [--no-opt] [-o OUT]
+python3 tokc.py FILE.tok [--target TARGET] [--exe] [--lib] [--no-opt] [--arena-mib N] [-o OUT]
 ```
 
 | Flag | Meaning |
@@ -2378,6 +2389,7 @@ python3 tokc.py FILE.tok [--target TARGET] [--exe] [--lib] [--no-opt] [-o OUT]
 | `--exe` | also assemble and link an executable (`--elf` alias; needs `clang` + `ld.lld` RISC-V, `clang` + `ld` Linux, `clang` + `lld-link` Windows, `clang` + `ld64.lld` macOS) |
 | `--lib` | library assembly for a C/Rust host: no entry point, no `main` required, `tok_init` + `export fn` C-ABI wrappers (SPEC §9); host assembles/links |
 | `--no-opt` | naive reference mapping instead of the optimiser |
+| `--arena-mib N` | bump-arena size in MiB, 1..4096 (default 64; both compilers, all targets incl. `--lib`; bad value is a usage error, exit 2) |
 | `-o OUT` | output base name; assembly to `OUT.s`, executable to `OUT.elf` (Linux/RISC-V), `OUT.exe` (Windows), `OUT` (macOS) |
 
 Without `--exe`/`--elf`, only assembly is written and no assembler or linker
