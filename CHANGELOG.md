@@ -10,6 +10,33 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- `riscv64-linux` target in both compilers (bare-metal
+  `riscv64` unchanged): Linux lp64d ELF, own `_start` + raw
+  syscalls (write/read/openat/close/fstat/exit_group) and
+  static/no-libc when no `extern fn` is used; C `main` entry
+  + lp64d C ABI when it is (link e.g. static musl:
+  `riscv64-linux-musl-gcc -static`, or set `TOK_RISCV_CC`).
+  `--lib` works too. Two latent RISC-V codegen bugs fixed for
+  real programs in both compilers: frame slots beyond the
+  12-bit load/store offset (frames > ~2 KiB, e.g. tok-ui
+  runtime main) expand via t6, and every codegen jump/branch
+  is far-safe (auipc+jalr; jal reaches only +-1 MiB and
+  branches +-4 KiB, tok-ui runtime text is >2 MB). The
+  frame expansion only fires out of range; far jumps change
+  RISC-V assembly for every program (x86/arm64 unchanged). Motivating case:
+  tok-ui runtime for the rustos RISC-V guest (tok-js
+  interpreter-only there; JIT emits x86-64). Proven in the
+  sandbox under the new bundled RV64IMFDC Linux user-mode
+  emulator (`tests/rv64_linux_emu.py`; `run_riscv_linux.py`
+  prefers `qemu-riscv64` when present): riscv64-linux suite
+  100/0 (examples both compilers opt/no-opt, argv/files/
+  traps, extern/lib/bare shapes, runtime-text parity),
+  tokc.tok compiled for riscv64-linux compiling fib
+  byte-identically, bootstrap fixpoint byte-identical.
+  Not yet proven under QEMU, on RISC-V hardware, or in the
+  rustos guest — owed on Joel's box.
+
+
 - `--arena-mib N` in both compilers (all targets, `--lib`
   included; arm64-macos tokc.py-only as usual): sizes the BSS
   bump arena at compile time, default 64 MiB, range 1..4096,

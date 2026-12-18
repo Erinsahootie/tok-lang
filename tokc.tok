@@ -1,7 +1,8 @@
 // tokc.tok — the Tok compiler, written in Tok.
 // Bootstrapped by tokc.py (stage 0); after that it compiles itself.
-// Emits source-annotated assembly for RISC-V, x86-64 Linux,
-// x86-64 Windows and x86-64 macOS, like the Python compiler.
+// Emits source-annotated assembly for RISC-V (bare metal and
+// Linux), x86-64 Linux, x86-64 Windows and x86-64 macOS, like
+// the Python compiler.
 // (arm64-macos is tokc.py only for now.) Assembly only:
 // assemble/link with clang+ld/lld (see README). No
 // special-casing its own source: it compiles the
@@ -17,7 +18,7 @@ out := alloc(u8, 4194304)
 out_len := 0
 out_cap := 4194304
 target := 0          // 0 riscv64, 1 x86_64-linux,
-// 2 x86_64-windows, 3 x86_64-macos
+// 2 x86_64-windows, 3 x86_64-macos, 4 riscv64-linux
 opt := true
 arena_mib := 64      // --arena-mib N: BSS bump arena size
 pool := alloc(u8, 1048576)
@@ -219,6 +220,7 @@ loop_depth := 0
 
 // codegen state
 label_n := 0
+far_n := 0
 ret_label := 0
 cur_sret_slot := 0
 cur_ret_ty := 0
@@ -1729,7 +1731,7 @@ fn check_program() !io {
     }
     limit := 16
     if fextern[f] == 0 {
-      if target >= 1 { limit = 6 } else { limit = 8 }
+      if is_x86() { limit = 6 } else { limit = 8 }
     }
     if regs > limit {
       die(fline[f], "too many argument registers for this target")
@@ -2722,9 +2724,10 @@ fn optimise() !io {
 // use an explicit push/pop stack. Optimisations on top: folding
 // (above), dead functions/branches, strength reduction, provable
 // bounds-check removal, tail calls.
-fn is_x86() -> bool { ret target >= 1 }
+fn is_x86() -> bool { ret target >= 1 && target <= 3 }
 fn is_windows() -> bool { ret target == 2 }
 fn is_macos() -> bool { ret target == 3 }
+fn is_riscv_linux() -> bool { ret target == 4 }
 fn winreg(i:i64) -> []u8 {
   if i == 0 { ret "rcx" }
   if i == 1 { ret "rdx" }
@@ -2757,19 +2760,59 @@ fn argreg(i:i64) -> []u8 {
 fn max_argregs() -> i64 { if is_x86() { ret 6 } ret 8 }
 fn new_label() -> i64 { label_n += 1; ret label_n }
 fn emit_label(l:i64) { o(".L"); on(l); o(":\n") }
+// jal reaches +-1MiB and conditional branches +-4KiB; a
+// real program (tok-ui runtime: 11MB of asm, >2MB text)
+// exceeds both, so every codegen jump is far-safe:
+// auipc+jalr via t6 (unused elsewhere in codegen).
+// Conditional branches invert over the far jump.
+// Mirrors tokc.py RiscV.jmp/branch_far, counter included.
+fn rv_jmp_l(l:i64) {
+  far_n += 1
+  n := far_n
+  o(".Lfar"); on(n); o(": auipc t6, %pcrel_hi(.L"); on(l)
+  o(")\n  jalr x0, %pcrel_lo(.Lfar"); on(n); o(")(t6)\n")
+}
+fn rv_jmp_sym(name:[]u8) {
+  far_n += 1
+  n := far_n
+  o(".Lfar"); on(n); o(": auipc t6, %pcrel_hi("); o(name)
+  o(")\n  jalr x0, %pcrel_lo(.Lfar"); on(n); o(")(t6)\n")
+}
+fn rv_branch_l(inv:[]u8, l:i64) {
+  far_n += 1
+  n := far_n
+  o("  "); o(inv); o(", .Lfarskip"); on(n); o("\n")
+  rv_jmp_l(l)
+  o(".Lfarskip"); on(n); o(":\n")
+}
+fn rv_branch_sym(inv:[]u8, name:[]u8) {
+  far_n += 1
+  n := far_n
+  o("  "); o(inv); o(", .Lfarskip"); on(n); o("\n")
+  rv_jmp_sym(name)
+  o(".Lfarskip"); on(n); o(":\n")
+}
+fn rv_branch_reg_l(inv:[]u8, reg:[]u8, l:i64) {
+  far_n += 1
+  n := far_n
+  o("  "); o(inv); o(" "); o(reg); o(", t0, .Lfarskip")
+  on(n); o("\n")
+  rv_jmp_l(l)
+  o(".Lfarskip"); on(n); o(":\n")
+}
 fn emit_jmp(l:i64) {
-  if is_x86() { o("  jmp .L") } else { o("  j .L") }
-  on(l)
-  o("\n")
+  if is_x86() {
+    o("  jmp .L"); on(l); o("\n")
+  } else {
+    rv_jmp_l(l)
+  }
 }
 fn emit_jmp_false(l:i64) {
   if is_x86() {
-    o("  test rax, rax\n  jz .L")
+    o("  test rax, rax\n  jz .L"); on(l); o("\n")
   } else {
-    o("  beqz a0, .L")
+    rv_branch_l("bnez a0", l)
   }
-  on(l)
-  o("\n")
 }
 fn push_p() {
   if is_x86() { o("  push rax\n") }
@@ -2804,6 +2847,76 @@ fn mov_to(r:[]u8) {
   if is_x86() { o("  mov "); o(r); o(", rax\n") }
   else { o("  mv "); o(r); o(", a0\n") }
 }
+// RISC-V frame slots are s0-relative; the 12-bit load/store
+// offset only reaches +-2048 and real functions (tok-ui
+// runtime main, tok-js) have larger frames. Expand via t6
+// (unused elsewhere in codegen) only when out of range, so
+// small frames keep byte-identical assembly. Mirrors tokc.py.
+fn rv_addr(base:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  addi t6, "); o(base); o(", "); on(off); o("\n")
+  } else {
+    o("  li t6, "); on(off); o("\n  add t6, "); o(base)
+    o(", t6\n")
+  }
+}
+fn rv_ld(reg:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  ld "); o(reg); o(", "); on(off); o("(s0)\n")
+  } else {
+    rv_addr("s0", off)
+    o("  ld "); o(reg); o(", 0(t6)\n")
+  }
+}
+fn rv_sd(reg:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  sd "); o(reg); o(", "); on(off); o("(s0)\n")
+  } else {
+    rv_addr("s0", off)
+    o("  sd "); o(reg); o(", 0(t6)\n")
+  }
+}
+fn rv_fld(reg:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  fld "); o(reg); o(", "); on(off); o("(s0)\n")
+  } else {
+    rv_addr("s0", off)
+    o("  fld "); o(reg); o(", 0(t6)\n")
+  }
+}
+fn rv_fsd(reg:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  fsd "); o(reg); o(", "); on(off); o("(s0)\n")
+  } else {
+    rv_addr("s0", off)
+    o("  fsd "); o(reg); o(", 0(t6)\n")
+  }
+}
+fn rv_ld_sp(reg:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  ld "); o(reg); o(", "); on(off); o("(sp)\n")
+  } else {
+    rv_addr("sp", off)
+    o("  ld "); o(reg); o(", 0(t6)\n")
+  }
+}
+fn rv_sd_sp(reg:[]u8, off:i64) {
+  if off >= -2048 && off <= 2047 {
+    o("  sd "); o(reg); o(", "); on(off); o("(sp)\n")
+  } else {
+    rv_addr("sp", off)
+    o("  sd "); o(reg); o(", 0(t6)\n")
+  }
+}
+fn rv_addi(dst:[]u8, src:[]u8, imm:i64) {
+  if imm >= -2048 && imm <= 2047 {
+    o("  addi "); o(dst); o(", "); o(src); o(", "); on(imm)
+    o("\n")
+  } else {
+    o("  li t6, "); on(imm); o("\n  add "); o(dst); o(", ")
+    o(src); o(", t6\n")
+  }
+}
 fn load_slot(off:i64) {
   if is_freg_slot(off) {
     if is_x86() {
@@ -2835,7 +2948,7 @@ fn load_slot(off:i64) {
     on(off)
     o("]\n")
   } else {
-    o("  ld a0, "); on(off); o("(s0)\n")
+    rv_ld("a0", off)
   }
 }
 fn load_slot2(off:i64) {
@@ -2845,7 +2958,7 @@ fn load_slot2(off:i64) {
     on(off + 8)
     o("]\n")
   } else {
-    o("  ld a1, "); on(off + 8); o("(s0)\n")
+    rv_ld("a1", off + 8)
   }
 }
 fn store_slot(off:i64) {
@@ -2879,7 +2992,7 @@ fn store_slot(off:i64) {
     on(off)
     o("], rax\n")
   } else {
-    o("  sd a0, "); on(off); o("(s0)\n")
+    rv_sd("a0", off)
   }
 }
 fn store_slot2(off:i64) {
@@ -2889,7 +3002,7 @@ fn store_slot2(off:i64) {
     on(off + 8)
     o("], rdx\n")
   } else {
-    o("  sd a1, "); on(off + 8); o("(s0)\n")
+    rv_sd("a1", off + 8)
   }
 }
 fn store_secondary(off:i64) {
@@ -2899,7 +3012,7 @@ fn store_secondary(off:i64) {
     on(off)
     o("], rdx\n")
   } else {
-    o("  sd a1, "); on(off); o("(s0)\n")
+    rv_sd("a1", off)
   }
 }
 fn load_global(g:i64) {
@@ -3173,7 +3286,7 @@ fn lea_slot(off:i64) {
     on(off)
     o("]\n")
   } else {
-    o("  addi a0, s0, "); on(off); o("\n")
+    rv_addi("a0", "s0", off)
   }
 }
 fn lea_global(g:i64) {
@@ -3190,7 +3303,7 @@ fn lea_global(g:i64) {
 fn add_p(v:i64) {
   if v == 0 { ret }
   if is_x86() { o("  add rax, "); on(v); o("\n") }
-  else { o("  addi a0, a0, "); on(v); o("\n") }
+  else { rv_addi("a0", "a0", v) }
 }
 // copy size bytes: dst primary, src pushed; leaves primary = dst
 fn copy_mem(size:i64) {
@@ -3211,13 +3324,25 @@ fn copy_mem(size:i64) {
     pop_reg("t1")
     off := 0
     for off + 8 <= size {
-      o("  ld t2, "); on(off); o("(t1)\n")
-      o("  sd t2, "); on(off); o("(a0)\n")
+      if off <= 2047 {
+        o("  ld t2, "); on(off); o("(t1)\n")
+        o("  sd t2, "); on(off); o("(a0)\n")
+      } else {
+        o("  li t6, "); on(off); o("\n  add t6, t1, t6\n")
+        o("  ld t2, 0(t6)\n  li t5, "); on(off)
+        o("\n  add t5, a0, t5\n  sd t2, 0(t5)\n")
+      }
       off += 8
     }
     for off < size {
-      o("  lbu t2, "); on(off); o("(t1)\n")
-      o("  sb t2, "); on(off); o("(a0)\n")
+      if off <= 2047 {
+        o("  lbu t2, "); on(off); o("(t1)\n")
+        o("  sb t2, "); on(off); o("(a0)\n")
+      } else {
+        o("  li t6, "); on(off); o("\n  add t6, t1, t6\n")
+        o("  lbu t2, 0(t6)\n  li t5, "); on(off)
+        o("\n  add t5, a0, t5\n  sb t2, 0(t5)\n")
+      }
       off += 1
     }
   }
@@ -3322,13 +3447,13 @@ fn load_elem_slots(ptr_off:i64, idx_off:i64, et:i64) {
       o("  imul rax, rax, "); on(esize(et))
       o("\n  add rax, rcx\n")
     } else {
-      o("  ld t0, "); on(ptr_off); o("(s0)\n")
+      rv_ld("t0", ptr_off)
       if is_reg_slot(idx_off) {
         o("  mv a0, ")
         o(callee_reg(idx_off - 1000000))
         o("\n")
       } else {
-        o("  ld a0, "); on(idx_off); o("(s0)\n")
+        rv_ld("a0", idx_off)
       }
       o("  li t1, "); on(esize(et)); o("\n  mul a0, a0, t1\n")
       o("  add a0, t0, a0\n")
@@ -3354,13 +3479,13 @@ fn load_elem_slots(ptr_off:i64, idx_off:i64, et:i64) {
     else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx+rax*4]\n") }
     else { o("  movzx rax, byte ptr [rcx+rax]\n") }
   } else {
-    o("  ld t0, "); on(ptr_off); o("(s0)\n")
+    rv_ld("t0", ptr_off)
     if is_reg_slot(idx_off) {
       o("  mv t1, ")
       o(callee_reg(idx_off - 1000000))
       o("\n")
     } else {
-      o("  ld t1, "); on(idx_off); o("(s0)\n")
+      rv_ld("t1", idx_off)
     }
     if esize(et) == 8 { o("  slli t1, t1, 3\n") }
     if esize(et) == 4 { o("  slli t1, t1, 2\n") }
@@ -4198,9 +4323,16 @@ fn gen_stmt(st:i64) !io {
       // tail call: args to registers, tear frame down, jump
       gen_call_args(e)
       gen_epilogue()
-      if is_x86() { o("  jmp ") } else { o("  j ") }
-      fn_label(na[e])
-      o("\n")
+      if is_x86() {
+        o("  jmp "); fn_label(na[e]); o("\n")
+      } else {
+        far_n += 1
+        n := far_n
+        o(".Lfar"); on(n); o(": auipc t6, %pcrel_hi(")
+        fn_label(na[e])
+        o(")\n  jalr x0, %pcrel_lo(.Lfar"); on(n)
+        o(")(t6)\n")
+      }
       ret
     }
     if e >= 0 {
@@ -4292,13 +4424,8 @@ fn gen_stmt(st:i64) !io {
         on(lend)
         o("\n")
       } else {
-        o("  ld t0, ")
-        on(na[st])
-        o("(s0)\n  bge ")
-        o(reg)
-        o(", t0, .L")
-        on(lend)
-        o("\n")
+        rv_ld("t0", na[st])
+        rv_branch_reg_l("blt", reg, lend)
       }
     } else {
       load_slot(nslot[st])
@@ -4378,13 +4505,8 @@ fn gen_stmt(st:i64) !io {
         on(lend)
         o("\n")
       } else {
-        o("  ld t0, ")
-        on(na[st])
-        o("(s0)\n  bge ")
-        o(reg)
-        o(", t0, .L")
-        on(lend)
-        o("\n")
+        rv_ld("t0", na[st])
+        rv_branch_reg_l("blt", reg, lend)
       }
     } else {
       load_slot(nb[st])
@@ -4503,7 +4625,7 @@ fn gen_match(e:i64) !io {
       } else {
         o("  ld a0, 0(a0)\n  li t1, ")
         on(tagv)
-        o("\n  bne a0, t1, .L"); on(lnext); o("\n")
+        o("\n"); rv_branch_l("beq a0, t1", lnext)
       }
     }
     push_scope()
@@ -4662,7 +4784,7 @@ fn emit_binop(op:i64, ty:i64) {
   } else {
     pop_reg("t1")
     if op == sym('/') || op == sym('%') {
-      o("  beqz a0, __trap_div0\n")
+      rv_branch_sym("bnez a0", "__trap_div0")
     }
     if op == sym('+') { o("  add a0, t1, a0\n") }
     else if op == sym('-') { o("  sub a0, t1, a0\n") }
@@ -4778,7 +4900,7 @@ fn gen_index_addr(e:i64) !io {
   } else {
     pop_reg("t2")
     pop_reg("t0")
-    if !skip { o("  bgeu a0, t2, __trap_bounds\n") }
+    if !skip { rv_branch_sym("bltu a0, t2", "__trap_bounds") }
     if esize(et) == 8 { o("  slli a0, a0, 3\n") }
     else if esize(et) == 4 { o("  slli a0, a0, 2\n") }
     else if esize(et) != 1 {
@@ -4921,7 +5043,7 @@ fn gen_expr(e:i64) !io {
     if is_x86() {
       o("  cmp qword ptr [rax], 0\n  je .L"); on(lok); o("\n")
     } else {
-      o("  ld a0, 0(a0)\n  beqz a0, .L"); on(lok); o("\n")
+      o("  ld a0, 0(a0)\n"); rv_branch_l("bnez a0", lok)
     }
     const_p(esize(cur_ret_ty))
     call_lit("__alloc")
@@ -4991,9 +5113,17 @@ fn gen_expr(e:i64) !io {
         }
       } else {
         o("  ld t0, 0(sp)\n")
-        if esize(et) == 8 { o("  sd a0, "); on(i * 8); o("(t0)\n") }
-        else if esize(et) == 4 { o("  sw a0, "); on(i * 4); o("(t0)\n") }
-        else { o("  sb a0, "); on(i); o("(t0)\n") }
+        ao := i * esize(et)
+        if ao <= 2047 {
+          if esize(et) == 8 { o("  sd a0, "); on(ao); o("(t0)\n") }
+          else if esize(et) == 4 { o("  sw a0, "); on(ao); o("(t0)\n") }
+          else { o("  sb a0, "); on(ao); o("(t0)\n") }
+        } else {
+          o("  li t6, "); on(ao); o("\n  add t6, t0, t6\n")
+          if esize(et) == 8 { o("  sd a0, 0(t6)\n") }
+          else if esize(et) == 4 { o("  sw a0, 0(t6)\n") }
+          else { o("  sb a0, 0(t6)\n") }
+        }
       }
       i += 1
       a = nnext[a]
@@ -5018,8 +5148,8 @@ fn gen_expr(e:i64) !io {
           on(lslot[li] + 8)
           o("]\n  jae __trap_bounds\n")
         } else {
-          o("  ld t2, "); on(lslot[li] + 8); o("(s0)\n")
-          o("  bgeu a0, t2, __trap_bounds\n")
+          rv_ld("t2", lslot[li] + 8)
+          rv_branch_sym("bltu a0, t2", "__trap_bounds")
         }
       } else {
         o("# bounds check proven, omitted\n")
@@ -5033,7 +5163,7 @@ fn gen_expr(e:i64) !io {
         else if esize(et) == 4 { o("  movsxd rax, dword ptr [rcx+rax*4]\n") }
         else { o("  movzx rax, byte ptr [rcx+rax]\n") }
       } else {
-        o("  ld t0, "); on(lslot[li]); o("(s0)\n")
+        rv_ld("t0", lslot[li])
         if esize(et) == 8 { o("  slli a0, a0, 3\n") }
         if esize(et) == 4 { o("  slli a0, a0, 2\n") }
         o("  add t0, t0, a0\n")
@@ -5099,12 +5229,10 @@ fn gen_bin(e:i64) !io {
     lend := new_label()
     gen_expr(l)
     if is_x86() {
-      o("  test rax, rax\n  jnz .L")
+      o("  test rax, rax\n  jnz .L"); on(ltrue); o("\n")
     } else {
-      o("  bnez a0, .L")
+      rv_branch_l("beqz a0", ltrue)
     }
-    on(ltrue)
-    o("\n")
     gen_expr(r)
     emit_jmp(lend)
     emit_label(ltrue)
@@ -5394,9 +5522,9 @@ fn gen_call(e:i64) !io {
       pop_reg("t1")
       pop_reg("t2")
       pop_reg("t0")
-      o("  bgtu t1, t2, __trap_bounds\n")
-      o("  bgtu a0, t2, __trap_bounds\n")
-      o("  bltu a0, t1, __trap_bounds\n")
+      rv_branch_sym("bleu t1, t2", "__trap_bounds")
+      rv_branch_sym("bleu a0, t2", "__trap_bounds")
+      rv_branch_sym("bgeu a0, t1", "__trap_bounds")
       o("  sub a1, a0, t1\n")
       if esize(et) == 8 { o("  slli t1, t1, 3\n") }
       else if esize(et) == 4 { o("  slli t1, t1, 2\n") }
@@ -5843,23 +5971,15 @@ fn gen_prologue() {
       }
     }
   } else {
-    o("  addi sp, sp, -"); on(frame_size + 16); o("\n")
-    o("  sd ra, "); on(frame_size + 8); o("(sp)\n")
-    o("  sd s0, "); on(frame_size); o("(sp)\n")
-    o("  addi s0, sp, "); on(frame_size + 16); o("\n")
+    rv_addi("sp", "sp", 0 - (frame_size + 16))
+    rv_sd_sp("ra", frame_size + 8)
+    rv_sd_sp("s0", frame_size)
+    rv_addi("s0", "sp", frame_size + 16)
     for i in 0..nused_regs {
-      o("  sd ")
-      o(callee_reg(used_regs[i]))
-      o(", ")
-      on(save_slots[i])
-      o("(s0)\n")
+      rv_sd(callee_reg(used_regs[i]), save_slots[i])
     }
     for i in 0..nused_fregs {
-      o("  fsd ")
-      o(freg_reg(used_fregs[i]))
-      o(", ")
-      on(fsave_slots[i])
-      o("(s0)\n")
+      rv_fsd(freg_reg(used_fregs[i]), fsave_slots[i])
     }
   }
 }
@@ -5886,22 +6006,14 @@ fn gen_epilogue() {
     o("  mov rsp, rbp\n  pop rbp\n")
   } else {
     for i in 0..nused_fregs {
-      o("  fld ")
-      o(freg_reg(used_fregs[i]))
-      o(", ")
-      on(fsave_slots[i])
-      o("(s0)\n")
+      rv_fld(freg_reg(used_fregs[i]), fsave_slots[i])
     }
     for i in 0..nused_regs {
-      o("  ld ")
-      o(callee_reg(used_regs[i]))
-      o(", ")
-      on(save_slots[i])
-      o("(s0)\n")
+      rv_ld(callee_reg(used_regs[i]), save_slots[i])
     }
-    o("  ld ra, "); on(frame_size + 8); o("(sp)\n")
-    o("  ld s0, "); on(frame_size); o("(sp)\n")
-    o("  addi sp, sp, "); on(frame_size + 16); o("\n")
+    rv_ld_sp("ra", frame_size + 8)
+    rv_ld_sp("s0", frame_size)
+    rv_addi("sp", "sp", frame_size + 16)
   }
 }
 fn spill_reg(off:i64, r:[]u8) {
@@ -5945,11 +6057,7 @@ fn spill_reg(off:i64, r:[]u8) {
     o(r)
     o("\n")
   } else {
-    o("  sd ")
-    o(r)
-    o(", ")
-    on(off)
-    o("(s0)\n")
+    rv_sd(r, off)
   }
 }
 fn gen_fn(f:i64) !io {
@@ -6136,7 +6244,11 @@ fn gen_tok_init() {
     o("  la t0, __tok_inited\n  ld t1, 0(t0)\n")
     o("  bnez t1, .Ltok_init_done\n")
     o("  li t1, 1\n  sd t1, 0(t0)\n")
-    o("  li t0, 0x6000\n  csrs mstatus, t0\n")
+    if !is_riscv_linux() {
+      // bare metal only: mstatus is privileged (illegal under
+      // Linux, where the kernel enables the FPU)
+      o("  li t0, 0x6000\n  csrs mstatus, t0\n")
+    }
     o("  addi sp, sp, -16\n  sd ra, 8(sp)\n")
     o("  call __init_globals\n")
     o("  ld ra, 8(sp)\n  addi sp, sp, 16\n")
@@ -6256,7 +6368,9 @@ fn gen_program() !io {
   else if is_windows() { o(".section .text\n.globl tok_entry\n") }
   else {
     o(".section .text\n")
-    if is_x86() && any_extern { o(".globl main\n") }
+    if (is_x86() || is_riscv_linux()) && any_extern {
+      o(".globl main\n")
+    }
     else { o(".globl _start\n") }
   }
   if lib_mode || any_export {
@@ -6339,6 +6453,7 @@ fn gen_program() !io {
   o("\n__arena_end:\n")
   if !lib_mode {
     // library code runs on the host's stack
+    if is_riscv_linux() { o(".align 16\n") }
     o("__stack: .skip 16777216\n__stack_top:\n")
   }
   if is_windows() {
@@ -6352,7 +6467,11 @@ fn gen_program() !io {
   if is_x86() && !is_windows() {
     o("__ext_saved_rsp: .quad 0\n")
   }
-  if target == 1 && (any_extern || lib_mode || any_export) {
+  if is_riscv_linux() && any_extern && !lib_mode {
+    o("__ext_saved_sp: .quad 0\n__ext_saved_ra: .quad 0\n")
+  }
+  if (target == 1 || is_riscv_linux()) &&
+     (any_extern || lib_mode || any_export) {
     o(".section .note.GNU-stack,\"\",@progbits\n")
   }
 }
@@ -6362,6 +6481,7 @@ fn gen_runtime() {
   if is_windows() { gen_runtime_x86_windows() }
   else if is_macos() { gen_runtime_x86_macos() }
   else if is_x86() { gen_runtime_x86() }
+  else if is_riscv_linux() { gen_runtime_riscv_linux() }
   else { gen_runtime_riscv() }
   gen_runtime_try_files()
 }
@@ -6387,6 +6507,9 @@ fn gen_runtime_try_files() {
     o(".Ltwf_err:\n  mov qword ptr [rax], 1\n.Ltwf_store:\n")
     o("  mov qword ptr [rax+8], 1\n  pop rbx\n  ret\n")
   } else {
+    if is_riscv_linux() {
+      o("# host builtins: tryreadfile/trywritefile (!T)\n")
+    }
     o("__tryreadfile:\n  addi sp, sp, -32\n  sd ra, 24(sp)\n")
     o("  sd s1, 16(sp)\n  sd s2, 8(sp)\n  call __readfile\n")
     o("  mv s1, a0\n  mv s2, a1\n  li a0, 24\n  call __alloc\n")
@@ -6456,6 +6579,138 @@ fn gen_runtime_riscv() {
   o("__arg:\n  li a0, 0\n  li a1, 0\n  ret\n")
   o("__readfile:\n  li a0, 0\n  li a1, 0\n  ret\n")
   o("__writefile:\n  li a0, 0\n  ret\n")
+}
+fn gen_runtime_riscv_linux() {
+  // RISC-V Linux (lp64d), mirroring tokc.py: no extern fn ->
+  // own _start + raw syscalls, static, no libc; extern fn ->
+  // libc/musl owns _start and calls main(argc, argv), we save
+  // sp/ra and switch to the Tok stack. Builtins always raw
+  // syscalls (write 64, read 63, openat 56, close 57, fstat
+  // 80, exit_group 94). No csrs mstatus under Linux.
+  if lib_mode {
+    o("# runtime: library (no entry; host calls tok_init/exports), syscall print, arena, traps\n")
+  } else if any_extern {
+    o("# runtime: C entry main (extern fn present; link with libc/musl), syscall print, arena, traps\nmain:\n  la t0, __argc\n")
+    o("  sd a0, 0(t0)\n  la t0, __argv\n  sd a1, 0(t0)\n")
+    o("  la t0, __ext_saved_sp\n  sd sp, 0(t0)\n  la t0, __ext_saved_ra\n")
+    o("  sd ra, 0(t0)\n  la sp, __stack_top\n  call __init_globals\n")
+    o("  call tok_main\n  la t0, __ext_saved_sp\n  ld sp, 0(t0)\n")
+    o("  la t0, __ext_saved_ra\n  ld ra, 0(t0)\n  ret\n")
+  } else {
+    o("# runtime: _start, write(2) print, arena, traps, host builtins\n_start:\n  ld a0, 0(sp)\n")
+    o("  addi a1, sp, 8\n  la t0, __argc\n  sd a0, 0(t0)\n")
+    o("  la t0, __argv\n  sd a1, 0(t0)\n  la sp, __stack_top\n")
+    o("  call __init_globals\n  call tok_main\n  li a7, 94\n")
+    o("  ecall\n")
+  }
+  o("__print_str:\n  mv t1, a0\n  mv t2, a1\n")
+  o(".Lps_loop:\n  beqz t2, .Lps_done\n  la t0, __out_fd\n")
+  o("  ld a0, 0(t0)\n  mv a1, t1\n  mv a2, t2\n")
+  o("  li a7, 64\n  ecall\n  blez a0, .Lps_done\n")
+  o("  add t1, t1, a0\n  sub t2, t2, a0\n  j .Lps_loop\n")
+  o(".Lps_done:\n  ret\n__eprint_str:\n")
+  o("  addi sp, sp, -16\n  sd ra, 8(sp)\n  la t0, __out_fd\n")
+  o("  li t1, 2\n  sd t1, 0(t0)\n  call __print_str\n")
+  o("  la t0, __out_fd\n  li t1, 1\n  sd t1, 0(t0)\n")
+  o("  ld ra, 8(sp)\n  addi sp, sp, 16\n  ret\n")
+  o("__eprint_i64:\n  addi sp, sp, -16\n  sd ra, 8(sp)\n")
+  o("  la t0, __out_fd\n  li t1, 2\n  sd t1, 0(t0)\n")
+  o("  call __print_i64\n  la t0, __out_fd\n  li t1, 1\n")
+  o("  sd t1, 0(t0)\n  ld ra, 8(sp)\n  addi sp, sp, 16\n")
+  o("  ret\n__eprint_bool:\n  addi sp, sp, -16\n")
+  o("  sd ra, 8(sp)\n  la t0, __out_fd\n  li t1, 2\n")
+  o("  sd t1, 0(t0)\n  call __print_bool\n  la t0, __out_fd\n")
+  o("  li t1, 1\n  sd t1, 0(t0)\n  ld ra, 8(sp)\n")
+  o("  addi sp, sp, 16\n  ret\n__print_i64:\n")
+  o("  addi sp, sp, -64\n  sd ra, 56(sp)\n  mv t0, a0\n")
+  o("  addi t1, sp, 48\n  li t5, 0\n  bgez t0, .Lpi_pos\n")
+  o("  li t5, 1\n  neg t0, t0\n.Lpi_pos:\n")
+  o("  bnez t0, .Lpi_loop\n  addi t1, t1, -1\n  li t3, 48\n")
+  o("  sb t3, 0(t1)\n  j .Lpi_sign\n.Lpi_loop:\n")
+  o("  beqz t0, .Lpi_sign\n  li t3, 10\n  remu t4, t0, t3\n")
+  o("  divu t0, t0, t3\n  addi t4, t4, 48\n  addi t1, t1, -1\n")
+  o("  sb t4, 0(t1)\n  j .Lpi_loop\n.Lpi_sign:\n")
+  o("  beqz t5, .Lpi_out\n  addi t1, t1, -1\n  li t3, 45\n")
+  o("  sb t3, 0(t1)\n.Lpi_out:\n  mv a0, t1\n")
+  o("  addi a1, sp, 48\n  sub a1, a1, t1\n  call __print_str\n")
+  o("  ld ra, 56(sp)\n  addi sp, sp, 64\n  ret\n")
+  o("__print_bool:\n  beqz a0, .Lpb_f\n  la a0, .Lmsg_true\n")
+  o("  li a1, 4\n  j __print_str\n.Lpb_f:\n")
+  o("  la a0, .Lmsg_false\n  li a1, 5\n  j __print_str\n")
+  o("__alloc:\n  bltz a0, __trap_alloc\n  addi a0, a0, 15\n")
+  o("  andi a0, a0, -16\n  la t0, __arena_ptr\n  ld t1, 0(t0)\n")
+  o("  add t2, t1, a0\n  la t3, __arena_end\n  bgtu t2, t3, __trap_alloc\n")
+  o("  sd t2, 0(t0)\n  mv a0, t1\n  ret\n")
+  o("__arena_mark:\n  la t0, __arena_ptr\n  ld a0, 0(t0)\n")
+  o("  la t1, __arena\n  sub a0, a0, t1\n  ret\n")
+  o("__arena_reset:\n  bltz a0, __trap_arena\n  la t0, __arena_ptr\n")
+  o("  ld t1, 0(t0)\n  la t2, __arena\n  add t3, t2, a0\n")
+  o("  bgtu t3, t1, __trap_arena\n  sd t3, 0(t0)\n  ret\n")
+  o("__trap_bounds:\n  la a0, .Lmsg_bounds\n  li a1, 26\n")
+  o("  call __print_str\n  li a0, 1\n  li a7, 94\n")
+  o("  ecall\n__trap_div0:\n  la a0, .Lmsg_div0\n")
+  o("  li a1, 23\n  call __print_str\n  li a0, 1\n")
+  o("  li a7, 94\n  ecall\n__trap_alloc:\n")
+  o("  la a0, .Lmsg_alloc\n  li a1, 22\n  call __print_str\n")
+  o("  li a0, 1\n  li a7, 94\n  ecall\n")
+  o("__trap_arena:\n  la a0, .Lmsg_arena\n  li a1, 21\n")
+  o("  call __print_str\n  li a0, 1\n  li a7, 94\n")
+  o("  ecall\n# host builtins: exit/nargs/arg/readfile/writefile\n__exit:\n")
+  o("  li a7, 94\n  ecall\n__nargs:\n")
+  o("  la t0, __argc\n  ld a0, 0(t0)\n  ret\n")
+  o("__arg:\n  la t0, __argc\n  ld t1, 0(t0)\n")
+  o("  bgeu a0, t1, .Larg_empty\n  la t0, __argv\n  ld t0, 0(t0)\n")
+  o("  slli a0, a0, 3\n  add t0, t0, a0\n  ld a0, 0(t0)\n")
+  o("  li a1, 0\n.Larg_len:\n  add t0, a0, a1\n")
+  o("  lbu t1, 0(t0)\n  beqz t1, .Larg_done\n  addi a1, a1, 1\n")
+  o("  j .Larg_len\n.Larg_done:\n  ret\n")
+  o(".Larg_empty:\n  li a0, 0\n  li a1, 0\n")
+  o("  ret\n__readfile:\n  addi sp, sp, -1248\n")
+  o("  sd ra, 1240(sp)\n  sd s1, 1232(sp)\n  sd s2, 1224(sp)\n")
+  o("  sd s3, 1216(sp)\n  sd s4, 1208(sp)\n  li t0, 1024\n")
+  o("  bgeu a1, t0, .Lrf_fail\n  mv t1, a0\n  mv t2, a1\n")
+  o("  mv t3, sp\n.Lrf_copy:\n  beqz t2, .Lrf_copied\n")
+  o("  lbu t4, 0(t1)\n  sb t4, 0(t3)\n  addi t1, t1, 1\n")
+  o("  addi t3, t3, 1\n  addi t2, t2, -1\n  j .Lrf_copy\n")
+  o(".Lrf_copied:\n  sb zero, 0(t3)\n  li a0, -100\n")
+  o("  mv a1, sp\n  li a2, 0\n  li a3, 0\n")
+  o("  li a7, 56\n  ecall\n  bltz a0, .Lrf_fail\n")
+  o("  mv s1, a0\n  mv a0, s1\n  addi a1, sp, 1024\n")
+  o("  li a7, 80\n  ecall\n  bltz a0, .Lrf_closefail\n")
+  o("  ld s2, 1072(sp)\n  blez s2, .Lrf_closefail\n  mv a0, s2\n")
+  o("  call __alloc\n  mv s3, a0\n  li s4, 0\n")
+  o(".Lrf_read:\n  bge s4, s2, .Lrf_done\n  mv a0, s1\n")
+  o("  add a1, s3, s4\n  sub a2, s2, s4\n  li a7, 63\n")
+  o("  ecall\n  blez a0, .Lrf_done\n  add s4, s4, a0\n")
+  o("  j .Lrf_read\n.Lrf_done:\n  mv a0, s1\n")
+  o("  li a7, 57\n  ecall\n  mv a0, s3\n")
+  o("  mv a1, s4\n  j .Lrf_out\n.Lrf_closefail:\n")
+  o("  mv a0, s1\n  li a7, 57\n  ecall\n")
+  o(".Lrf_fail:\n  li a0, 0\n  li a1, 0\n")
+  o(".Lrf_out:\n  ld s4, 1208(sp)\n  ld s3, 1216(sp)\n")
+  o("  ld s2, 1224(sp)\n  ld s1, 1232(sp)\n  ld ra, 1240(sp)\n")
+  o("  addi sp, sp, 1248\n  ret\n__writefile:\n")
+  o("  addi sp, sp, -1072\n  sd ra, 1064(sp)\n  sd s1, 1056(sp)\n")
+  o("  sd s2, 1048(sp)\n  sd s3, 1040(sp)\n  sd s4, 1032(sp)\n")
+  o("  mv s2, a2\n  mv s3, a3\n  li s4, 0\n")
+  o("  li t0, 1024\n  bgeu a1, t0, .Lwf_fail\n  mv t1, a0\n")
+  o("  mv t2, a1\n  mv t3, sp\n.Lwf_copy:\n")
+  o("  beqz t2, .Lwf_copied\n  lbu t4, 0(t1)\n  sb t4, 0(t3)\n")
+  o("  addi t1, t1, 1\n  addi t3, t3, 1\n  addi t2, t2, -1\n")
+  o("  j .Lwf_copy\n.Lwf_copied:\n  sb zero, 0(t3)\n")
+  o("  li a0, -100\n  mv a1, sp\n  li a2, 577\n")
+  o("  li a3, 420\n  li a7, 56\n  ecall\n")
+  o("  bltz a0, .Lwf_fail\n  mv s1, a0\n.Lwf_write:\n")
+  o("  bge s4, s3, .Lwf_done\n  mv a0, s1\n  add a1, s2, s4\n")
+  o("  sub a2, s3, s4\n  li a7, 64\n  ecall\n")
+  o("  blez a0, .Lwf_closefail\n  add s4, s4, a0\n  j .Lwf_write\n")
+  o(".Lwf_done:\n  mv a0, s1\n  li a7, 57\n")
+  o("  ecall\n  li a0, 1\n  j .Lwf_out\n")
+  o(".Lwf_closefail:\n  mv a0, s1\n  li a7, 57\n")
+  o("  ecall\n.Lwf_fail:\n  li a0, 0\n")
+  o(".Lwf_out:\n  ld s4, 1032(sp)\n  ld s3, 1040(sp)\n")
+  o("  ld s2, 1048(sp)\n  ld s1, 1056(sp)\n  ld ra, 1064(sp)\n")
+  o("  addi sp, sp, 1072\n  ret\n")
 }
 fn gen_runtime_x86() {
   if lib_mode {
@@ -6961,7 +7216,7 @@ fn gen_runtime_x86_windows() {
 
 // ------------------------------------------------------------- main
 fn usage() !io {
-  eprint("usage: tokc prog.tok [--version] [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]\n")
+  eprint("usage: tokc prog.tok [--version] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]\n")
   eprint("assembly only; assemble/link with clang+ld/lld (see README)\n")
   eprint("arm64-macos is tokc.py only for now\n")
   exit(2)
@@ -7200,6 +7455,7 @@ fn main() !io {
       if lit_eq(t, "x86_64") || lit_eq(t, "x86_64-linux") { target = 1 }
       else if lit_eq(t, "x86_64-windows") { target = 2 }
       else if lit_eq(t, "x86_64-macos") { target = 3 }
+      else if lit_eq(t, "riscv64-linux") { target = 4 }
       else if lit_eq(t, "riscv64") { target = 0 }
       else { usage() }
     } else if lit_eq(a, "--no-opt") {
@@ -7296,6 +7552,7 @@ fn main() !io {
   if target == 1 { print("x86_64") }
   else if target == 2 { print("x86_64-windows") }
   else if target == 3 { print("x86_64-macos") }
+  else if target == 4 { print("riscv64-linux") }
   else { print("riscv64") }
   print(")\n")
 }

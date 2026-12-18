@@ -4,9 +4,11 @@ Tok is a small systems language designed for an AI author: twin
 goals fewest tokens and fastest compiled code (evidence in
 `bench/`; clang -O2 still wins, say so), one way to do each
 thing, no undefined behaviour, effects
-in signatures, predictable source-annotated assembly. Five
-targets (matrix below); RISC-V and x86-64 Linux proven by
-running, Windows/macOS x86-64 proven on GitHub runners (v0.2.0
+in signatures, predictable source-annotated assembly. Six
+targets (matrix below); RISC-V (bare-metal in risky,
+Linux under the bundled emulator — QEMU/hardware owed) and
+x86-64 Linux proven by running, Windows/macOS x86-64 proven
+on GitHub runners (v0.2.0
 release smoke), macOS arm64 cross-built not executed. Self-hosting
 (except arm64, `tokc.py`-only). MIT.
 
@@ -15,6 +17,7 @@ release smoke), macOS arm64 cross-built not executed. Self-hosting
 | Target (`--target`) | Status / proven where | Build + run |
 |---|---|---|
 | `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `riscv64-linux` | Both compilers. Linux lp64d ELF: own `_start` + raw syscalls (static, no libc) without `extern fn`; C `main` + lp64d C ABI with `extern fn` (link static musl). **Proven by running under the bundled RV64 Linux user-mode emulator** (`tests/run_riscv_linux.py`, prefers `qemu-riscv64` when present) incl. tokc.tok itself and the tok-ui runtime; **not yet run under QEMU or on RISC-V hardware / in the rustos guest** — that proof is owed. | `python3 tokc.py examples/hello.tok --target riscv64-linux --exe -o hello` then `qemu-riscv64 hello.elf` |
 | `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Both compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
 | `x86_64-macos` | Both compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |

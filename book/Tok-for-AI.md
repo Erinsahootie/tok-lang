@@ -35,6 +35,7 @@ python3 tokc.py prog.tok --arena-mib 256         # 256 MiB arena (default 64, 1.
 | Target (`--target`) | Status / proven where | Build + run |
 |---|---|---|
 | `riscv64` (default) | **Proven** in the risky emulator (bare-metal ELF). Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
+| `riscv64-linux` | Both compilers. Linux lp64d ELF: own `_start` + raw syscalls (static, no libc) without `extern fn`; C `main` + lp64d C ABI with `extern fn` (link static musl). **Proven by running under the bundled RV64 Linux user-mode emulator** (`tests/run_riscv_linux.py`, prefers `qemu-riscv64` when present) incl. tokc.tok itself and the tok-ui runtime; **not yet run under QEMU or on RISC-V hardware / in the rustos guest** — that proof is owed. | `python3 tokc.py examples/hello.tok --target riscv64-linux --exe -o hello` then `qemu-riscv64 hello.elf` |
 | `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
 | `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
@@ -53,7 +54,8 @@ distribution needs Developer ID signing + notarisation or
 right-click-open / `xattr -dr com.apple.quarantine`). Compile errors:
 `tokc: prog.tok: line N: MESSAGE` on stderr, exit 1; bad CLI usage
 exits 2. Same source, all targets, unless §9/§10 says otherwise —
-but only `riscv64` and `x86_64` Linux are proven by running;
+but only `riscv64`, `riscv64-linux` (bundled emulator;
+QEMU/hardware owed) and `x86_64` Linux are proven by running;
 Windows/macOS are cross-assembled+linked only, and `arm64-macos` is
 `tokc.py`-only (`tokc.tok` does not emit arm64 yet). Default to
 writing code valid everywhere: that means the x86-64
@@ -977,14 +979,14 @@ failure surface.
 ## 17. Bootstrap / self-host facts
 
 `tokc.tok` is the whole compiler in Tok (lexer, parser, checker,
-optimiser, codegens for riscv64/x86_64/x86_64-windows/x86_64-macos),
+optimiser, codegens for riscv64/riscv64-linux/x86_64/x86_64-windows/x86_64-macos),
 bootstrapped by `tokc.py`. It does NOT emit `arm64-macos` — that
 target is `tokc.py`-only in this stage, so parity claims exclude it.
 It implements the same subset, checker, and headline optimisations
 minus inlining, register allocation, and peephole (§11), emits
 assembly only (no `--exe`/`--elf`; assemble/link with clang+ld /
 lld-link / ld64.lld), and takes
-`tokc prog.tok [--target riscv64|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]`
+`tokc prog.tok [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]`
 (usage error: message on stderr, exit 2; its RISC-V build in risky has
 no filesystem/argv, so it prints usage and exits 2 — self-hosting runs
 natively). Bootstrap proof: stage 0 `tokc.py` compiles `tokc.tok` to

@@ -3,6 +3,10 @@
 
 Targets (--target NAME, default riscv64):
     riscv64        RISC-V bare-metal ELF, runs in risky (proven)
+    riscv64-linux  RISC-V Linux ELF (lp64d): own _start + raw
+                   syscalls when no extern fn (static, no libc);
+                   C entry main + libc/musl when extern fn is
+                   present, like x86_64-linux
     x86_64         x86-64 Linux ELF, native (proven; alias
                    x86_64-linux)
     x86_64-windows Windows x86-64 PE32+ .exe, Win32 I/O, no CRT
@@ -1090,8 +1094,41 @@ class Target:
         return "_"+name
 
 class RiscV(Target):
-    name="riscv64"; arch="riscv"; os="bare"
+    # One RISC-V codegen, two operating environments: bare metal
+    # (UART, ebreak exit, FPU enabled by _start) and Linux
+    # (lp64d, raw syscalls, C entry when extern fn is present).
+    # Only the entry point and runtime I/O differ.
+    arch="riscv"
+    def __init__(s,os_name="bare"):
+        super().__init__(); s.os=os_name; s.far_n=0
+        s.name="riscv64" if os_name=="bare" else "riscv64-linux"
     argregs=[f"a{i}" for i in range(8)]
+    # Frame slots are s0-relative; the 12-bit load/store offset
+    # only reaches +-2048, and real functions (tok-ui runtime
+    # main, tok-js) have larger frames. Expand via t6 (unused
+    # elsewhere in codegen) only when out of range, so small
+    # frames keep byte-identical assembly.
+    def _addr(s,base,off):
+        if -2048<=off<=2047:
+            s.e(f"  addi t6, {base}, {off}")
+        else:
+            s.e(f"  li t6, {off}"); s.e(f"  add t6, {base}, t6")
+    def ld_off(s,reg,off,base="s0"):
+        if -2048<=off<=2047: s.e(f"  ld {reg}, {off}({base})")
+        else: s._addr(base,off); s.e(f"  ld {reg}, 0(t6)")
+    def sd_off(s,reg,off,base="s0"):
+        if -2048<=off<=2047: s.e(f"  sd {reg}, {off}({base})")
+        else: s._addr(base,off); s.e(f"  sd {reg}, 0(t6)")
+    def fld_off(s,reg,off,base="s0"):
+        if -2048<=off<=2047: s.e(f"  fld {reg}, {off}({base})")
+        else: s._addr(base,off); s.e(f"  fld {reg}, 0(t6)")
+    def fsd_off(s,reg,off,base="s0"):
+        if -2048<=off<=2047: s.e(f"  fsd {reg}, {off}({base})")
+        else: s._addr(base,off); s.e(f"  fsd {reg}, 0(t6)")
+    def addi_big(s,dst,src,imm):
+        if -2048<=imm<=2047: s.e(f"  addi {dst}, {src}, {imm}")
+        else:
+            s.e(f"  li t6, {imm}"); s.e(f"  add {dst}, {src}, t6")
     def push(s): s.e("  addi sp, sp, -16"); s.e("  sd a0, 0(sp)")
     def push2(s): s.e("  addi sp, sp, -16"); s.e("  sd a1, 0(sp)")
     def pop(s,r): s.e(f"  ld {r}, 0(sp)"); s.e("  addi sp, sp, 16")
@@ -1104,25 +1141,41 @@ class RiscV(Target):
         elif isinstance(off,tuple) and off[0]=="r": s.e(f"  mv a0, {off[1]}")
         elif isinstance(off,tuple):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  ld a0, 0(t0)")
-        else: s.e(f"  ld a0, {off}(s0)")
+        else: s.ld_off("a0",off)
     def load_local2(s,off):  # second half of a slice slot/global
         if isinstance(off,tuple):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  ld a1, 8(t0)")
-        else: s.e(f"  ld a1, {off+8}(s0)")
+        else: s.ld_off("a1",off+8)
     def store_local(s,off):
         if isinstance(off,tuple) and off[0]=="f":
             s.e(f"  fmv.d.x {off[1]}, a0")
         elif isinstance(off,tuple) and off[0]=="r": s.e(f"  mv {off[1]}, a0")
         elif isinstance(off,tuple):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  sd a0, 0(t0)")
-        else: s.e(f"  sd a0, {off}(s0)")
+        else: s.sd_off("a0",off)
     def store_local2(s,off):
         if isinstance(off,tuple):
             s.e(f"  la t0, __g_{off[1]}"); s.e("  sd a1, 8(t0)")
-        else: s.e(f"  sd a1, {off+8}(s0)")
-    def store_secondary(s,off): s.e(f"  sd a1, {off}(s0)")
-    def jmp(s,l): s.e(f"  j {l}")
-    def jmp_false(s,l): s.e(f"  beqz a0, {l}")
+        else: s.sd_off("a1",off+8)
+    def store_secondary(s,off): s.sd_off("a1",off)
+    # jal reaches +-1MiB and conditional branches +-4KiB; a
+    # real program (tok-ui runtime: 11MB of asm, >2MB text)
+    # exceeds both, so every codegen jump is far-safe:
+    # auipc+jalr via t6 (unused elsewhere in codegen).
+    # Conditional branches invert over the far jump.
+    def jmp(s,l):
+        s.far_n+=1; n=s.far_n
+        s.e(f".Lfar{n}: auipc t6, %pcrel_hi({l})")
+        s.e(f"  jalr x0, %pcrel_lo(.Lfar{n})(t6)")
+    def branch_far(s,inv,l):
+        # inv: inverse conditional insn without target, e.g.
+        # "bltu a0, t2"; falls into the far jump when the
+        # original condition holds.
+        s.far_n+=1; n=s.far_n
+        s.e(f"  {inv}, .Lfarskip{n}")
+        s.jmp(l)
+        s.e(f".Lfarskip{n}:")
+    def jmp_false(s,l): s.branch_far("bnez a0",l)
     def call(s,name): s.e(f"  call {name}")
     def label(s,l): s.e(f"{l}:")
 
@@ -1236,10 +1289,11 @@ class Arm64(Target):
     def call(s,name): s.e(f"  bl {name}")
     def label(s,l): s.e(f"{l}:")
 
-TARGETS=("riscv64","x86_64","x86_64-linux","x86_64-windows",
-         "x86_64-macos","arm64-macos")
+TARGETS=("riscv64","riscv64-linux","x86_64","x86_64-linux",
+         "x86_64-windows","x86_64-macos","arm64-macos")
 def make_target(name):
     if name=="riscv64": return RiscV()
+    if name=="riscv64-linux": return RiscV("linux")
     if name in ("x86_64","x86_64-linux"): return X86("linux")
     if name=="x86_64-windows": return X86("windows")
     if name=="x86_64-macos": return X86("macos")
@@ -1409,7 +1463,7 @@ class Gen:
             if t.arch=="riscv": t.e(f"  la a0, __g_{off[1]}")
             elif t.arch=="arm64": t._global_addr(off[1],"x0")
             else: t.e(f"  lea rax, [rip+__g_{off[1]}]")
-        elif t.arch=="riscv": t.e(f"  addi a0, s0, {off}")
+        elif t.arch=="riscv": t.addi_big("a0","s0",off)
         elif t.arch=="arm64": t._slot_addr(off,"x0")
         else: t.e(f"  lea rax, [rbp{off:+d}]")
     def copy_mem(s,size):
@@ -1419,9 +1473,23 @@ class Gen:
         if t.arch=="riscv":
             t.pop("t1")
             for off in range(0,size,8):
-                t.e(f"  ld t2, {off}(t1)"); t.e(f"  sd t2, {off}(a0)")
+                if off<=2047:
+                    t.e(f"  ld t2, {off}(t1)")
+                    t.e(f"  sd t2, {off}(a0)")
+                else:
+                    t.e(f"  li t6, {off}")
+                    t.e("  add t6, t1, t6"); t.e("  ld t2, 0(t6)")
+                    t.e(f"  li t5, {off}")
+                    t.e("  add t5, a0, t5"); t.e("  sd t2, 0(t5)")
             for off in range(size//8*8,size):
-                t.e(f"  lbu t2, {off}(t1)"); t.e(f"  sb t2, {off}(a0)")
+                if off<=2047:
+                    t.e(f"  lbu t2, {off}(t1)")
+                    t.e(f"  sb t2, {off}(a0)")
+                else:
+                    t.e(f"  li t6, {off}")
+                    t.e("  add t6, t1, t6"); t.e("  lbu t2, 0(t6)")
+                    t.e(f"  li t5, {off}")
+                    t.e("  add t5, a0, t5"); t.e("  sb t2, 0(t5)")
         elif t.arch=="arm64":
             t.pop("x2")
             for off in range(0,size,8):
@@ -1728,7 +1796,8 @@ class Gen:
             t.e(".globl _main")
         elif t.os=="windows":
             t.e(".globl tok_entry")
-        elif t.arch=="x86" and s.has_extern:
+        elif t.os=="linux" and s.has_extern:
+            # x86-64 and RISC-V Linux alike: libc owns _start
             t.e(".globl main")
         else:
             t.e(".globl _start")
@@ -1784,6 +1853,9 @@ class Gen:
         if not s.lib:
             # library code runs on the host's stack; the 16 MiB
             # Tok stack is only for the entry point to switch to
+            if t.name=="riscv64-linux":
+                # lp64d sp must be 16-byte aligned at C calls
+                t.e(al16)
             t.e("__stack: .skip 16777216")  # 16 MiB stack
             t.e("__stack_top:")
         if t.os=="windows":
@@ -1800,7 +1872,10 @@ class Gen:
         t.e("__argv: .quad 0")
         if t.arch=="x86" and t.os in ("linux","macos"):
             t.e("__ext_saved_rsp: .quad 0")
-        if t.arch=="x86" and t.os=="linux" and \
+        if t.name=="riscv64-linux" and s.has_extern and not s.lib:
+            t.e("__ext_saved_sp: .quad 0")
+            t.e("__ext_saved_ra: .quad 0")
+        if t.os=="linux" and t.arch in ("x86","riscv") and \
            (s.has_extern or s.lib or s.exports):
             t.e('.section .note.GNU-stack,"",@progbits')
         lines=peephole(t.out,t.arch) if s.opt else t.out
@@ -1822,9 +1897,9 @@ class Gen:
         s.src_comment(line)
         t.label(s.fn_label(name))
         if t.arch=="riscv":
-            t.e(f"  addi sp, sp, -{frame+16}")
-            t.e(f"  sd ra, {frame+8}(sp)"); t.e(f"  sd s0, {frame}(sp)")
-            t.e(f"  addi s0, sp, {frame+16}")
+            t.addi_big("sp","sp",-(frame+16))
+            t.sd_off("ra",frame+8,"sp"); t.sd_off("s0",frame,"sp")
+            t.addi_big("s0","sp",frame+16)
         elif t.arch=="arm64":
             t.e("  stp x29, x30, [sp, #-16]!")
             t.e("  mov x29, sp")
@@ -1845,16 +1920,15 @@ class Gen:
                 for r,_ in s.used_fregs:
                     t.e(f"  movsd [rbp{s.fsave_slots[r]:+d}], {r}")
         if t.arch=="riscv":
-            for r in s.used_regs: t.e(f"  sd {r}, {s.save_slots[r]}(s0)")
-            for r,_ in s.used_fregs:
-                t.e(f"  fsd {r}, {s.fsave_slots[r]}(s0)")
+            for r in s.used_regs: t.sd_off(r,s.save_slots[r])
+            for r,_ in s.used_fregs: t.fsd_off(r,s.fsave_slots[r])
         # spill params from arg registers to their slots
         # (>16-byte aggregate return: hidden sret pointer first)
         reg_i=0
         if s.sret_slot is not None:
             src="a0" if t.arch=="riscv" else t.argregs[0]
             reg_i=1
-            if t.arch=="riscv": t.e(f"  sd {src}, {s.sret_slot}(s0)")
+            if t.arch=="riscv": t.sd_off(src,s.sret_slot)
             elif t.arch=="arm64": t._store_slot(s.sret_slot,src)
             else: t.e(f"  mov [rbp{s.sret_slot:+d}], {src}")
         big_params=[]
@@ -1868,7 +1942,7 @@ class Gen:
             elif isinstance(off,tuple) and off[0]=="r":
                 t.mov(off[1],src)
             elif t.arch=="riscv":
-                t.e(f"  sd {src}, {off}(s0)")
+                t.sd_off(src,off)
             elif t.arch=="arm64":
                 t._store_slot(off,src)
             else:
@@ -1877,7 +1951,7 @@ class Gen:
                                  and s.esize(pty)<=16):
                 src2=f"a{reg_i}" if t.arch=="riscv" else t.argregs[reg_i]
                 reg_i+=1
-                if t.arch=="riscv": t.e(f"  sd {src2}, {off+8}(s0)")
+                if t.arch=="riscv": t.sd_off(src2,off+8)
                 elif t.arch=="arm64": t._store_slot(off+8,src2)
                 else: t.e(f"  mov [rbp{off+8:+d}], {src2}")
             elif is_agg(pty,s.types):
@@ -1896,11 +1970,10 @@ class Gen:
     def teardown(s,frame):
         t=s.t
         if t.arch=="riscv":
-            for r,_ in s.used_fregs:
-                t.e(f"  fld {r}, {s.fsave_slots[r]}(s0)")
-            for r in s.used_regs: t.e(f"  ld {r}, {s.save_slots[r]}(s0)")
-            t.e(f"  ld ra, {frame+8}(sp)"); t.e(f"  ld s0, {frame}(sp)")
-            t.e(f"  addi sp, sp, {frame+16}")
+            for r,_ in s.used_fregs: t.fld_off(r,s.fsave_slots[r])
+            for r in s.used_regs: t.ld_off(r,s.save_slots[r])
+            t.ld_off("ra",frame+8,"sp"); t.ld_off("s0",frame,"sp")
+            t.addi_big("sp","sp",frame+16)
         elif t.arch=="arm64":
             for r in s.used_regs: t._load_slot(s.save_slots[r],r)
             t.e("  mov sp, x29")
@@ -1936,8 +2009,11 @@ class Gen:
             t.e("  la t0, __tok_inited"); t.e("  ld t1, 0(t0)")
             t.e("  bnez t1, .Ltok_init_done")
             t.e("  li t1, 1"); t.e("  sd t1, 0(t0)")
-            # bare metal: enable the FPU like _start does
-            t.e("  li t0, 0x6000"); t.e("  csrs mstatus, t0")
+            if t.os=="bare":
+                # bare metal: enable the FPU like _start does
+                # (mstatus is privileged: illegal under Linux,
+                # where the kernel enables the FPU for us)
+                t.e("  li t0, 0x6000"); t.e("  csrs mstatus, t0")
             t.e("  addi sp, sp, -16"); t.e("  sd ra, 8(sp)")
             t.e("  call __init_globals")
             t.e("  ld ra, 8(sp)"); t.e("  addi sp, sp, 16")
@@ -2552,8 +2628,8 @@ class Gen:
             t.label(ltop)
             if s.opt and isinstance(var_off,tuple) and var_off[0]=="r":
                 if t.arch=="riscv":
-                    t.e(f"  ld t0, {hi_off}(s0)")
-                    t.e(f"  bge {var_off[1]}, t0, {lend}")
+                    t.ld_off("t0",hi_off)
+                    t.branch_far(f"blt {var_off[1]}, t0",lend)
                 elif t.arch=="arm64":
                     t._load_slot(hi_off,"x16")
                     t.e(f"  cmp {var_off[1]}, x16")
@@ -2597,8 +2673,8 @@ class Gen:
             if isinstance(idx_off,tuple) and idx_off[0]=="r":
                 # index in a callee-saved register: compare directly
                 if t.arch=="riscv":
-                    t.e(f"  ld t0, {len_off}(s0)")
-                    t.e(f"  bge {idx_off[1]}, t0, {lend}")
+                    t.ld_off("t0",len_off)
+                    t.branch_far(f"blt {idx_off[1]}, t0",lend)
                 elif t.arch=="arm64":
                     t._load_slot(len_off,"x2")
                     t.e(f"  cmp {idx_off[1]}, x2"); t.e(f"  b.ge {lend}")
@@ -2644,10 +2720,10 @@ class Gen:
         """primary = base[idx] (agg: ptr to element)"""
         t=s.t; size=s.esize(et)
         if t.arch=="riscv":
-            t.e(f"  ld t0, {ptr_off}(s0)")
+            t.ld_off("t0",ptr_off)
             if isinstance(idx_off,tuple) and idx_off[0]=="r":
                 t.e(f"  mv t1, {idx_off[1]}")
-            else: t.e(f"  ld t1, {idx_off}(s0)")
+            else: t.ld_off("t1",idx_off)
             if size==8: t.e("  slli t1, t1, 3")
             elif size==4: t.e("  slli t1, t1, 2")
             elif size!=1:
@@ -2692,7 +2768,7 @@ class Gen:
             if skip_check: t.comment("bounds check proven, omitted")
         if t.arch=="riscv":
             t.pop("t2"); t.pop("t0")         # t2=len t0=ptr, a0=idx
-            if not skip_check: t.e("  bgeu a0, t2, __trap_bounds")
+            if not skip_check: t.branch_far("bltu a0, t2","__trap_bounds")
             if s.esize(et)==8: t.e("  slli a0, a0, 3")
             elif s.esize(et)==4: t.e("  slli a0, a0, 2")
             elif s.esize(et)!=1:
@@ -2774,7 +2850,7 @@ class Gen:
         off=s.types[bt]["offsets"][name]
         s.expr(base)                 # agg ptr
         if off:
-            if t.arch=="riscv": t.e(f"  addi a0, a0, {off}")
+            if t.arch=="riscv": t.addi_big("a0","a0",off)
             elif t.arch=="arm64":
                 if off<=4095: t.e(f"  add x0, x0, #{off}")
                 else:
@@ -2812,7 +2888,7 @@ class Gen:
                 if t.arch=="riscv":
                     t.e("  ld a0, 0(a0)")
                     t.e(f"  li t1, {info['tags'][variant]}")
-                    t.e(f"  bne a0, t1, {lnext}")
+                    t.branch_far("beq a0, t1",lnext)
                 elif t.arch=="arm64":
                     t.e("  ldr x0, [x0]")
                     t.e(f"  cmp x0, #{info['tags'][variant]}")
@@ -2947,7 +3023,7 @@ class Gen:
         if t.arch=="riscv":
             if not left_in_t1: t.pop("t1")
             if op in ("/","%"):
-                t.e("  beqz a0, __trap_div0")
+                t.branch_far("bnez a0","__trap_div0")
             m={"+":"add","-":"sub","*":"mul","/":"div","%":"rem",
                "<":"slt",">":"sgt","&":"and","|":"or","^":"xor",
                "<<":"sll",">>":"sra"}  # sra: arithmetic; count & 63 by hw
@@ -3092,7 +3168,7 @@ class Gen:
                 t.load_local(tmp)
                 off=info["offsets"][fname]
                 if off:
-                    if t.arch=="riscv": t.e(f"  addi a0, a0, {off}")
+                    if t.arch=="riscv": t.addi_big("a0","a0",off)
                     elif t.arch=="arm64":
                         if off<=4095: t.e(f"  add x0, x0, #{off}")
                         else:
@@ -3116,14 +3192,14 @@ class Gen:
                     if t.arch=="riscv":
                         # array ptr is below pushed value(s):
                         # stack: arrptr, val[, len]
-                        t.e(f"  ld a0, {depth+16}(sp)")
+                        t.ld_off("a0",depth+16,"sp")
                     elif t.arch=="arm64":
                         t.e(f"  ldr x0, [sp, #{depth+16}]")
                     else:
                         t.e(f"  mov rax, [rsp+{(8 if is_slice(et) else 0)+8}]")
                     if i*s.esize(et):
                         if t.arch=="riscv":
-                            t.e(f"  addi a0, a0, {i*s.esize(et)}")
+                            t.addi_big("a0","a0",i*s.esize(et))
                         elif t.arch=="arm64":
                             if i*s.esize(et)<=4095:
                                 t.e(f"  add x0, x0, #{i*s.esize(et)}")
@@ -3136,8 +3212,14 @@ class Gen:
                     continue
                 if t.arch=="riscv":
                     t.e("  ld t0, 0(sp)")
-                    t.e({8:f"  sd a0, {i*8}(t0)",4:f"  sw a0, {i*4}(t0)",
-                         1:f"  sb a0, {i}(t0)"}[s.esize(et)])
+                    _o=i*s.esize(et)
+                    _ins={8:"sd",4:"sw",1:"sb"}[s.esize(et)]
+                    if _o<=2047:
+                        t.e(f"  {_ins} a0, {_o}(t0)")
+                    else:
+                        t.e(f"  li t6, {_o}")
+                        t.e("  add t6, t0, t6")
+                        t.e(f"  {_ins} a0, 0(t6)")
                 elif t.arch=="arm64":
                     t.e("  ldr x2, [sp]")
                     t.e({8:f"  str x0, [x2, #{i*8}]",
@@ -3162,9 +3244,9 @@ class Gen:
                 proven=e[3][0]=="var" and (e[2][2],e[3][2]) in s.proven
                 if t.arch=="riscv":
                     if not proven:
-                        t.e(f"  ld t2, {off+8}(s0)")
-                        t.e("  bgeu a0, t2, __trap_bounds")
-                    t.e(f"  ld t0, {off}(s0)")
+                        t.ld_off("t2",off+8)
+                        t.branch_far("bltu a0, t2","__trap_bounds")
+                    t.ld_off("t0",off)
                     if s.esize(et)==8: t.e("  slli a0, a0, 3")
                     elif s.esize(et)==4: t.e("  slli a0, a0, 2")
                     t.e("  add t0, t0, a0")
@@ -3235,7 +3317,7 @@ class Gen:
                     t.label(lfalse); t.const(0); t.label(lend)
                 else:
                     ltrue=s.new_label("logic")
-                    if t.arch=="riscv": t.e(f"  bnez a0, {ltrue}")
+                    if t.arch=="riscv": t.branch_far("beqz a0",ltrue)
                     elif t.arch=="arm64": t.e(f"  cbnz x0, {ltrue}")
                     else: t.e("  test rax, rax"); t.e(f"  jnz {ltrue}")
                     s.expr(e[4]); t.jmp(lend)
@@ -3360,7 +3442,7 @@ class Gen:
             t.store_local(tmp)
             lok=s.new_label("tryok")
             t.load_local(tmp); s.load_at("i64")
-            if t.arch=="riscv": t.e(f"  beqz a0, {lok}")
+            if t.arch=="riscv": t.branch_far("bnez a0",lok)
             elif t.arch=="arm64": t.e(f"  cbz x0, {lok}")
             else: t.e("  test rax, rax"); t.e(f"  jz {lok}")
             t.const(s.esize(s.cur_ret())); s.call("__alloc")
@@ -3473,9 +3555,9 @@ class Gen:
                 s.expr(args[2],"i64")  # hi in primary
                 if t.arch=="riscv":
                     t.pop("t1"); t.pop("t2"); t.pop("t0")  # lo,len,ptr
-                    t.e("  bgtu t1, t2, __trap_bounds")
-                    t.e("  bgtu a0, t2, __trap_bounds")
-                    t.e("  bltu a0, t1, __trap_bounds")
+                    t.branch_far("bleu t1, t2","__trap_bounds")
+                    t.branch_far("bleu a0, t2","__trap_bounds")
+                    t.branch_far("bgeu a0, t1","__trap_bounds")
                     t.e("  sub a1, a0, t1")
                     if s.esize(et)==8: t.e("  slli t1, t1, 3")
                     elif s.esize(et)==4: t.e("  slli t1, t1, 2")
@@ -3812,7 +3894,9 @@ class Gen:
     # ------------------------------------------------------------ runtime
     def runtime(s):
         t=s.t
-        if t.arch=="riscv": s.runtime_riscv()
+        if t.arch=="riscv" and t.os=="linux":
+            s.runtime_riscv_linux()
+        elif t.arch=="riscv": s.runtime_riscv()
         elif t.arch=="arm64": s.runtime_arm64()
         elif t.os=="windows": s.runtime_x86_windows()
         elif t.os=="macos": s.runtime_x86_macos()
@@ -3995,6 +4079,222 @@ class Gen:
         for nm in ("__arg","__readfile"):
             t.label(nm); t.e("  li a0, 0"); t.e("  li a1, 0"); t.e("  ret")
         t.label("__writefile"); t.e("  li a0, 0"); t.e("  ret")
+
+    def runtime_riscv_linux(s):
+        # RISC-V Linux (lp64d). No extern fn: we are _start,
+        # argc/argv on the initial stack, raw syscalls only,
+        # static ELF with no libc. With extern fn: libc (musl)
+        # owns _start and calls our main(argc, argv); we save
+        # sp/ra, switch to the Tok stack, and return tok_main's
+        # value as the exit status. Builtins always use raw
+        # syscalls (write 64, read 63, openat 56, close 57,
+        # fstat 80, exit_group 94), so they work identically in
+        # both modes and in --lib objects. No csrs mstatus:
+        # privileged, and the kernel enables the FPU.
+        t=s.t
+        if s.lib:
+            t.comment("runtime: library (no entry; host calls "
+                      "tok_init/exports), syscall print, arena, "
+                      "traps")
+        elif s.has_extern:
+            t.comment("runtime: C entry main (extern fn present; "
+                      "link with libc/musl), syscall print, "
+                      "arena, traps")
+            t.label("main")
+            t.e("  la t0, __argc"); t.e("  sd a0, 0(t0)")
+            t.e("  la t0, __argv"); t.e("  sd a1, 0(t0)")
+            t.e("  la t0, __ext_saved_sp"); t.e("  sd sp, 0(t0)")
+            t.e("  la t0, __ext_saved_ra"); t.e("  sd ra, 0(t0)")
+            t.e("  la sp, __stack_top")
+            t.e("  call __init_globals")
+            t.e("  call tok_main")
+            t.e("  la t0, __ext_saved_sp"); t.e("  ld sp, 0(t0)")
+            t.e("  la t0, __ext_saved_ra"); t.e("  ld ra, 0(t0)")
+            t.e("  ret")
+        else:
+            t.comment("runtime: _start, write(2) print, arena, "
+                      "traps, host builtins")
+            t.label("_start")
+            t.e("  ld a0, 0(sp)"); t.e("  addi a1, sp, 8")
+            t.e("  la t0, __argc"); t.e("  sd a0, 0(t0)")
+            t.e("  la t0, __argv"); t.e("  sd a1, 0(t0)")
+            t.e("  la sp, __stack_top")
+            t.e("  call __init_globals")
+            t.e("  call tok_main")
+            t.e("  li a7, 94"); t.e("  ecall")  # exit_group
+        # __print_str(a0=ptr,a1=len): write(__out_fd) until done
+        # or error (a dead fd must not spin)
+        t.label("__print_str")
+        t.e("  mv t1, a0"); t.e("  mv t2, a1")
+        t.label(".Lps_loop"); t.e("  beqz t2, .Lps_done")
+        t.e("  la t0, __out_fd"); t.e("  ld a0, 0(t0)")
+        t.e("  mv a1, t1"); t.e("  mv a2, t2")
+        t.e("  li a7, 64"); t.e("  ecall")
+        t.e("  blez a0, .Lps_done")
+        t.e("  add t1, t1, a0"); t.e("  sub t2, t2, a0")
+        t.e("  j .Lps_loop")
+        t.label(".Lps_done"); t.e("  ret")
+        for nm in ("str","i64","bool"):
+            t.label(f"__eprint_{nm}")
+            t.e("  addi sp, sp, -16"); t.e("  sd ra, 8(sp)")
+            t.e("  la t0, __out_fd"); t.e("  li t1, 2")
+            t.e("  sd t1, 0(t0)")
+            t.e(f"  call __print_{nm}")
+            t.e("  la t0, __out_fd"); t.e("  li t1, 1")
+            t.e("  sd t1, 0(t0)")
+            t.e("  ld ra, 8(sp)"); t.e("  addi sp, sp, 16")
+            t.e("  ret")
+        # __print_i64(a0)
+        t.label("__print_i64")
+        t.e("  addi sp, sp, -64"); t.e("  sd ra, 56(sp)")
+        t.e("  mv t0, a0"); t.e("  addi t1, sp, 48")
+        t.e("  li t5, 0"); t.e("  bgez t0, .Lpi_pos")
+        t.e("  li t5, 1"); t.e("  neg t0, t0")
+        t.label(".Lpi_pos")
+        t.e("  bnez t0, .Lpi_loop")
+        t.e("  addi t1, t1, -1"); t.e("  li t3, 48")
+        t.e("  sb t3, 0(t1)"); t.e("  j .Lpi_sign")
+        t.label(".Lpi_loop"); t.e("  beqz t0, .Lpi_sign")
+        t.e("  li t3, 10")
+        t.e("  remu t4, t0, t3"); t.e("  divu t0, t0, t3")
+        t.e("  addi t4, t4, 48"); t.e("  addi t1, t1, -1")
+        t.e("  sb t4, 0(t1)"); t.e("  j .Lpi_loop")
+        t.label(".Lpi_sign")
+        t.e("  beqz t5, .Lpi_out")
+        t.e("  addi t1, t1, -1"); t.e("  li t3, 45")
+        t.e("  sb t3, 0(t1)")
+        t.label(".Lpi_out")
+        t.e("  mv a0, t1"); t.e("  addi a1, sp, 48")
+        t.e("  sub a1, a1, t1")
+        t.e("  call __print_str")
+        t.e("  ld ra, 56(sp)"); t.e("  addi sp, sp, 64")
+        t.e("  ret")
+        # __print_bool(a0)
+        t.label("__print_bool")
+        t.e("  beqz a0, .Lpb_f")
+        t.e("  la a0, .Lmsg_true"); t.e("  li a1, 4")
+        t.e("  j __print_str")
+        t.label(".Lpb_f")
+        t.e("  la a0, .Lmsg_false"); t.e("  li a1, 5")
+        t.e("  j __print_str")
+        # __alloc / arena: same bump arena as bare metal
+        t.label("__alloc")
+        t.e("  bltz a0, __trap_alloc")
+        t.e("  addi a0, a0, 15"); t.e("  andi a0, a0, -16")
+        t.e("  la t0, __arena_ptr"); t.e("  ld t1, 0(t0)")
+        t.e("  add t2, t1, a0"); t.e("  la t3, __arena_end")
+        t.e("  bgtu t2, t3, __trap_alloc")
+        t.e("  sd t2, 0(t0)"); t.e("  mv a0, t1"); t.e("  ret")
+        t.label("__arena_mark")
+        t.e("  la t0, __arena_ptr"); t.e("  ld a0, 0(t0)")
+        t.e("  la t1, __arena"); t.e("  sub a0, a0, t1")
+        t.e("  ret")
+        t.label("__arena_reset")
+        t.e("  bltz a0, __trap_arena")
+        t.e("  la t0, __arena_ptr"); t.e("  ld t1, 0(t0)")
+        t.e("  la t2, __arena"); t.e("  add t3, t2, a0")
+        t.e("  bgtu t3, t1, __trap_arena")
+        t.e("  sd t3, 0(t0)"); t.e("  ret")
+        for name in ("bounds","div0","alloc","arena"):
+            t.label(f"__trap_{name}")
+            t.e(f"  la a0, .Lmsg_{name}")
+            t.e(f"  li a1, {len(MSGS[name])}")
+            t.e("  call __print_str")
+            t.e("  li a0, 1"); t.e("  li a7, 94"); t.e("  ecall")
+        t.comment("host builtins: exit/nargs/arg/readfile/writefile")
+        t.label("__exit")
+        t.e("  li a7, 94"); t.e("  ecall")  # exit_group(code)
+        t.label("__nargs")
+        t.e("  la t0, __argc"); t.e("  ld a0, 0(t0)"); t.e("  ret")
+        t.label("__arg")  # a0=index -> a0=ptr a1=len
+        t.e("  la t0, __argc"); t.e("  ld t1, 0(t0)")
+        t.e("  bgeu a0, t1, .Larg_empty")
+        t.e("  la t0, __argv"); t.e("  ld t0, 0(t0)")
+        t.e("  slli a0, a0, 3"); t.e("  add t0, t0, a0")
+        t.e("  ld a0, 0(t0)"); t.e("  li a1, 0")
+        t.label(".Larg_len")
+        t.e("  add t0, a0, a1"); t.e("  lbu t1, 0(t0)")
+        t.e("  beqz t1, .Larg_done")
+        t.e("  addi a1, a1, 1"); t.e("  j .Larg_len")
+        t.label(".Larg_done"); t.e("  ret")
+        t.label(".Larg_empty")
+        t.e("  li a0, 0"); t.e("  li a1, 0"); t.e("  ret")
+        # __readfile(a0=path,a1=len) -> a0=ptr a1=len, empty on
+        # failure. fstat st_size at offset 48 (asm-generic stat).
+        t.label("__readfile")
+        t.e("  addi sp, sp, -1248")
+        t.e("  sd ra, 1240(sp)"); t.e("  sd s1, 1232(sp)")
+        t.e("  sd s2, 1224(sp)"); t.e("  sd s3, 1216(sp)")
+        t.e("  sd s4, 1208(sp)")
+        t.e("  li t0, 1024"); t.e("  bgeu a1, t0, .Lrf_fail")
+        t.e("  mv t1, a0"); t.e("  mv t2, a1"); t.e("  mv t3, sp")
+        t.label(".Lrf_copy"); t.e("  beqz t2, .Lrf_copied")
+        t.e("  lbu t4, 0(t1)"); t.e("  sb t4, 0(t3)")
+        t.e("  addi t1, t1, 1"); t.e("  addi t3, t3, 1")
+        t.e("  addi t2, t2, -1"); t.e("  j .Lrf_copy")
+        t.label(".Lrf_copied"); t.e("  sb zero, 0(t3)")
+        t.e("  li a0, -100"); t.e("  mv a1, sp")
+        t.e("  li a2, 0"); t.e("  li a3, 0")
+        t.e("  li a7, 56"); t.e("  ecall")  # openat
+        t.e("  bltz a0, .Lrf_fail"); t.e("  mv s1, a0")
+        t.e("  mv a0, s1"); t.e("  addi a1, sp, 1024")
+        t.e("  li a7, 80"); t.e("  ecall")  # fstat
+        t.e("  bltz a0, .Lrf_closefail")
+        t.e("  ld s2, 1072(sp)"); t.e("  blez s2, .Lrf_closefail")
+        t.e("  mv a0, s2"); t.e("  call __alloc")
+        t.e("  mv s3, a0"); t.e("  li s4, 0")
+        t.label(".Lrf_read"); t.e("  bge s4, s2, .Lrf_done")
+        t.e("  mv a0, s1"); t.e("  add a1, s3, s4")
+        t.e("  sub a2, s2, s4")
+        t.e("  li a7, 63"); t.e("  ecall")  # read
+        t.e("  blez a0, .Lrf_done")
+        t.e("  add s4, s4, a0"); t.e("  j .Lrf_read")
+        t.label(".Lrf_done")
+        t.e("  mv a0, s1"); t.e("  li a7, 57"); t.e("  ecall")
+        t.e("  mv a0, s3"); t.e("  mv a1, s4"); t.e("  j .Lrf_out")
+        t.label(".Lrf_closefail")
+        t.e("  mv a0, s1"); t.e("  li a7, 57"); t.e("  ecall")
+        t.label(".Lrf_fail"); t.e("  li a0, 0"); t.e("  li a1, 0")
+        t.label(".Lrf_out")
+        t.e("  ld s4, 1208(sp)"); t.e("  ld s3, 1216(sp)")
+        t.e("  ld s2, 1224(sp)"); t.e("  ld s1, 1232(sp)")
+        t.e("  ld ra, 1240(sp)"); t.e("  addi sp, sp, 1248")
+        t.e("  ret")
+        # __writefile(a0=path,a1=len,a2=data,a3=len) -> a0 bool
+        t.label("__writefile")
+        t.e("  addi sp, sp, -1072")
+        t.e("  sd ra, 1064(sp)"); t.e("  sd s1, 1056(sp)")
+        t.e("  sd s2, 1048(sp)"); t.e("  sd s3, 1040(sp)")
+        t.e("  sd s4, 1032(sp)")
+        t.e("  mv s2, a2"); t.e("  mv s3, a3"); t.e("  li s4, 0")
+        t.e("  li t0, 1024"); t.e("  bgeu a1, t0, .Lwf_fail")
+        t.e("  mv t1, a0"); t.e("  mv t2, a1"); t.e("  mv t3, sp")
+        t.label(".Lwf_copy"); t.e("  beqz t2, .Lwf_copied")
+        t.e("  lbu t4, 0(t1)"); t.e("  sb t4, 0(t3)")
+        t.e("  addi t1, t1, 1"); t.e("  addi t3, t3, 1")
+        t.e("  addi t2, t2, -1"); t.e("  j .Lwf_copy")
+        t.label(".Lwf_copied"); t.e("  sb zero, 0(t3)")
+        t.e("  li a0, -100"); t.e("  mv a1, sp")
+        t.e("  li a2, 577"); t.e("  li a3, 420")
+        t.e("  li a7, 56"); t.e("  ecall")  # openat creat/trunc
+        t.e("  bltz a0, .Lwf_fail"); t.e("  mv s1, a0")
+        t.label(".Lwf_write"); t.e("  bge s4, s3, .Lwf_done")
+        t.e("  mv a0, s1"); t.e("  add a1, s2, s4")
+        t.e("  sub a2, s3, s4")
+        t.e("  li a7, 64"); t.e("  ecall")  # write
+        t.e("  blez a0, .Lwf_closefail")
+        t.e("  add s4, s4, a0"); t.e("  j .Lwf_write")
+        t.label(".Lwf_done")
+        t.e("  mv a0, s1"); t.e("  li a7, 57"); t.e("  ecall")
+        t.e("  li a0, 1"); t.e("  j .Lwf_out")
+        t.label(".Lwf_closefail")
+        t.e("  mv a0, s1"); t.e("  li a7, 57"); t.e("  ecall")
+        t.label(".Lwf_fail"); t.e("  li a0, 0")
+        t.label(".Lwf_out")
+        t.e("  ld s4, 1032(sp)"); t.e("  ld s3, 1040(sp)")
+        t.e("  ld s2, 1048(sp)"); t.e("  ld s1, 1056(sp)")
+        t.e("  ld ra, 1064(sp)"); t.e("  addi sp, sp, 1072")
+        t.e("  ret")
 
     def runtime_x86(s):
         t=s.t
@@ -4881,6 +5181,39 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
         open(ld,"w").write(LINK_RISCV)
         subprocess.run([_tool("ld.lld"),"-T",ld,obj,"-o",exe_path],
                        check=True)
+    elif target_name=="riscv64-linux":
+        # lp64d to match the musl cross toolchain / C ABI.
+        subprocess.run([_tool("clang"),
+                        "--target=riscv64-unknown-linux-musl",
+                        "-march=rv64imfd","-mabi=lp64d","-c",asm_path,
+                        "-o",obj],check=True)
+        if extern or libs:
+            # libc owns _start and calls our main. Need a RISC-V
+            # Linux C driver: $TOK_RISCV_CC, else the musl cross
+            # gcc on PATH or at /opt/riscv64-linux-musl-cross
+            # (Joel's box). Static by default: the guest/initramfs
+            # has no dynamic loader guarantee.
+            cc=os.environ.get("TOK_RISCV_CC")
+            if not cc:
+                for cand in ("riscv64-linux-musl-gcc",
+                             "/opt/riscv64-linux-musl-cross/bin/"
+                             "riscv64-linux-musl-gcc"):
+                    if os.path.exists(cand) or _tool(cand)!=cand:
+                        cc=cand; break
+            if not cc:
+                raise FileNotFoundError(
+                    "riscv64-linux extern fn needs a RISC-V Linux "
+                    "C compiler (set TOK_RISCV_CC, or install the "
+                    "musl cross toolchain at "
+                    "/opt/riscv64-linux-musl-cross); assembly is "
+                    "written, link it with e.g. "
+                    "riscv64-linux-musl-gcc -static prog.s -o prog")
+            subprocess.run([cc,"-static",obj,"-o",exe_path]+
+                           [f"-l{lib}" for lib in libs],check=True)
+        else:
+            # own _start + syscalls: static ELF, no libc at all
+            subprocess.run([_tool("ld.lld"),"-static","-e","_start",
+                            obj,"-o",exe_path],check=True)
     elif target_name=="x86_64-windows":
         subprocess.run([_tool("clang"),
                         "--target=x86_64-pc-windows-msvc","-c",
