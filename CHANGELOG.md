@@ -10,6 +10,26 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- `wasm` target in both compilers: Tok compiles to
+  WebAssembly (`.wasm` binary, byte-identical modules from
+  `tokc.py` and `tokc.tok`; design + `env` host contract in
+  `docs/WASM.md`, reference host `tests/wasm_host.js`).
+  Full language subset (structs/enums/`!T`/match, slices,
+  floats via a once-in-`tok_init` host parse import,
+  globals, `export fn`/`--lib`, `extern fn` as imports,
+  files/argv/exit builtins, traps with native messages).
+  No optimiser/dead-code elimination/tail calls/`.wat` on
+  this target; `--arena-mib` capped at 1024; WASI is a
+  later stage, not faked. Proven in the sandbox:
+  differential suite 154/0 (native vs Node vs tok-wasm JIT
+  vs interpreter fallback, py/tok byte parity), bootstrap
+  fixpoint byte-identical, `tokc.tok`->wasm under Node
+  recompiles itself byte-identically. Known tok-wasm JIT
+  issue: `memory.grow` to ~1 MiB+ traps there (Node fine).
+  Family version bump (minor, feature stage) deferred:
+  VERSION is shared across tok-tools/IDEs/packaging and
+  must move family-wide in one stack.
+
 - `riscv64-linux` target in both compilers (bare-metal
   `riscv64` unchanged): Linux lp64d ELF, own `_start` + raw
   syscalls (write/read/openat/close/fstat/exit_group) and

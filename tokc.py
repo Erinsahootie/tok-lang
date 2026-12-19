@@ -17,6 +17,9 @@ Targets (--target NAME, default riscv64):
     arm64-macos    macOS arm64 Mach-O, libSystem, ad-hoc signed
                    (tokc.py only; tokc.tok does not emit arm64
                    yet; cross-linked, not run on real hardware)
+    wasm           WebAssembly module (.wasm bytes, both
+                   compilers byte-identical; env host contract
+                   in docs/WASM.md)
 
     tokc.py prog.tok                        -> prog.s (assembly)
     tokc.py prog.tok --target x86_64 --exe  -> prog.s + prog.elf
@@ -91,7 +94,7 @@ def lex(src):
                     while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
             text=src[i:j].replace("_","")
             if is_float:
-                toks.append(Tok("float",float(text),line))
+                toks.append(Tok("float",(float(text),text),line))
             else:
                 toks.append(Tok("int",int(text),line))
             i=j; continue
@@ -379,7 +382,7 @@ class Parser:
     def parse_atom(s):
         t=s.next()
         if t.kind=="int": return ("int",t.line,t.val)
-        if t.kind=="float": return ("float",t.line,t.val)
+        if t.kind=="float": return ("float",t.line,t.val[0],t.val[1])
         if t.kind=="char": return ("char",t.line,t.val)
         if t.kind=="str": return ("str",t.line,t.val)
         if t.kind=="kw" and t.val=="true": return ("bool",t.line,True)
@@ -1290,7 +1293,7 @@ class Arm64(Target):
     def label(s,l): s.e(f"{l}:")
 
 TARGETS=("riscv64","riscv64-linux","x86_64","x86_64-linux",
-         "x86_64-windows","x86_64-macos","arm64-macos")
+         "x86_64-windows","x86_64-macos","arm64-macos","wasm")
 def make_target(name):
     if name=="riscv64": return RiscV()
     if name=="riscv64-linux": return RiscV("linux")
@@ -1298,6 +1301,7 @@ def make_target(name):
     if name=="x86_64-windows": return X86("windows")
     if name=="x86_64-macos": return X86("macos")
     if name=="arm64-macos": return Arm64()
+    if name=="wasm": return WasmTarget()
     raise Err(f"unknown target {name}")
 
 class Gen:
@@ -2000,6 +2004,21 @@ class Gen:
     # (6 x86-64, 8 RISC-V/arm64), so on SysV/lp64d/AAPCS64 every
     # argument arrives in a register; Win64 positions 4-5 arrive
     # on the stack and are read from there.
+    def e_init_globals(s):
+        # Entry points must go through tok_init when exports
+        # exist: export wrappers auto-call it, and a direct
+        # __init_globals here would leave __tok_inited clear,
+        # so the first export call from C would re-run every
+        # global initialiser (arena exhausted on big pools).
+        t=s.t
+        if s.exports:
+            op="bl" if t.arch=="arm64" else "call"
+            t.e(f"  {op} {t.csym('tok_init')}")
+        elif t.arch=="arm64":
+            t.e("  bl __init_globals")
+        else:
+            t.e("  call __init_globals")
+
     def gen_tok_init(s):
         t=s.t
         t.comment("tok_init: run global initialisers exactly "
@@ -4009,7 +4028,7 @@ class Gen:
         # on bare metal; harmless when no float is used
         t.e("  li t0, 0x6000"); t.e("  csrs mstatus, t0")
         t.e("  la sp, __stack_top")
-        t.e("  call __init_globals")
+        s.e_init_globals()
         t.e("  call tok_main")
         t.e("  mv a1, a0"); t.e("  li a0, 0xdead"); t.e("  ebreak")
         # __print_str(a0=ptr,a1=len)
@@ -4106,7 +4125,7 @@ class Gen:
             t.e("  la t0, __ext_saved_sp"); t.e("  sd sp, 0(t0)")
             t.e("  la t0, __ext_saved_ra"); t.e("  sd ra, 0(t0)")
             t.e("  la sp, __stack_top")
-            t.e("  call __init_globals")
+            s.e_init_globals()
             t.e("  call tok_main")
             t.e("  la t0, __ext_saved_sp"); t.e("  ld sp, 0(t0)")
             t.e("  la t0, __ext_saved_ra"); t.e("  ld ra, 0(t0)")
@@ -4119,7 +4138,7 @@ class Gen:
             t.e("  la t0, __argc"); t.e("  sd a0, 0(t0)")
             t.e("  la t0, __argv"); t.e("  sd a1, 0(t0)")
             t.e("  la sp, __stack_top")
-            t.e("  call __init_globals")
+            s.e_init_globals()
             t.e("  call tok_main")
             t.e("  li a7, 94"); t.e("  ecall")  # exit_group
         # __print_str(a0=ptr,a1=len): write(__out_fd) until done
@@ -4309,7 +4328,7 @@ class Gen:
             t.e("  mov [rip+__argv], rsi")
             t.e("  mov [rip+__ext_saved_rsp], rsp")
             t.e("  lea rsp, [rip+__stack_top]")
-            t.e("  call __init_globals")
+            s.e_init_globals()
             t.e("  call tok_main")
             t.e("  mov rsp, [rip+__ext_saved_rsp]")
             t.e("  ret")
@@ -4319,7 +4338,7 @@ class Gen:
             t.e("  mov rax, [rsp]"); t.e("  mov [rip+__argc], rax")
             t.e("  lea rax, [rsp+8]"); t.e("  mov [rip+__argv], rax")
             t.e("  lea rsp, [rip+__stack_top]")
-            t.e("  call __init_globals")
+            s.e_init_globals()
             t.e("  call tok_main")
             t.e("  mov rdi, rax"); t.e("  mov rax, 60"); t.e("  syscall")
         # __print_str(rax=ptr, rdx=len)
@@ -4469,7 +4488,7 @@ class Gen:
             t.e("  mov [rip+__argv], rsi")
             t.e("  mov [rip+__ext_saved_rsp], rsp")
             t.e("  lea rsp, [rip+__stack_top]")
-            t.e("  call __init_globals")
+            s.e_init_globals()
             t.e("  call tok_main")
             t.e("  mov rsp, [rip+__ext_saved_rsp]")
             t.e("  ret")
@@ -4638,7 +4657,7 @@ class Gen:
             t.label("tok_entry")
             t.e("  lea rsp, [rip+__stack_top]")
             t.e("  call __win_init")
-            t.e("  call __init_globals")
+            s.e_init_globals()
             t.e("  call tok_main")
             t.e("  mov rcx, rax")
             t.e("  push rbp"); t.e("  mov rbp, rsp"); t.e("  and rsp, -16")
@@ -4839,7 +4858,7 @@ class Gen:
             t.e("  mov x28, sp")  # saved for return to libSystem
             t.e("  adrp x2, __stack_top@PAGE")
             t.e("  add x2, x2, __stack_top@PAGEOFF"); t.e("  mov sp, x2")
-            t.e("  bl __init_globals")
+            s.e_init_globals()
             t.e("  bl tok_main")
             t.e("  mov sp, x28"); t.e("  ret")
         # __print_str(x0=ptr, x1=len) via write(fd,ptr,len)
@@ -5014,6 +5033,1423 @@ class Gen:
         t.e(text)
 
 
+# ---------------------------------------------------------------- wasm
+# Tok -> WebAssembly backend (docs/WASM.md). Both compilers emit
+# byte-identical modules: this class and the w_* code in tokc.tok
+# are the same algorithm. No optimiser, no dead-code elimination.
+# Values: i64/i32/u8/bool in wasm i64 (canonical extension as
+# native), f64 in wasm f64, slice as (ptr,len) i64 pair,
+# aggregate as i64 pointer copied at value boundaries.
+# Two passes over the bodies: pass 1 interns strings/float
+# literals and measures scratch/shadow use (emission suppressed),
+# layout is computed, pass 2 emits the real bytes.
+
+def _uleb(n):
+    out=bytearray()
+    while True:
+        b=n&0x7f; n>>=7
+        if n: out.append(b|0x80)
+        else: out.append(b); return bytes(out)
+
+def _sleb(n):
+    out=bytearray()
+    while True:
+        b=n&0x7f; n>>=7
+        if (n==0 and not b&0x40) or (n==-1 and b&0x40):
+            out.append(b); return bytes(out)
+        out.append(b|0x80)
+
+def _wname(b):
+    if isinstance(b,str): b=b.encode()
+    return _uleb(len(b))+b
+
+def _wsection(sid,payload):
+    return bytes([sid])+_uleb(len(payload))+payload
+
+def _wvec(items):
+    return _uleb(len(items))+b"".join(items)
+
+_WVT={"i64":0x7e,"f64":0x7c,"i32":0x7f}
+# runtime imports, fixed order (docs/WASM.md host contract)
+_WIMPORTS=[
+    ("__tok_write",["i64","i64","i64"],[]),
+    ("__tok_exit",["i64"],[]),
+    ("__tok_f64_parse",["i64","i64"],["f64"]),
+    ("__tok_file_size",["i64","i64"],["i64"]),
+    ("__tok_read_file",["i64","i64","i64","i64"],["i64"]),
+    ("__tok_write_file",["i64","i64","i64","i64"],["i64"]),
+    ("__tok_nargs",[],["i64"]),
+    ("__tok_arg_len",["i64"],["i64"]),
+    ("__tok_arg_copy",["i64","i64"],[]),
+]
+_WMSGS=[b"trap: index out of bounds\n",
+        b"trap: division by zero\n",
+        b"trap: arena exhausted\n",
+        b"trap: bad arena mark\n",
+        b"trap: stack overflow\n"]
+_WSCRATCH_I=24
+_WSCRATCH_F=8
+_WSTACK=131072
+
+class WasmTarget(Target):
+    name="wasm"; arch="wasm"; os="wasm"
+    argregs=[None]*64
+
+class WasmGen:
+    def __init__(s,fns,lib=False,arena_mib=64):
+        s.lib=lib; s.arena_mib=arena_mib
+        s.types=build_types(fns)
+        s.fn_list=[f for f in fns if f[0]=="fn"]
+        s.fns={f[2]:f for f in s.fn_list}
+        s.globals=[f for f in fns if f[0]=="global"]
+        s.global_types={}
+        s.scopes=[]
+        for g in s.globals:
+            ty=s.type_of(g[3])
+            s.global_types[g[2]]="i64" if ty=="int" else ty
+        s.pool=bytearray(); s.pool_map={}
+        s.float_slots={}; s.float_texts=[]
+        s.emit_on=False; s.body=bytearray(); s.depth=0
+        s.frame_sizes={}; s.scratch_max={}
+        s.float_base=0; s.global_addr={}; s.stack_base=0
+        s.stack_top=0; s.arena_base=0; s.arena_end=0
+        s._index_functions()
+
+    # ---- signatures / function indices
+    def words(s,params):
+        out=[]
+        for _,pt in params:
+            if is_slice(pt): out+=["i64","i64"]
+            elif pt=="f64": out.append("f64")
+            else: out.append("i64")
+        return out
+    def fn_sig(s,f):
+        params=s.words(f[3])
+        if is_agg(f[4],s.types):
+            return (["i64"]+params,[])
+        if is_slice(f[4]): return (params,["i64","i64"])
+        if f[4]=="void": return (params,[])
+        if f[4]=="f64": return (params,["f64"])
+        return (params,["i64"])
+    def export_sig(s,f):
+        params=s.words(f[3])
+        if f[4]=="void": return (params,[])
+        if f[4]=="f64": return (params,["f64"])
+        return (params,["i64"])
+    def _index_functions(s):
+        # imports: runtime set, then extern fns in decl order
+        s.imports=list(_WIMPORTS)
+        s.extern_index={}
+        runtime_names={n for n,_,_ in _WIMPORTS}
+        for f in s.fn_list:
+            if f[6] is None:
+                if f[2] in runtime_names:
+                    raise Err(f"extern fn {f[2]} clashes with the "
+                              f"wasm runtime import of that name",f[1])
+                s.extern_index[f[2]]=len(s.imports)
+                params=s.words(f[3])
+                if f[4]=="void": res=[]
+                elif f[4]=="f64": res=["f64"]
+                else: res=["i64"]
+                s.imports.append((f[2],params,res))
+        if s.arena_mib>1024:
+            raise Err("--arena-mib over 1024 does not fit wasm32 "
+                      "linear memory")
+        for f in s.fn_list:
+            if len(f)>7 and f[7]:
+                if f[2]=="memory" or (f[2]=="_start" and not s.lib):
+                    raise Err(f"export fn {f[2]} clashes with a "
+                              f"wasm module export",f[1])
+        # defined functions, in index order
+        s.defined=[]  # (kind, fn-or-None, name, sig)
+        s.defined.append(("init",None,"__init_globals",([],[])))
+        s.fn_index={}
+        for f in s.fn_list:
+            if f[6] is not None:
+                s.fn_index[f[2]]=len(s.imports)+len(s.defined)
+                nm="tok_main" if f[2]=="main" else f[2]
+                s.defined.append(("fn",f,nm,s.fn_sig(f)))
+        s.wrapper_index={}
+        for f in s.fn_list:
+            if len(f)>7 and f[7]:
+                s.wrapper_index[f[2]]=len(s.imports)+len(s.defined)
+                s.defined.append(("export",f,f[2],s.export_sig(f)))
+        s.main_index=None; s.start_index=None
+        if not s.lib:
+            s.main_index=len(s.imports)+len(s.defined)
+            s.defined.append(("mainwrap",None,"main",([],["i64"])))
+            s.start_index=len(s.imports)+len(s.defined)
+            s.defined.append(("start",None,"_start",([],[])))
+        s.tok_init_index=len(s.imports)+len(s.defined)
+        s.defined.append(("tok_init",None,"tok_init",([],["i64"])))
+        s.helper_index={}
+        for nm,sig in (("__alloc",(["i64"],["i64"])),
+                       ("__trap",(["i64"],[])),
+                       ("__print_i64",(["i64","i64"],[])),
+                       ("__arena_mark",([],["i64"])),
+                       ("__arena_reset",(["i64"],[])),
+                       ("__readfile",(["i64","i64"],["i64","i64"]))):
+            s.helper_index[nm]=len(s.imports)+len(s.defined)
+            s.defined.append(("helper",None,nm,sig))
+
+    def esize(s,ty): return type_size(ty,s.types)
+    def lookup_ty(s,name):
+        for sc in reversed(s.scopes):
+            if name in sc: return sc[name][1]
+        return s.global_types[name]
+    def type_of(s,e):
+        tag=e[0]
+        if tag=="int": return "int"
+        if tag=="float": return "f64"
+        if tag=="char": return "u8"
+        if tag=="str": return "[]u8"
+        if tag=="bool": return "bool"
+        if tag=="var": return s.lookup_ty(e[2])
+        if tag=="array":
+            t=s.type_of(e[2][0])
+            return "[]"+("i64" if t=="int" else t)
+        if tag=="index": return elem(s.type_of(e[2]))
+        if tag=="field":
+            if e[2][0]=="var" and e[2][2] in s.types and \
+               not s._is_var(e[2][2]):
+                return e[2][2]
+            bt=s.type_of(e[2])
+            return dict(s.types[bt]["members"])[e[3]]
+        if tag=="dotcall": return e[2][2]
+        if tag=="structlit": return e[2]
+        if tag=="try": return result_inner(s.type_of(e[2]))
+        if tag=="match":
+            st=s.type_of(e[2])
+            variants=dict(s.types[st]["members"]) \
+                if st in s.types else {}
+            result=None
+            for arm in e[3]:
+                if arm[3]: continue
+                s.scopes.append({})
+                if arm[1] is not None:
+                    if is_result(st):
+                        pty=result_inner(st) if arm[0]=="Ok" else "i64"
+                    else:
+                        pty=variants.get(arm[0],"i64")
+                    s.scopes[-1][arm[1]]=(-1,pty)
+                t=s.type_of(arm[2])
+                s.scopes.pop()
+                if result is None: result=t
+                elif result=="int" and t!="int": result=t
+            if result is None or result=="int": return "i64"
+            return result
+        if tag=="un":
+            return "bool" if e[2]=="!" else s.type_of(e[3])
+        if tag=="bin":
+            if e[2] in ("&&","||","==","!=","<","<=",">",">="):
+                return "bool"
+            lt,rt=s.type_of(e[3]),s.type_of(e[4])
+            ty=rt if lt=="int" else lt
+            return "i64" if ty=="int" else ty
+        if tag=="call":
+            name=e[2]
+            if name in INTS or name=="f64": return name
+            if name in ("len","addr","arena_mark","nargs"):
+                return "i64"
+            if name=="alloc": return "[]"+e[3][0][2]
+            if name in ("print","eprint","exit","arena_reset"):
+                return "void"
+            if name in ("readfile","arg"): return "[]u8"
+            if name=="tryreadfile": return "![]u8"
+            if name=="trywritefile": return "!bool"
+            if name=="writefile": return "bool"
+            if name=="sub": return s.type_of(e[3][0])
+            return s.fns[name][4]
+        return "i64"
+    def _is_var(s,name):
+        for sc in reversed(s.scopes):
+            if name in sc: return True
+        return name in s.global_types
+
+    # ---- layout + module assembly
+    def _layout(s):
+        addr=4096+len(s.pool)
+        addr=(addr+7)//8*8
+        s.float_base=addr; addr+=8*len(s.float_texts)
+        addr=(addr+7)//8*8
+        for g in s.globals:
+            gt=s.global_types[g[2]]
+            addr=(addr+7)//8*8
+            s.global_addr[g[2]]=addr
+            addr+=max(16,(s.esize(gt)+7)//8*8)
+        addr=(addr+15)//16*16
+        s.stack_base=addr; s.stack_top=addr+_WSTACK
+        s.arena_base=s.stack_top
+        s.arena_end=s.arena_base+s.arena_mib*1048576
+    def generate(s):
+        s.emit_on=False
+        s._gen_all()
+        s._layout()
+        s.emit_on=True
+        bodies=s._gen_all()
+        # type section: sigs in first-use (index) order, deduped
+        sigs=[]
+        def sig_idx(sig):
+            if sig not in sigs: sigs.append(sig)
+            return sigs.index(sig)
+        import_types=[sig_idx((p,r)) for _,p,r in s.imports]
+        defined_types=[sig_idx(sig) for _,_,_,sig in s.defined]
+        type_sec=_wvec([b"\x60"+_wvec([bytes([_WVT[t]]) for t in p])
+                        +_wvec([bytes([_WVT[t]]) for t in r])
+                        for p,r in sigs])
+        import_sec=_wvec([_wname("env")+_wname(nm)+b"\x00"
+                          +_uleb(ti)
+                          for (nm,_,_),ti in zip(s.imports,
+                                                 import_types)])
+        func_sec=_wvec([_uleb(ti) for ti in defined_types])
+        init_pages=(s.arena_base+65536+65535)//65536
+        max_pages=(s.arena_end+65535)//65536
+        mem_sec=_wvec([b"\x01"+_uleb(init_pages)+_uleb(max_pages)])
+        glob_sec=_wvec([bytes([0x7f,0x01])+b"\x41"+_sleb(v)+b"\x0b"
+                        for v in (s.stack_base,s.arena_base,0)])
+        exports=[_wname("memory")+b"\x02"+_uleb(0),
+                 _wname("tok_init")+b"\x00"+_uleb(s.tok_init_index)]
+        for f in s.fn_list:
+            if len(f)>7 and f[7]:
+                exports.append(_wname(f[2])+b"\x00"
+                               +_uleb(s.wrapper_index[f[2]]))
+        if not s.lib:
+            exports.append(_wname("main")+b"\x00"
+                           +_uleb(s.main_index))
+            exports.append(_wname("_start")+b"\x00"
+                           +_uleb(s.start_index))
+        export_sec=_wvec(exports)
+        code_items=[]
+        for locals_list,body in bodies:
+            decls=[]
+            for t in locals_list:
+                if decls and decls[-1][1]==t: decls[-1][0]+=1
+                else: decls.append([1,t])
+            code=_wvec([_uleb(n)+bytes([_WVT[t]])
+                        for n,t in decls])+body+b"\x0b"
+            code_items.append(_uleb(len(code))+code)
+        code_sec=_wvec(code_items)
+        if s.pool:
+            data_sec=_wvec([b"\x00\x41"+_sleb(4096)
+                            +b"\x0b"+_uleb(len(s.pool))
+                            +bytes(s.pool)])
+        else:
+            data_sec=_wvec([])
+        names=[nm for nm,_,_ in s.imports] \
+            +[nm for _,_,nm,_ in s.defined]
+        name_sub=b"\x01"+_uleb(len(_wvec(
+            [_uleb(i)+_wname(nm) for i,nm in enumerate(names)]))) \
+            +_wvec([_uleb(i)+_wname(nm)
+                    for i,nm in enumerate(names)])
+        name_sec=_wname("name")+name_sub
+        return (b"\x00asm\x01\x00\x00\x00"
+                +_wsection(1,type_sec)+_wsection(2,import_sec)
+                +_wsection(3,func_sec)+_wsection(5,mem_sec)
+                +_wsection(6,glob_sec)+_wsection(7,export_sec)
+                +_wsection(10,code_sec)+_wsection(11,data_sec)
+                +_wsection(0,name_sec))
+
+    # ---- emission primitives (suppressed in pass 1)
+    def e(s,*bs):
+        if s.emit_on: s.body+=bytes(bs)
+    def eu(s,n):
+        if s.emit_on: s.body+=_uleb(n)
+    def es(s,n):
+        if s.emit_on: s.body+=_sleb(n)
+    def const_i64(s,v):
+        v=((v+2**63)%2**64)-2**63
+        s.e(0x42); s.es(v)
+    def const_i32(s,v):
+        s.e(0x41); s.es(v)
+    def get_local(s,i): s.e(0x20); s.eu(i)
+    def set_local(s,i): s.e(0x21); s.eu(i)
+    def get_global(s,i): s.e(0x23); s.eu(i)
+    def set_global(s,i): s.e(0x24); s.eu(i)
+    def call_idx(s,i): s.e(0x10); s.eu(i)
+    def drop(s): s.e(0x1a)
+    def wrap_i32(s): s.e(0xa7)          # i32.wrap_i64
+    def extend_u(s): s.e(0xad)          # i64.extend_i32_u
+    def memarg(s,align,off):
+        s.eu(align); s.eu(off)
+    def intern(s,b):
+        if b not in s.pool_map:
+            s.pool_map[b]=len(s.pool)
+            s.pool+=b if b else b"\x00"
+        return s.pool_map[b]
+    def push_str(s,b):
+        off=s.intern(b)
+        s.const_i64(4096+off); s.const_i64(len(b))
+    def push_temp(s,off):
+        s.get_local(s.frame_base)
+        if off: s.const_i64(off); s.e(0x7c)   # i64.add
+    def trap_if(s,code):
+        # condition (i32) on stack
+        s.e(0x04,0x40); s.depth+=1
+        s.const_i64(code); s.call_idx(s.helper_index["__trap"])
+        s.e(0x00)                              # unreachable
+        s.e(0x0b); s.depth-=1
+    def wrap_ty(s,ty):
+        if ty=="u8" or ty=="bool":
+            s.const_i64(255 if ty=="u8" else 1); s.e(0x83)
+        elif ty=="i32":
+            s.const_i64(32); s.e(0x86)         # i64.shl
+            s.const_i64(32); s.e(0x87)         # i64.shr_s
+
+    # ---- per-function context
+    def begin_fn(s,index,nparams,ret_ty):
+        s.body=bytearray(); s.depth=0; s.loops=[]
+        s.cur_index=index; s.nparams=nparams; s.ret_ty=ret_ty
+        s.frame_base=nparams
+        reserve=s.scratch_max.get(index,(_WSCRATCH_I,_WSCRATCH_F))
+        s.reserve_i,s.reserve_f=reserve
+        s.scratch_i_n=0; s.scratch_f_n=0
+        s.scratch_i_max=0; s.scratch_f_max=0
+        s.decl_locals=[]
+        s.local_base=nparams+1+s.reserve_i+s.reserve_f
+        s.shadow_next=0
+        s.scopes=[{}]
+    def finish_fn(s):
+        frame=(s.shadow_next+15)//16*16
+        if frame>_WSTACK:
+            raise Err("aggregate frame over the wasm shadow "
+                      "stack (128 KiB)")
+        s.frame_sizes[s.cur_index]=frame
+        s.scratch_max[s.cur_index]=(s.scratch_i_max,
+                                    s.scratch_f_max)
+        body=bytearray()
+        if frame:
+            saved=s.body; s.body=bytearray()
+            s.get_global(0); s.extend_u()
+            s.set_local(s.frame_base)
+            s.get_global(0); s.const_i32(frame); s.e(0x6a)
+            s.set_global(0)
+            s.get_global(0); s.const_i32(s.stack_top)
+            s.e(0x4b)                          # i32.gt_u
+            s.trap_if(4)
+            body=s.body; s.body=saved
+        body+=s.body
+        # fallthrough
+        s.body=body
+        s.restore_sp()
+        if s.ret_ty!="void":
+            s.e(0x00)                          # unreachable
+        locals_list=(["i64"]+["i64"]*s.scratch_i_max
+                     +["f64"]*s.scratch_f_max+s.decl_locals)
+        return (locals_list,bytes(s.body))
+    def restore_sp(s):
+        if s.frame_sizes.get(s.cur_index,1):
+            s.get_local(s.frame_base); s.wrap_i32()
+            s.set_global(0)
+    def scratch_i(s):
+        if s.scratch_i_n>=_WSCRATCH_I:
+            raise Err("expression nested too deeply for wasm "
+                      "scratch locals")
+        i=s.nparams+1+s.scratch_i_n
+        s.scratch_i_n+=1
+        s.scratch_i_max=max(s.scratch_i_max,s.scratch_i_n)
+        return i
+    def release_i(s,n=1): s.scratch_i_n-=n
+    def scratch_f(s):
+        if s.scratch_f_n>=_WSCRATCH_F:
+            raise Err("expression nested too deeply for wasm "
+                      "scratch locals")
+        i=s.nparams+1+s.reserve_i+s.scratch_f_n
+        s.scratch_f_n+=1
+        s.scratch_f_max=max(s.scratch_f_max,s.scratch_f_n)
+        return i
+    def release_f(s,n=1): s.scratch_f_n-=n
+    def alloc_local(s,ty):
+        i=s.local_base+len(s.decl_locals)
+        if is_slice(ty): s.decl_locals+=["i64","i64"]
+        elif ty=="f64": s.decl_locals.append("f64")
+        else: s.decl_locals.append("i64")
+        return i
+    def shadow_alloc(s,size):
+        off=s.shadow_next
+        s.shadow_next+=(size+7)//8*8
+        return off
+    def lookup_local(s,name):
+        for sc in reversed(s.scopes):
+            if name in sc: return sc[name]
+        return None
+
+    # ---- memory value transfer
+    def load_at(s,ty,off=0):
+        # address (i64) on stack -> value
+        if is_agg(ty,s.types):
+            if off: s.const_i64(off); s.e(0x7c)
+            return
+        if is_slice(ty):
+            a=s.scratch_i(); s.set_local(a)
+            s.get_local(a)
+            if off: s.const_i64(off); s.e(0x7c)
+            s.wrap_i32(); s.e(0x29); s.memarg(3,0)
+            s.get_local(a)
+            if off: s.const_i64(off); s.e(0x7c)
+            s.wrap_i32(); s.e(0x29); s.memarg(3,8)
+            s.release_i()
+            return
+        s.wrap_i32()
+        if ty=="f64": s.e(0x2b); s.memarg(3,off)
+        elif ty=="i32": s.e(0x34); s.memarg(2,off)
+        elif ty in ("u8","bool"): s.e(0x31); s.memarg(0,off)
+        else: s.e(0x29); s.memarg(3,off)
+    def copy_mem(s,dst_local,src_local,size):
+        s.get_local(dst_local); s.wrap_i32()
+        s.get_local(src_local); s.wrap_i32()
+        s.const_i32(size)
+        s.e(0xfc,0x0a,0x00,0x00)               # memory.copy
+    def zero_temp(s,off,size):
+        s.push_temp(off); s.wrap_i32()
+        s.const_i32(0); s.const_i32(size)
+        s.e(0xfc,0x0b,0x00)                    # memory.fill
+    def store_at_addr(s,addr_local,ty):
+        # value on stack; store at address held in addr_local
+        if is_agg(ty,s.types):
+            src=s.scratch_i(); s.set_local(src)
+            s.copy_mem(addr_local,src,s.esize(ty))
+            s.release_i(); return
+        if is_slice(ty):
+            ln=s.scratch_i(); pt=s.scratch_i()
+            s.set_local(ln); s.set_local(pt)
+            s.get_local(addr_local); s.wrap_i32()
+            s.get_local(pt); s.e(0x37); s.memarg(3,0)
+            s.get_local(addr_local); s.wrap_i32()
+            s.get_local(ln); s.e(0x37); s.memarg(3,8)
+            s.release_i(2); return
+        if ty=="f64":
+            v=s.scratch_f(); s.set_local(v)
+            s.get_local(addr_local); s.wrap_i32()
+            s.get_local(v); s.e(0x39); s.memarg(3,0)
+            s.release_f(); return
+        v=s.scratch_i(); s.set_local(v)
+        s.get_local(addr_local); s.wrap_i32()
+        s.get_local(v)
+        if ty=="i32": s.e(0x3e); s.memarg(2,0)
+        elif ty in ("u8","bool"): s.e(0x3c); s.memarg(0,0)
+        else: s.e(0x37); s.memarg(3,0)
+        s.release_i()
+    def store_local_value(s,idx,ty):
+        # value on stack -> local idx (agg: copy into its storage)
+        if is_agg(ty,s.types):
+            src=s.scratch_i(); s.set_local(src)
+            s.copy_mem(idx,src,s.esize(ty))
+            s.release_i(); return
+        if is_slice(ty):
+            s.set_local(idx+1); s.set_local(idx); return
+        s.set_local(idx)
+    def load_local_value(s,idx,ty):
+        if is_slice(ty):
+            s.get_local(idx); s.get_local(idx+1)
+        else:
+            s.get_local(idx)
+    def store_global_value(s,name,ty):
+        addr=s.global_addr.get(name,0)
+        if is_agg(ty,s.types):
+            src=s.scratch_i(); s.set_local(src)
+            a=s.scratch_i(); s.const_i64(addr); s.set_local(a)
+            s.copy_mem(a,src,s.esize(ty))
+            s.release_i(2); return
+        if is_slice(ty):
+            ln=s.scratch_i(); pt=s.scratch_i()
+            s.set_local(ln); s.set_local(pt)
+            s.const_i32(addr); s.get_local(pt)
+            s.e(0x37); s.memarg(3,0)
+            s.const_i32(addr+8); s.get_local(ln)
+            s.e(0x37); s.memarg(3,0)
+            s.release_i(2); return
+        if ty=="f64":
+            v=s.scratch_f(); s.set_local(v)
+            s.const_i32(addr); s.get_local(v)
+            s.e(0x39); s.memarg(3,0)
+            s.release_f(); return
+        v=s.scratch_i(); s.set_local(v)
+        s.const_i32(addr); s.get_local(v)
+        if ty=="i32": s.e(0x3e); s.memarg(2,0)
+        elif ty in ("u8","bool"): s.e(0x3c); s.memarg(0,0)
+        else: s.e(0x37); s.memarg(3,0)
+        s.release_i()
+    def load_global_value(s,name,ty):
+        addr=s.global_addr.get(name,0)
+        if is_agg(ty,s.types):
+            s.const_i64(addr); return
+        if is_slice(ty):
+            s.const_i32(addr); s.e(0x29); s.memarg(3,0)
+            s.const_i32(addr+8); s.e(0x29); s.memarg(3,0)
+            return
+        s.const_i32(addr)
+        if ty=="f64": s.e(0x2b); s.memarg(3,0)
+        elif ty=="i32": s.e(0x34); s.memarg(2,0)
+        elif ty in ("u8","bool"): s.e(0x31); s.memarg(0,0)
+        else: s.e(0x29); s.memarg(3,0)
+    def store_temp_const(s,off,delta,val):
+        s.push_temp(off+delta); s.wrap_i32()
+        s.const_i64(val); s.e(0x37); s.memarg(3,0)
+    def binop(s,op,ty):
+        # left, right on stack
+        if ty=="f64":
+            m={"+":0xa0,"-":0xa1,"*":0xa2,"/":0xa3,
+               "==":0x61,"!=":0x62,"<":0x63,">":0x64,
+               "<=":0x65,">=":0x66}[op]
+            s.e(m)
+            if op in ("==","!=","<",">","<=",">="): s.extend_u()
+            return
+        if op in ("/","%"):
+            lhs=s.scratch_i(); rhs=s.scratch_i()
+            s.set_local(rhs); s.set_local(lhs)
+            s.get_local(rhs); s.e(0x50)        # i64.eqz
+            s.trap_if(1)
+            s.get_local(lhs); s.const_i64(-2**63); s.e(0x51)
+            s.get_local(rhs); s.const_i64(-1); s.e(0x51)
+            s.e(0x71)                          # i32.and
+            s.e(0x04,0x7e); s.depth+=1         # if (result i64)
+            if op=="/": s.get_local(lhs)
+            else: s.const_i64(0)
+            s.e(0x05)                          # else
+            s.get_local(lhs); s.get_local(rhs)
+            s.e(0x7f if op=="/" else 0x81)     # div_s / rem_s
+            s.e(0x0b); s.depth-=1
+            s.release_i(2)
+            s.wrap_ty(ty)
+            return
+        m={"+":0x7c,"-":0x7d,"*":0x7e,"&":0x83,"|":0x84,
+           "^":0x85,"<<":0x86,">>":0x87,
+           "==":0x51,"!=":0x52,"<":0x53,">":0x55,
+           "<=":0x57,">=":0x59}[op]
+        s.e(m)
+        if op in ("==","!=","<",">","<=",">="): s.extend_u()
+        elif op in ("+","-","*"): s.wrap_ty(ty)
+
+    # ---- statements
+    def block(s,stmts):
+        s.scopes.append({})
+        for st in stmts: s.stmt(st)
+        s.scopes.pop()
+    def drop_value(s,ty):
+        if ty=="void": return
+        s.drop()
+        if is_slice(ty): s.drop()
+    def compound_op(s,op):
+        return {"+=":"+","-=":"-","*=":"*","&=":"&","|=":"|",
+                "^=":"^","<<=":"<<",">>=":">>"}[op]
+    def stmt(s,st):
+        tag=st[0]
+        if tag=="decl":
+            ty=s.type_of(st[3])
+            if ty=="int": ty="i64"
+            s.expr(st[3],ty)
+            idx=s.alloc_local(ty)
+            if is_agg(ty,s.types):
+                off=s.shadow_alloc(s.esize(ty))
+                src=s.scratch_i(); s.set_local(src)
+                s.push_temp(off); s.set_local(idx)
+                s.copy_mem(idx,src,s.esize(ty))
+                s.release_i()
+            else:
+                s.store_local_value(idx,ty)
+            s.scopes[-1][st[2]]=(idx,ty)
+            return
+        if tag=="assign":
+            target,op,val=st[2],st[3],st[4]
+            if target[0]=="var":
+                loc=s.lookup_local(target[2])
+                ty=loc[1] if loc else s.global_types[target[2]]
+                if op=="=":
+                    s.expr(val,ty)
+                    if loc: s.store_local_value(loc[0],ty)
+                    else: s.store_global_value(target[2],ty)
+                else:
+                    if ty=="f64":
+                        old=s.scratch_f()
+                        if loc: s.load_local_value(loc[0],ty)
+                        else: s.load_global_value(target[2],ty)
+                        s.set_local(old)
+                        s.expr(val,ty)
+                        rhs=s.scratch_f(); s.set_local(rhs)
+                        s.get_local(old); s.get_local(rhs)
+                        s.binop(s.compound_op(op),ty)
+                        s.release_f(2)
+                    else:
+                        old=s.scratch_i()
+                        if loc: s.load_local_value(loc[0],ty)
+                        else: s.load_global_value(target[2],ty)
+                        s.set_local(old)
+                        s.expr(val,ty)
+                        rhs=s.scratch_i(); s.set_local(rhs)
+                        s.get_local(old); s.get_local(rhs)
+                        s.binop(s.compound_op(op),ty)
+                        s.release_i(2)
+                    if loc: s.store_local_value(loc[0],ty)
+                    else: s.store_global_value(target[2],ty)
+                return
+            if target[0]=="field":
+                ty=s.type_of(target)
+                addr=s.scratch_i()
+                s.field_addr(target); s.set_local(addr)
+            else:
+                ty=s.type_of(target)
+                addr=s.scratch_i()
+                s.index_addr(target); s.set_local(addr)
+            if op=="=":
+                s.expr(val,ty)
+                s.store_at_addr(addr,ty)
+            else:
+                if ty=="f64":
+                    old=s.scratch_f()
+                    s.get_local(addr); s.load_at(ty)
+                    s.set_local(old)
+                    s.expr(val,ty)
+                    rhs=s.scratch_f(); s.set_local(rhs)
+                    s.get_local(old); s.get_local(rhs)
+                    s.binop(s.compound_op(op),ty)
+                    s.release_f(2)
+                else:
+                    old=s.scratch_i()
+                    s.get_local(addr); s.load_at(ty)
+                    s.set_local(old)
+                    s.expr(val,ty)
+                    rhs=s.scratch_i(); s.set_local(rhs)
+                    s.get_local(old); s.get_local(rhs)
+                    s.binop(s.compound_op(op),ty)
+                    s.release_i(2)
+                s.store_at_addr(addr,ty)
+            s.release_i()
+            return
+        if tag=="ret":
+            if st[2] is not None:
+                s.expr(st[2],s.ret_ty)
+                if is_agg(s.ret_ty,s.types):
+                    src=s.scratch_i(); s.set_local(src)
+                    s.copy_mem(0,src,s.esize(s.ret_ty))
+                    s.release_i()
+            s.restore_sp()
+            s.e(0x0f)                          # return
+            return
+        if tag=="expr":
+            if st[2][0]=="match":
+                s.gen_match(st[2],statement=True)
+            else:
+                s.expr(st[2])
+                s.drop_value(s.type_of(st[2]))
+            return
+        if tag=="if":
+            s.expr(st[2]); s.wrap_i32()
+            s.e(0x04,0x40); s.depth+=1
+            s.block(st[3])
+            s.e(0x05)
+            s.block(st[4])
+            s.e(0x0b); s.depth-=1
+            return
+        if tag=="forcond":
+            s.e(0x02,0x40); s.depth+=1; brk=s.depth
+            s.e(0x03,0x40); s.depth+=1; top=s.depth
+            s.expr(st[2]); s.wrap_i32(); s.e(0x45)
+            s.e(0x0d); s.eu(s.depth-brk)
+            s.e(0x02,0x40); s.depth+=1; cont=s.depth
+            s.loops.append((brk,cont)); s.block(st[3])
+            s.loops.pop()
+            s.e(0x0b); s.depth-=1
+            s.e(0x0c); s.eu(s.depth-top)
+            s.e(0x0b); s.depth-=1
+            s.e(0x0b); s.depth-=1
+            return
+        if tag=="forrange":
+            var=s.alloc_local("i64"); hi=s.alloc_local("i64")
+            s.expr(st[3],"i64"); s.set_local(var)
+            s.expr(st[4],"i64"); s.set_local(hi)
+            s.e(0x02,0x40); s.depth+=1; brk=s.depth
+            s.e(0x03,0x40); s.depth+=1; top=s.depth
+            s.get_local(var); s.get_local(hi); s.e(0x59)
+            s.e(0x0d); s.eu(s.depth-brk)       # br_if break
+            s.e(0x02,0x40); s.depth+=1; cont=s.depth
+            s.scopes.append({st[2]:(var,"i64")})
+            s.loops.append((brk,cont))
+            for x in st[5]: s.stmt(x)
+            s.loops.pop(); s.scopes.pop()
+            s.e(0x0b); s.depth-=1
+            s.get_local(var); s.const_i64(1); s.e(0x7c)
+            s.set_local(var)
+            s.e(0x0c); s.eu(s.depth-top)
+            s.e(0x0b); s.depth-=1
+            s.e(0x0b); s.depth-=1
+            return
+        if tag=="forslice":
+            ty=s.type_of(st[3]); et=elem(ty)
+            pt=s.alloc_local("i64"); ln=s.alloc_local("i64")
+            ix=s.alloc_local("i64"); el=s.alloc_local(et)
+            el_off=None
+            if is_agg(et,s.types):
+                el_off=s.shadow_alloc(s.esize(et))
+            s.expr(st[3]); s.set_local(ln); s.set_local(pt)
+            s.const_i64(0); s.set_local(ix)
+            if el_off is not None:
+                s.push_temp(el_off); s.set_local(el)
+            s.e(0x02,0x40); s.depth+=1; brk=s.depth
+            s.e(0x03,0x40); s.depth+=1; top=s.depth
+            s.get_local(ix); s.get_local(ln); s.e(0x59)
+            s.e(0x0d); s.eu(s.depth-brk)
+            s.get_local(pt); s.get_local(ix)
+            s.const_i64(s.esize(et)); s.e(0x7e); s.e(0x7c)
+            s.load_at(et)
+            s.store_local_value(el,et)
+            s.e(0x02,0x40); s.depth+=1; cont=s.depth
+            s.scopes.append({st[2]:(el,et)})
+            s.loops.append((brk,cont))
+            for x in st[4]: s.stmt(x)
+            s.loops.pop(); s.scopes.pop()
+            s.e(0x0b); s.depth-=1
+            s.get_local(ix); s.const_i64(1); s.e(0x7c)
+            s.set_local(ix)
+            s.e(0x0c); s.eu(s.depth-top)
+            s.e(0x0b); s.depth-=1
+            s.e(0x0b); s.depth-=1
+            return
+        if tag=="break":
+            s.e(0x0c); s.eu(s.depth-s.loops[-1][0]); return
+        if tag=="continue":
+            s.e(0x0c); s.eu(s.depth-s.loops[-1][1]); return
+        raise Err(f"internal: bad stmt {tag}",st[1])
+    def field_addr(s,e):
+        bt=s.type_of(e[2])
+        off=s.types[bt]["offsets"][e[3]]
+        s.expr(e[2])
+        if off: s.const_i64(off); s.e(0x7c)
+    def index_addr(s,e):
+        # element address on stack; bounds checked
+        ty=s.type_of(e[2]); et=elem(ty)
+        pt=s.scratch_i(); ln=s.scratch_i(); ix=s.scratch_i()
+        s.expr(e[2]); s.set_local(ln); s.set_local(pt)
+        s.expr(e[3],"i64"); s.set_local(ix)
+        s.get_local(ix); s.get_local(ln); s.e(0x5a)  # ge_u
+        s.trap_if(0)
+        s.get_local(pt); s.get_local(ix)
+        s.const_i64(s.esize(et)); s.e(0x7e); s.e(0x7c)
+        s.release_i(3)
+        return et
+    def gen_match(s,e,statement=False):
+        scrut,arms=e[2],e[3]
+        st=s.type_of(scrut)
+        result_ty="void" if statement else s.type_of(e)
+        result_local=None; result_off=None
+        if not statement:
+            if is_agg(result_ty,s.types):
+                result_off=s.shadow_alloc(s.esize(result_ty))
+            else:
+                result_local=s.alloc_local(result_ty)
+        tmp=s.scratch_i()
+        s.expr(scrut); s.set_local(tmp)
+        s.e(0x02,0x40); s.depth+=1; end=s.depth
+        for variant,binding,body,is_block in arms:
+            if variant is not None:
+                if is_result(st):
+                    tagv=0 if variant=="Ok" else 1
+                    pty=result_inner(st) if variant=="Ok" \
+                        else "i64"
+                else:
+                    info=s.types[st]
+                    tagv=info["tags"][variant]
+                    pty=dict(info["members"])[variant]
+                s.get_local(tmp); s.wrap_i32()
+                s.e(0x29); s.memarg(3,0)
+                s.const_i64(tagv); s.e(0x51)   # i64.eq -> i32
+                s.e(0x04,0x40); s.depth+=1
+            s.scopes.append({})
+            if binding is not None:
+                idx=s.alloc_local(pty)
+                if is_agg(pty,s.types):
+                    off=s.shadow_alloc(s.esize(pty))
+                    s.get_local(tmp); s.load_at(pty,8)
+                    src=s.scratch_i(); s.set_local(src)
+                    s.push_temp(off); s.set_local(idx)
+                    s.copy_mem(idx,src,s.esize(pty))
+                    s.release_i()
+                else:
+                    s.get_local(tmp); s.load_at(pty,8)
+                    s.store_local_value(idx,pty)
+                s.scopes[-1][binding]=(idx,pty)
+            if is_block:
+                s.block(body)
+            else:
+                if statement:
+                    s.expr(body)
+                    s.drop_value(s.type_of(body))
+                else:
+                    s.expr(body,result_ty)
+                    if is_agg(result_ty,s.types):
+                        src=s.scratch_i(); s.set_local(src)
+                        a=s.scratch_i()
+                        s.push_temp(result_off); s.set_local(a)
+                        s.copy_mem(a,src,s.esize(result_ty))
+                        s.release_i(2)
+                    else:
+                        s.store_local_value(result_local,
+                                            result_ty)
+            s.scopes.pop()
+            s.e(0x0c); s.eu(s.depth-end)       # br end
+            if variant is not None:
+                s.e(0x0b); s.depth-=1
+        s.e(0x00)                              # unreachable
+        s.e(0x0b); s.depth-=1
+        s.release_i()
+        if not statement:
+            if is_agg(result_ty,s.types):
+                s.push_temp(result_off)
+            else:
+                s.load_local_value(result_local,result_ty)
+
+    # ---- expressions
+    def expr(s,e,want=None):
+        tag=e[0]
+        if tag=="int":
+            s.const_i64(e[2])
+            if want=="f64": s.e(0xb9)          # convert_i64_s
+            return
+        if tag=="float":
+            text=e[3] if len(e)>3 else repr(e[2])
+            if id(e) not in s.float_slots:
+                s.float_slots[id(e)]=len(s.float_texts)
+                s.float_texts.append(text.encode())
+            slot=s.float_slots[id(e)]
+            s.const_i32(s.float_base+slot*8)
+            s.e(0x2b); s.memarg(3,0)           # f64.load
+            return
+        if tag=="char": s.const_i64(e[2]); return
+        if tag=="bool": s.const_i64(1 if e[2] else 0); return
+        if tag=="str": s.push_str(e[2].encode()); return
+        if tag=="var":
+            loc=s.lookup_local(e[2])
+            if loc: s.load_local_value(loc[0],loc[1])
+            else: s.load_global_value(e[2],
+                                      s.global_types[e[2]])
+            return
+        if tag=="array":
+            et=elem(s.type_of(e)); n=len(e[2])
+            pt=s.scratch_i()
+            s.const_i64(n*s.esize(et))
+            s.call_idx(s.helper_index["__alloc"])
+            s.set_local(pt)
+            for i,x in enumerate(e[2]):
+                addr=s.scratch_i()
+                s.get_local(pt)
+                if i*s.esize(et):
+                    s.const_i64(i*s.esize(et)); s.e(0x7c)
+                s.set_local(addr)
+                s.expr(x,et)
+                s.store_at_addr(addr,et)
+                s.release_i()
+            s.get_local(pt); s.const_i64(n)
+            s.release_i()
+            return
+        if tag=="field":
+            if e[2][0]=="var" and e[2][2] in s.types and \
+               not s._is_var(e[2][2]):
+                info=s.types[e[2][2]]
+                off=s.shadow_alloc(info["size"])
+                s.zero_temp(off,info["size"])
+                s.store_temp_const(off,0,info["tags"][e[3]])
+                s.push_temp(off)
+                return
+            ft=s.type_of(e)
+            s.field_addr(e); s.load_at(ft)
+            return
+        if tag=="dotcall":
+            info=s.types[e[2][2]]
+            pty=dict(info["members"])[e[3]]
+            off=s.shadow_alloc(info["size"])
+            s.zero_temp(off,info["size"])
+            s.store_temp_const(off,0,info["tags"][e[3]])
+            addr=s.scratch_i()
+            s.push_temp(off+8); s.set_local(addr)
+            s.expr(e[4][0],pty)
+            s.store_at_addr(addr,pty)
+            s.release_i()
+            s.push_temp(off)
+            return
+        if tag=="structlit":
+            info=s.types[e[2]]
+            fields=dict(info["members"])
+            off=s.shadow_alloc(info["size"])
+            s.zero_temp(off,info["size"])
+            for fname,fexpr in e[3]:
+                addr=s.scratch_i()
+                s.push_temp(off+info["offsets"][fname])
+                s.set_local(addr)
+                s.expr(fexpr,fields[fname])
+                s.store_at_addr(addr,fields[fname])
+                s.release_i()
+            s.push_temp(off)
+            return
+        if tag=="match":
+            s.gen_match(e)
+            return
+        if tag=="index":
+            et=s.index_addr(e); s.load_at(et)
+            return
+        if tag=="un":
+            op=e[2]
+            if op=="-":
+                ty=s.type_of(e)
+                if ty=="f64" or want=="f64":
+                    s.expr(e[3],"f64"); s.e(0x9a)   # f64.neg
+                else:
+                    s.const_i64(0); s.expr(e[3],ty)
+                    s.e(0x7d)                       # i64.sub
+                    s.wrap_ty(ty)
+            elif op=="~":
+                s.expr(e[3]); s.const_i64(-1); s.e(0x85)
+            else:
+                s.expr(e[3]); s.e(0x50); s.extend_u()
+            return
+        if tag=="bin":
+            op=e[2]
+            if op in ("&&","||"):
+                s.expr(e[3]); s.wrap_i32()
+                s.e(0x04,0x7e); s.depth+=1
+                if op=="&&":
+                    s.expr(e[4])
+                    s.e(0x05); s.const_i64(0)
+                else:
+                    s.const_i64(1)
+                    s.e(0x05); s.expr(e[4])
+                s.e(0x0b); s.depth-=1
+                return
+            lt,rt=s.type_of(e[3]),s.type_of(e[4])
+            ty=rt if lt=="int" else lt
+            if ty=="int": ty="i64"
+            s.expr(e[3],ty); s.expr(e[4],ty)
+            s.binop(op,ty)
+            return
+        if tag=="try":
+            inner=result_inner(s.type_of(e[2]))
+            tmp=s.scratch_i()
+            s.expr(e[2]); s.set_local(tmp)
+            s.get_local(tmp); s.wrap_i32()
+            s.e(0x29); s.memarg(3,0)
+            s.const_i64(0); s.e(0x52)          # i64.ne
+            s.e(0x04,0x40); s.depth+=1
+            off=s.shadow_alloc(s.esize(s.ret_ty))
+            s.zero_temp(off,s.esize(s.ret_ty))
+            s.store_temp_const(off,0,1)
+            addr=s.scratch_i()
+            s.push_temp(off+8); s.set_local(addr)
+            s.get_local(tmp); s.load_at("i64",8)
+            s.store_at_addr(addr,"i64")
+            s.release_i()
+            src=s.scratch_i()
+            s.push_temp(off); s.set_local(src)
+            s.copy_mem(0,src,s.esize(s.ret_ty))
+            s.release_i()
+            s.restore_sp(); s.e(0x0f)
+            s.e(0x0b); s.depth-=1
+            s.get_local(tmp); s.load_at(inner,8)
+            s.release_i()
+            return
+        if tag=="call":
+            s.call_expr(e,want)
+            return
+        raise Err(f"internal: bad expr {tag}",e[1])
+    def call_expr(s,e,want):
+        name,args=e[2],e[3]
+        if name in ("ok","err"):
+            if not want or not is_result(want):
+                raise Err(f"{name}(x) needs a !T context",e[1])
+            pty=result_inner(want) if name=="ok" else "i64"
+            off=s.shadow_alloc(s.esize(want))
+            s.zero_temp(off,s.esize(want))
+            s.store_temp_const(off,0,0 if name=="ok" else 1)
+            addr=s.scratch_i()
+            s.push_temp(off+8); s.set_local(addr)
+            s.expr(args[0],pty)
+            s.store_at_addr(addr,pty)
+            s.release_i()
+            s.push_temp(off)
+            return
+        if name=="f64":
+            if s.type_of(args[0])=="f64": s.expr(args[0])
+            else:
+                s.expr(args[0],"i64"); s.e(0xb9)
+            return
+        if name in INTS:
+            if s.type_of(args[0])=="f64":
+                s.expr(args[0])
+                s.e(0xfc,0x06)                 # trunc_sat_f64_s
+            else:
+                s.expr(args[0])
+            s.wrap_ty(name)
+            return
+        if name=="len":
+            s.expr(args[0])
+            ln=s.scratch_i(); s.set_local(ln); s.drop()
+            s.get_local(ln); s.release_i()
+            return
+        if name=="addr":
+            a=args[0]
+            if a[0]=="field": s.field_addr(a)
+            elif a[0]=="index": s.index_addr(a)
+            else:
+                s.expr(a)
+                if is_slice(s.type_of(a)): s.drop()
+            return
+        if name=="sub":
+            et=elem(s.type_of(args[0]))
+            pt=s.scratch_i(); ln=s.scratch_i()
+            lo=s.scratch_i(); hi=s.scratch_i()
+            s.expr(args[0]); s.set_local(ln); s.set_local(pt)
+            s.expr(args[1],"i64"); s.set_local(lo)
+            s.expr(args[2],"i64"); s.set_local(hi)
+            s.get_local(lo); s.get_local(ln); s.e(0x56)
+            s.trap_if(0)                       # lo > len (u)
+            s.get_local(hi); s.get_local(ln); s.e(0x56)
+            s.trap_if(0)
+            s.get_local(hi); s.get_local(lo); s.e(0x54)
+            s.trap_if(0)                       # hi < lo (u)
+            s.get_local(pt); s.get_local(lo)
+            s.const_i64(s.esize(et)); s.e(0x7e); s.e(0x7c)
+            s.get_local(hi); s.get_local(lo); s.e(0x7d)
+            s.release_i(4)
+            return
+        if name=="alloc":
+            et=args[0][2]
+            n=s.scratch_i()
+            s.expr(args[1],"i64"); s.set_local(n)
+            s.get_local(n); s.const_i64(s.esize(et)); s.e(0x7e)
+            s.call_idx(s.helper_index["__alloc"])
+            s.get_local(n); s.release_i()
+            return
+        if name in ("print","eprint"):
+            err=1 if name=="eprint" else 0
+            ty=s.type_of(args[0])
+            if ty=="[]u8":
+                s.expr(args[0]); s.const_i64(err)
+                s.call_idx(0)                  # __tok_write
+            elif ty=="bool":
+                v=s.scratch_i()
+                s.expr(args[0]); s.set_local(v)
+                s.get_local(v); s.wrap_i32()
+                s.e(0x04,0x40); s.depth+=1
+                s.push_str(b"true"); s.const_i64(err)
+                s.call_idx(0)
+                s.e(0x05)
+                s.push_str(b"false"); s.const_i64(err)
+                s.call_idx(0)
+                s.e(0x0b); s.depth-=1
+                s.release_i()
+            elif ty=="f64":
+                s.expr(args[0],"f64")
+                fn="__tok_print_f64" if name=="print" \
+                    else "__tok_eprint_f64"
+                s.call_idx(s.fn_index[fn])
+            else:
+                s.expr(args[0]); s.const_i64(err)
+                s.call_idx(s.helper_index["__print_i64"])
+            return
+        if name=="exit":
+            s.expr(args[0],"i64"); s.call_idx(1)
+            s.e(0x00)
+            return
+        if name=="arena_mark":
+            s.call_idx(s.helper_index["__arena_mark"]); return
+        if name=="arena_reset":
+            s.expr(args[0],"i64")
+            s.call_idx(s.helper_index["__arena_reset"]); return
+        if name=="nargs":
+            s.call_idx(6); return
+        if name=="arg":
+            n=s.scratch_i(); ln=s.scratch_i(); dst=s.scratch_i()
+            s.expr(args[0],"i64"); s.set_local(n)
+            s.get_local(n); s.call_idx(7); s.set_local(ln)
+            s.const_i64(0); s.set_local(dst)
+            s.get_local(ln); s.const_i64(0); s.e(0x55)
+            s.e(0x04,0x40); s.depth+=1
+            s.get_local(ln)
+            s.call_idx(s.helper_index["__alloc"])
+            s.set_local(dst)
+            s.get_local(n); s.get_local(dst); s.call_idx(8)
+            s.e(0x05)
+            s.const_i64(0); s.set_local(ln)
+            s.e(0x0b); s.depth-=1
+            s.get_local(dst); s.get_local(ln)
+            s.release_i(3)
+            return
+        if name=="readfile":
+            s.expr(args[0])
+            s.call_idx(s.helper_index["__readfile"])
+            return
+        if name=="tryreadfile":
+            pt=s.scratch_i(); ln=s.scratch_i()
+            s.expr(args[0])
+            s.call_idx(s.helper_index["__readfile"])
+            s.set_local(ln); s.set_local(pt)
+            off=s.shadow_alloc(24); s.zero_temp(off,24)
+            s.get_local(ln); s.e(0x50)
+            s.e(0x04,0x40); s.depth+=1
+            s.store_temp_const(off,0,1)
+            s.store_temp_const(off,8,1)
+            s.e(0x05)
+            s.store_temp_const(off,0,0)
+            addr=s.scratch_i()
+            s.push_temp(off+8); s.set_local(addr)
+            s.get_local(pt); s.store_at_addr(addr,"i64")
+            s.push_temp(off+16); s.set_local(addr)
+            s.get_local(ln); s.store_at_addr(addr,"i64")
+            s.release_i()
+            s.e(0x0b); s.depth-=1
+            s.push_temp(off)
+            s.release_i(2)
+            return
+        if name=="writefile":
+            s.expr(args[0]); s.expr(args[1])
+            s.call_idx(5); s.wrap_ty("bool")
+            return
+        if name=="trywritefile":
+            s.expr(args[0]); s.expr(args[1])
+            s.call_idx(5)
+            res=s.scratch_i(); s.set_local(res)
+            off=s.shadow_alloc(16); s.zero_temp(off,16)
+            s.get_local(res); s.e(0x50)
+            s.e(0x04,0x40); s.depth+=1
+            s.store_temp_const(off,0,1)
+            s.e(0x05)
+            s.store_temp_const(off,0,0)
+            s.e(0x0b); s.depth-=1
+            s.store_temp_const(off,8,1)
+            s.push_temp(off)
+            s.release_i()
+            return
+        f=s.fns[name]
+        sret_off=None
+        if f[6] is not None and is_agg(f[4],s.types):
+            sret_off=s.shadow_alloc(s.esize(f[4]))
+            s.push_temp(sret_off)
+        for a,(pn,pt) in zip(args,f[3]):
+            s.expr(a,pt)
+            if is_agg(pt,s.types):
+                src=s.scratch_i(); s.set_local(src)
+                off=s.shadow_alloc(s.esize(pt))
+                a2=s.scratch_i()
+                s.push_temp(off); s.set_local(a2)
+                s.copy_mem(a2,src,s.esize(pt))
+                s.release_i(2)
+                s.push_temp(off)
+        if f[6] is None:
+            s.call_idx(s.extern_index[name])
+            if f[4] in ("i32","u8","bool"): s.wrap_ty(f[4])
+        else:
+            s.call_idx(s.fn_index[name])
+            if sret_off is not None: s.push_temp(sret_off)
+
+    # ---- whole-module generation
+    def _gen_all(s):
+        bodies=[]
+        for kind,f,nm,sig in s.defined:
+            if kind=="init": bodies.append(s._gen_init())
+            elif kind=="fn": bodies.append(s._gen_fn(f))
+            elif kind=="export": bodies.append(s._gen_export(f))
+            elif kind=="mainwrap": bodies.append(s._gen_mainwrap())
+            elif kind=="start": bodies.append(s._gen_start())
+            elif kind=="tok_init": bodies.append(s._gen_tok_init())
+            else: bodies.append(s._gen_helper(nm))
+        return bodies
+    def _gen_init(s):
+        s.begin_fn(len(s.imports),0,"void")
+        for g in s.globals:
+            ty=s.global_types[g[2]]
+            s.expr(g[3],ty)
+            s.store_global_value(g[2],ty)
+        return s.finish_fn()
+    def _gen_fn(s,f):
+        nparams=len(s.words(f[3])) \
+            +(1 if is_agg(f[4],s.types) else 0)
+        s.begin_fn(s.fn_index[f[2]],nparams,f[4])
+        idx=1 if is_agg(f[4],s.types) else 0
+        for pn,pt in f[3]:
+            s.scopes[0][pn]=(idx,pt)
+            idx+=2 if is_slice(pt) else 1
+        s.block(f[6])
+        return s.finish_fn()
+    def _manual(s,index,nparams):
+        s.body=bytearray(); s.depth=0; s.loops=[]
+        s.cur_index=index; s.nparams=nparams; s.ret_ty="void"
+        s.frame_base=nparams; s.scopes=[{}]; s.shadow_next=0
+        s.scratch_i_n=0; s.scratch_f_n=0
+        s.scratch_i_max=0; s.scratch_f_max=0
+        s.reserve_i=_WSCRATCH_I; s.reserve_f=_WSCRATCH_F
+        s.decl_locals=[]; s.local_base=nparams+1
+    def _gen_export(s,f):
+        s._manual(s.wrapper_index[f[2]],len(s.words(f[3])))
+        s.call_idx(s.tok_init_index); s.drop()
+        idx=0
+        for pn,pt in f[3]:
+            if is_slice(pt):
+                s.get_local(idx); s.get_local(idx+1); idx+=2
+            else:
+                s.get_local(idx); idx+=1
+                if pt in ("i32","u8","bool"): s.wrap_ty(pt)
+        s.call_idx(s.fn_index[f[2]])
+        return ([],bytes(s.body))
+    def _gen_mainwrap(s):
+        s._manual(s.main_index,0)
+        s.call_idx(s.tok_init_index); s.drop()
+        s.call_idx(s.fn_index["main"])
+        if s.fns["main"][4]=="void": s.const_i64(0)
+        return ([],bytes(s.body))
+    def _gen_start(s):
+        s._manual(s.start_index,0)
+        s.call_idx(s.tok_init_index); s.drop()
+        s.call_idx(s.fn_index["main"])
+        if s.fns["main"][4]=="void": s.const_i64(0)
+        s.call_idx(1); s.e(0x00)
+        return ([],bytes(s.body))
+    def _gen_tok_init(s):
+        s._manual(s.tok_init_index,0)
+        s.get_global(2)
+        s.e(0x04,0x40); s.depth+=1
+        s.const_i64(0); s.e(0x0f)
+        s.e(0x0b); s.depth-=1
+        s.const_i32(1); s.set_global(2)
+        for i,text in enumerate(s.float_texts):
+            s.const_i32(s.float_base+i*8)
+            s.push_str(text)
+            s.call_idx(2)                      # __tok_f64_parse
+            s.e(0x39); s.memarg(3,0)           # f64.store
+        s.call_idx(len(s.imports))             # __init_globals
+        s.const_i64(0)
+        return ([],bytes(s.body))
+    def _gen_helper(s,nm):
+        idx=s.helper_index[nm]
+        if nm=="__alloc":
+            s._manual(idx,1)
+            s.get_local(0); s.const_i64(0); s.e(0x53)
+            s.trap_if(2)
+            s.get_local(0); s.const_i64(15); s.e(0x7c)
+            s.const_i64(-16); s.e(0x83); s.set_local(1)
+            s.get_local(1); s.const_i64(0); s.e(0x53)
+            s.trap_if(2)
+            s.get_global(1); s.extend_u(); s.set_local(2)
+            s.get_local(2); s.get_local(1); s.e(0x7c)
+            s.set_local(3)
+            s.get_local(3); s.const_i64(s.arena_end); s.e(0x55)
+            s.trap_if(2)
+            s.get_local(3)
+            s.e(0x3f,0x00); s.extend_u()
+            s.const_i64(65536); s.e(0x7e); s.e(0x55)
+            s.e(0x04,0x40); s.depth+=1
+            s.get_local(3)
+            s.e(0x3f,0x00); s.extend_u()
+            s.const_i64(65536); s.e(0x7e); s.e(0x7d)
+            s.const_i64(65535); s.e(0x7c)
+            s.const_i64(65536); s.e(0x7f)      # i64.div_s
+            s.wrap_i32()
+            s.e(0x40,0x00)                     # memory.grow
+            s.const_i32(-1); s.e(0x46)         # i32.eq
+            s.trap_if(2)
+            s.e(0x0b); s.depth-=1
+            s.get_local(3); s.wrap_i32(); s.set_global(1)
+            s.get_local(2)
+            return (["i64","i64","i64"],bytes(s.body))
+        if nm=="__trap":
+            s._manual(idx,1)
+            s.push_str(_WMSGS[0])
+            s.set_local(2); s.set_local(1)
+            for i in range(1,5):
+                s.get_local(0); s.const_i64(i); s.e(0x51)
+                s.e(0x04,0x40); s.depth+=1
+                s.push_str(_WMSGS[i])
+                s.set_local(2); s.set_local(1)
+                s.e(0x0b); s.depth-=1
+            s.get_local(1); s.get_local(2); s.const_i64(0)
+            s.call_idx(0); s.e(0x00)
+            return (["i64","i64"],bytes(s.body))
+        if nm=="__print_i64":
+            s._manual(idx,2)
+            s.get_global(0); s.extend_u(); s.set_local(2)
+            s.get_global(0); s.const_i32(32); s.e(0x6a)
+            s.set_global(0)
+            s.get_global(0); s.const_i32(s.stack_top); s.e(0x4b)
+            s.trap_if(4)
+            s.get_local(2); s.const_i64(32); s.e(0x7c)
+            s.set_local(3)
+            s.get_local(0); s.const_i64(0); s.e(0x53)
+            s.extend_u(); s.set_local(5)
+            s.get_local(0); s.set_local(4)
+            s.get_local(5); s.wrap_i32()
+            s.e(0x04,0x40); s.depth+=1
+            s.const_i64(0); s.get_local(4); s.e(0x7d)
+            s.set_local(4)
+            s.e(0x0b); s.depth-=1
+            s.get_local(0); s.e(0x50)
+            s.e(0x04,0x40); s.depth+=1
+            s.get_local(3); s.const_i64(1); s.e(0x7d)
+            s.set_local(3)
+            s.get_local(3); s.wrap_i32()
+            s.const_i64(48); s.e(0x3c); s.memarg(0,0)
+            s.e(0x05)
+            s.e(0x02,0x40); s.depth+=1; brk=s.depth
+            s.e(0x03,0x40); s.depth+=1; top=s.depth
+            s.get_local(4); s.e(0x50)
+            s.e(0x0d); s.eu(s.depth-brk)
+            s.get_local(3); s.const_i64(1); s.e(0x7d)
+            s.set_local(3)
+            s.get_local(3); s.wrap_i32()
+            s.get_local(4); s.const_i64(10); s.e(0x82)
+            s.const_i64(48); s.e(0x7c)
+            s.e(0x3c); s.memarg(0,0)           # i64.store8
+            s.get_local(4); s.const_i64(10); s.e(0x80)
+            s.set_local(4)
+            s.e(0x0c); s.eu(s.depth-top)
+            s.e(0x0b); s.depth-=1
+            s.e(0x0b); s.depth-=1
+            s.get_local(5); s.wrap_i32()
+            s.e(0x04,0x40); s.depth+=1
+            s.get_local(3); s.const_i64(1); s.e(0x7d)
+            s.set_local(3)
+            s.get_local(3); s.wrap_i32()
+            s.const_i64(45); s.e(0x3c); s.memarg(0,0)
+            s.e(0x0b); s.depth-=1
+            s.e(0x0b); s.depth-=1
+            s.get_local(3)
+            s.get_local(2); s.const_i64(32); s.e(0x7c)
+            s.get_local(3); s.e(0x7d)
+            s.get_local(1)
+            s.call_idx(0)
+            s.get_local(2); s.wrap_i32(); s.set_global(0)
+            return (["i64","i64","i64","i64"],bytes(s.body))
+        if nm=="__arena_mark":
+            s._manual(idx,0)
+            s.get_global(1); s.extend_u()
+            s.const_i64(s.arena_base); s.e(0x7d)
+            return ([],bytes(s.body))
+        if nm=="__arena_reset":
+            s._manual(idx,1)
+            s.get_local(0); s.const_i64(0); s.e(0x53)
+            s.trap_if(3)
+            s.const_i64(s.arena_base); s.get_local(0); s.e(0x7c)
+            s.set_local(1)
+            s.get_local(1); s.get_global(1); s.extend_u()
+            s.e(0x55); s.trap_if(3)
+            s.get_local(1); s.wrap_i32(); s.set_global(1)
+            return (["i64"],bytes(s.body))
+        # __readfile
+        s._manual(idx,2)
+        s.get_local(0); s.get_local(1); s.call_idx(3)
+        s.set_local(2)
+        s.get_local(2); s.const_i64(0); s.e(0x57)
+        s.e(0x04,0x40); s.depth+=1
+        s.const_i64(0); s.const_i64(0); s.e(0x0f)
+        s.e(0x0b); s.depth-=1
+        s.get_local(2)
+        s.call_idx(s.helper_index["__alloc"]); s.set_local(3)
+        s.get_local(0); s.get_local(1)
+        s.get_local(3); s.get_local(2); s.call_idx(4)
+        s.set_local(4)
+        s.get_local(4); s.const_i64(0); s.e(0x57)
+        s.e(0x04,0x40); s.depth+=1
+        s.const_i64(0); s.const_i64(0); s.e(0x0f)
+        s.e(0x0b); s.depth-=1
+        s.get_local(3); s.get_local(4)
+        return (["i64","i64","i64"],bytes(s.body))
+
+
 # ---------------------------------------------------------------- driver
 LINK_RISCV="""ENTRY(_start)
 SECTIONS { . = 0x80000000;
@@ -5145,6 +6581,10 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
         if n>limit:
             raise Err(f"{f[2]} needs {n} argument registers; "
                       f"{target_name} subset allows {limit}",f[1])
+    if target_name=="wasm":
+        # wasm: no optimiser in either compiler (host optimises);
+        # returns .wasm bytes, not assembly text
+        return WasmGen(fns,lib=lib,arena_mib=arena_mib).generate()
     if opt: fns=optimise(fns)
     return Gen(fns,tgt,lines,opt=opt,lib=lib,
                arena_mib=arena_mib).generate()
@@ -5319,6 +6759,10 @@ def main(argv):
         print("tokc: --lib and --exe are mutually exclusive "
               "(--lib emits assembly for a host to link)",
               file=sys.stderr); return 2
+    if target=="wasm" and (exe or libs):
+        print("tokc: --target wasm emits a .wasm module; "
+              "--exe/--link do not apply (docs/WASM.md)",
+              file=sys.stderr); return 2
     if len(args)!=1 or target not in TARGETS:
         print(__doc__); return 2
     src_path=args[0]
@@ -5336,9 +6780,14 @@ def main(argv):
         print(f"tokc: {src_path}: internal error: {ex}",
               file=sys.stderr); return 1
     base=out or os.path.splitext(src_path)[0]
-    for ext in (".elf",".exe",".s"):
+    for ext in (".elf",".exe",".s",".wasm"):
         if base.endswith(ext):
             base=base[:-len(ext)]; break
+    if target=="wasm":
+        wasm_path=base+".wasm"
+        open(wasm_path,"wb").write(asm)
+        print(f"wrote {wasm_path} ({len(asm)} bytes, {target})")
+        return 0
     asm_path=base+".s"; open(asm_path,"w").write(asm)
     print(f"wrote {asm_path} ({len(asm)} bytes, {target})")
     if exe:

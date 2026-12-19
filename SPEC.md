@@ -28,6 +28,7 @@ kept as an alias; assembly-only is the default):
 | `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
 | `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `wasm` | Both compilers, **byte-identical modules**. WebAssembly binary (`.wasm`) with a small `env` host-import contract (print/exit/files/argv; WASI is a later stage, not faked) — see `docs/WASM.md`. No optimiser/dead-code elimination on this target; `--arena-mib` capped at 1024. **Proven in the sandbox** under Node and the tok-wasm JIT + interpreter fallback (`tests/run_wasm.py` 154/0: native vs Node vs tok-JIT vs fallback identical observables, py/tok byte parity; `tokc.tok` compiled to wasm recompiles itself byte-identically under Node). Known tok-JIT issue: `memory.grow` to ~1 MiB+ traps there (Node fine) — sieve/tokc.wasm under tok-JIT are blocked on that, direction-1 follow-up. | `python3 tokc.py examples/hello.tok --target wasm -o hello.wasm` then `node tests/wasm_host.js hello.wasm` |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
 an alias for it. Without either flag, only assembly (`.s`) is
@@ -56,7 +57,7 @@ Nothing is silently absent: §11 lists every gap.
 assembly fixpoint (stage-1 and stage-2 output hash equal; see
 README and `tests/run_selfhost.py`). The Tok compiler implements
 the same subset, checker and headline optimisations (§10), emits
-assembly for every target except `arm64-macos` — that codegen is
+assembly for every target except `arm64-macos`, and byte-identical `.wasm` for `wasm` (docs/WASM.md) — that codegen is
 `tokc.py`-only in this stage and `tokc.tok` does not emit arm64
 yet, so compiler parity does not cover it — and is assembly-only
 (no `--exe`/`--elf`; use clang+ld, lld-link for Windows,
@@ -645,7 +646,9 @@ as `_start` would.
 
 ## 10. Assembly mapping guarantees
 
-All targets, optimised or not (arm64 via `tokc.py` only):
+The `wasm` target is not assembly: both compilers emit byte-identical `.wasm` modules (value/memory/host mapping in `docs/WASM.md`), with no optimiser, no dead-code elimination and no tail calls in this stage; `--arena-mib` is capped at 1024 there. The guarantees below are the native assembly targets.
+
+All native targets, optimised or not (arm64 via `tokc.py` only):
 
 - Source lines appear as comments above the code they produced.
   Optimisations that remove code say so in a comment
@@ -762,7 +765,7 @@ the stack, §9), `arm64-macos` codegen in `tokc.tok`
 (`tokc.py`-only in this stage), variadic `extern fn` on
 `arm64-macos`, a run of the Windows/macOS targets on real
 hardware (cross-built only so far), string interpolation,
-C callbacks into Tok. The subset is multi-file (`use`, §6.2),
+C callbacks into Tok, WASI for the `wasm` target (hosts implement the `env` import contract in `docs/WASM.md` for now), a `.wat` dump, optimiser/dead-code elimination/tail calls on `wasm`. The subset is multi-file (`use`, §6.2),
 integer/bool/f64/slice/struct/enum/error-value — enough to
 write real programs and a compiler for itself (see
 `examples/` and `tokc.tok`), not yet enough to write a kernel.

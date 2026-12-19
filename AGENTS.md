@@ -4,12 +4,12 @@ Tok is a small systems language designed for an AI author: twin
 goals fewest tokens and fastest compiled code (evidence in
 `bench/`; clang -O2 still wins, say so), one way to do each
 thing, no undefined behaviour, effects
-in signatures, predictable source-annotated assembly. Six
+in signatures, predictable source-annotated assembly. Seven
 targets (matrix below); RISC-V (bare-metal in risky,
 Linux under the bundled emulator — QEMU/hardware owed) and
 x86-64 Linux proven by running, Windows/macOS x86-64 proven
 on GitHub runners (v0.2.0
-release smoke), macOS arm64 cross-built not executed. Self-hosting
+release smoke), macOS arm64 cross-built not executed; wasm proven under Node + tok-wasm JIT/fallback in the sandbox (docs/WASM.md). Self-hosting
 (except arm64, `tokc.py`-only). MIT.
 
 ## Targets
@@ -22,6 +22,7 @@ release smoke), macOS arm64 cross-built not executed. Self-hosting
 | `x86_64-windows` | Both compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
 | `x86_64-macos` | Both compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
 | `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); v0.2.0 arm64 tarball **cross-built on an Intel CI runner**, verified (file/lipo, ad-hoc signature, version) but **not executed** — no Apple Silicon proof yet. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `wasm` | Both compilers, **byte-identical modules**. WebAssembly binary (`.wasm`) with a small `env` host-import contract (print/exit/files/argv; WASI is a later stage, not faked) — see `docs/WASM.md`. No optimiser/dead-code elimination on this target; `--arena-mib` capped at 1024. **Proven in the sandbox** under Node and the tok-wasm JIT + interpreter fallback (`tests/run_wasm.py` 167/0: native vs Node vs tok-JIT vs fallback identical observables, py/tok byte parity, bench sieve + tokc.wasm self-compile under tok-JIT; `tokc.tok` compiled to wasm recompiles itself byte-identically under Node and tok-JIT). | `python3 tokc.py examples/hello.tok --target wasm -o hello.wasm` then `node tests/wasm_host.js hello.wasm` |
 
 `--exe` builds an executable (`--elf` alias); assembly-only needs
 no clang. Windows `.s` needs clang + lld-link (MSVC `ml64` does

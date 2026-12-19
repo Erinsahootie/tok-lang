@@ -1731,7 +1731,8 @@ fn check_program() !io {
     }
     limit := 16
     if fextern[f] == 0 {
-      if is_x86() { limit = 6 } else { limit = 8 }
+      if target == 5 { limit = 64 }
+      else if is_x86() { limit = 6 } else { limit = 8 }
     }
     if regs > limit {
       die(fline[f], "too many argument registers for this target")
@@ -6227,6 +6228,20 @@ fn wrap_export_arg(reg:[]u8, ty:i64) {
     }
   }
 }
+fn o_init_call() {
+  // Entry points must go through tok_init when exports
+  // exist: export wrappers auto-call it, and a direct
+  // __init_globals here would leave __tok_inited clear, so
+  // the first export call from C would re-run every global
+  // initialiser (arena exhausted on big pools).
+  if any_export {
+    o("  call ")
+    if is_macos() { oc('_') }
+    o("tok_init\n")
+  } else {
+    o("  call __init_globals\n")
+  }
+}
 fn gen_tok_init() {
   o("# tok_init: run global initialisers exactly once (idempotent; exports auto-call it)\n")
   if is_macos() { oc('_') }
@@ -6339,6 +6354,7 @@ fn gen_export(f:i64) {
 }
 
 fn gen_program() !io {
+  if target == 5 { gen_wasm_program(); ret }
   any_extern = false
   any_export = false
   for f in 0..nfns {
@@ -6476,6 +6492,2233 @@ fn gen_program() !io {
   }
 }
 
+// ------------------------------------------------------------- wasm
+// Tok -> WebAssembly backend (docs/WASM.md), mirror of WasmGen
+// in tokc.py: same algorithm, byte-identical modules. No
+// optimiser, no dead-code elimination. Values: i64/i32/u8/bool
+// in wasm i64 (canonical extension as native), f64 in wasm
+// f64, slice as (ptr,len) i64 pair, aggregate as i64 pointer
+// copied at value boundaries. Two passes: pass 1 interns
+// strings/float literals and measures scratch/shadow use
+// (emission suppressed), layout is computed, pass 2 emits.
+// Buffers: 0 current body, 1 all bodies, 2 section,
+// 3 section scratch, 4 static pool, 5 prologue.
+w_b0 := alloc(u8, 0)
+w_b1 := alloc(u8, 0)
+w_b2 := alloc(u8, 0)
+w_b3 := alloc(u8, 0)
+w_b4 := alloc(u8, 0)
+w_b5 := alloc(u8, 0)
+w_blen := alloc(i64, 0)
+w_bcap := alloc(i64, 0)
+w_emit_on := false
+w_intern_off := alloc(i64, 0)
+w_intern_len := alloc(i64, 0)
+w_nintern := 0
+w_fslot := alloc(i32, 0)
+w_float_off := alloc(i64, 0)
+w_float_len := alloc(i64, 0)
+w_nfloats := 0
+w_nimports := 0
+w_import_fn := alloc(i64, 0)
+w_extern_idx := alloc(i64, 0)
+w_fn_idx := alloc(i64, 0)
+w_wrap_idx := alloc(i64, 0)
+w_ndefined := 0
+w_def_kind := alloc(i64, 0)
+w_def_fn := alloc(i64, 0)
+w_main_idx := 0 - 1
+w_start_idx := 0 - 1
+w_tokinit_idx := 0
+w_helper_idx := alloc(i64, 0)
+w_sigpool := alloc(u8, 0)
+w_sigpool_len := 0
+w_sig_off := alloc(i64, 0)
+w_sig_len := alloc(i64, 0)
+w_sig_tmp := alloc(i64, 0)
+w_float_base := 0
+w_global_addr := alloc(i64, 0)
+w_stack_base := 0
+w_stack_top := 0
+w_arena_base := 0
+w_arena_end := 0
+w_body_off := alloc(i64, 0)
+w_body_len := alloc(i64, 0)
+w_loc_off := alloc(i64, 0)
+w_loc_len := alloc(i64, 0)
+w_locpool := alloc(u8, 0)
+w_locpool_len := 0
+w_frame := alloc(i64, 0)
+w_smax_i := alloc(i64, 0)
+w_smax_f := alloc(i64, 0)
+w_depth := 0
+w_loop_brk := alloc(i64, 0)
+w_loop_cont := alloc(i64, 0)
+w_loop_top := 0
+w_cur_def := 0
+w_nparams := 0
+w_ret_ty := 0
+w_frame_base := 0
+w_reserve_i := 24
+w_reserve_f := 8
+w_scratch_i_n := 0
+w_scratch_f_n := 0
+w_scratch_i_max := 0
+w_scratch_f_max := 0
+w_decl_locals := alloc(i64, 0)
+w_ndecl_locals := 0
+w_local_base := 0
+w_shadow_next := 0
+w_tmp_locals := alloc(i64, 0)
+
+fn w_buf(id:i64) -> []u8 {
+  if id == 0 { ret w_b0 }
+  if id == 1 { ret w_b1 }
+  if id == 2 { ret w_b2 }
+  if id == 3 { ret w_b3 }
+  if id == 4 { ret w_b4 }
+  ret w_b5
+}
+fn w_buf_set(id:i64, b:[]u8) {
+  if id == 0 { w_b0 = b }
+  else if id == 1 { w_b1 = b }
+  else if id == 2 { w_b2 = b }
+  else if id == 3 { w_b3 = b }
+  else if id == 4 { w_b4 = b }
+  else { w_b5 = b }
+}
+fn w_buf_init() {
+  w_bcap[0] = 65536
+  w_bcap[1] = 65536
+  w_bcap[2] = 65536
+  w_bcap[3] = 65536
+  w_bcap[4] = 16384
+  w_bcap[5] = 512
+}
+fn w_bensure(id:i64, n:i64) {
+  if w_blen[id] + n <= w_bcap[id] { ret }
+  cap := w_bcap[id]
+  for cap < w_blen[id] + n { cap *= 2 }
+  buf := alloc(u8, cap)
+  old := w_buf(id)
+  for i in 0..w_blen[id] { buf[i] = old[i] }
+  w_buf_set(id, buf)
+  w_bcap[id] = cap
+}
+fn w_bb(id:i64, c:i64) {
+  w_bensure(id, 1)
+  b := w_buf(id)
+  b[w_blen[id]] = u8(c)
+  w_blen[id] += 1
+}
+fn w_bbytes(id:i64, data:[]u8) {
+  w_bensure(id, len(data))
+  b := w_buf(id)
+  for i in 0..len(data) {
+    b[w_blen[id]] = data[i]
+    w_blen[id] += 1
+  }
+}
+fn w_buleb(id:i64, n:i64) {
+  for true {
+    byte := n & 127
+    n = n >> 7
+    if n != 0 { w_bb(id, byte | 128) }
+    else { w_bb(id, byte); ret }
+  }
+}
+fn w_bsleb(id:i64, n:i64) {
+  for true {
+    byte := n & 127
+    n = n >> 7
+    if (n == 0 && (byte & 64) == 0) ||
+       (n == 0 - 1 && (byte & 64) != 0) {
+      w_bb(id, byte)
+      ret
+    }
+    w_bb(id, byte | 128)
+  }
+}
+fn w_bname(id:i64, data:[]u8) {
+  w_buleb(id, len(data))
+  w_bbytes(id, data)
+}
+fn w_e(c:i64) {
+  if w_emit_on { w_bb(0, c) }
+}
+fn w_eu(n:i64) {
+  if w_emit_on { w_buleb(0, n) }
+}
+fn w_es(n:i64) {
+  if w_emit_on { w_bsleb(0, n) }
+}
+fn w_const_i64(v:i64) { w_e(0x42); w_es(v) }
+fn w_const_i32(v:i64) { w_e(0x41); w_es(v) }
+fn w_get_local(i:i64) { w_e(0x20); w_eu(i) }
+fn w_set_local(i:i64) { w_e(0x21); w_eu(i) }
+fn w_get_global(i:i64) { w_e(0x23); w_eu(i) }
+fn w_set_global(i:i64) { w_e(0x24); w_eu(i) }
+fn w_call_idx(i:i64) { w_e(0x10); w_eu(i) }
+fn w_drop() { w_e(0x1a) }
+fn w_wrap_i32() { w_e(0xa7) }
+fn w_extend_u() { w_e(0xad) }
+fn w_memarg(align:i64, off:i64) { w_eu(align); w_eu(off) }
+fn w_intern(data:[]u8) -> i64 !io {
+  for i in 0..w_nintern {
+    if w_intern_len[i] == len(data) {
+      same := true
+      b := w_buf(4)
+      for j in 0..len(data) {
+        if b[w_intern_off[i] + j] != data[j] { same = false }
+      }
+      if same { ret w_intern_off[i] }
+    }
+  }
+  if w_nintern >= 8192 { die(0, "too many wasm strings") }
+  off := w_blen[4]
+  if len(data) == 0 { w_bb(4, 0) }
+  else { w_bbytes(4, data) }
+  w_intern_off[w_nintern] = off
+  w_intern_len[w_nintern] = len(data)
+  w_nintern += 1
+  ret off
+}
+fn w_push_str(data:[]u8) !io {
+  off := w_intern(data)
+  w_const_i64(4096 + off)
+  w_const_i64(len(data))
+}
+fn w_push_temp(off:i64) {
+  w_get_local(w_frame_base)
+  if off != 0 { w_const_i64(off); w_e(0x7c) }
+}
+fn w_trap_if(code:i64) {
+  w_e(0x04); w_e(0x40); w_depth += 1
+  w_const_i64(code)
+  w_call_idx(w_helper_idx[1])
+  w_e(0x00)
+  w_e(0x0b); w_depth -= 1
+}
+fn w_wrap_ty(ty:i64) {
+  if ty == TY_U8 || ty == TY_BOOL {
+    if ty == TY_U8 { w_const_i64(255) }
+    else { w_const_i64(1) }
+    w_e(0x83)
+  } else if ty == TY_I32 {
+    w_const_i64(32); w_e(0x86)
+    w_const_i64(32); w_e(0x87)
+  }
+}
+fn w_vt(ty:i64) -> i64 {
+  if ty == TY_F64 { ret 0x7c }
+  ret 0x7e
+}
+fn w_sig_store(funcidx:i64, nparams:i64, nresults:i64) {
+  w_sig_off[funcidx] = w_sigpool_len
+  w_sigpool[w_sigpool_len] = u8(nparams)
+  w_sigpool_len += 1
+  for i in 0..nparams {
+    w_sigpool[w_sigpool_len] = u8(w_sig_tmp[i])
+    w_sigpool_len += 1
+  }
+  w_sigpool[w_sigpool_len] = u8(nresults)
+  w_sigpool_len += 1
+  for i in 0..nresults {
+    w_sigpool[w_sigpool_len] = u8(w_sig_tmp[nparams + i])
+    w_sigpool_len += 1
+  }
+  w_sig_len[funcidx] = w_sigpool_len - w_sig_off[funcidx]
+}
+fn w_sig_words(f:i64, at:i64) -> i64 {
+  n := at
+  for i in 0..fnparams[f] {
+    pt := pty[fparam0[f] + i]
+    if is_slice_ty(pt) {
+      w_sig_tmp[n] = 0x7e
+      w_sig_tmp[n + 1] = 0x7e
+      n += 2
+    } else {
+      w_sig_tmp[n] = w_vt(pt)
+      n += 1
+    }
+  }
+  ret n
+}
+fn w_runtime_name(i:i64) -> []u8 {
+  if i == 0 { ret "__tok_write" }
+  if i == 1 { ret "__tok_exit" }
+  if i == 2 { ret "__tok_f64_parse" }
+  if i == 3 { ret "__tok_file_size" }
+  if i == 4 { ret "__tok_read_file" }
+  if i == 5 { ret "__tok_write_file" }
+  if i == 6 { ret "__tok_nargs" }
+  if i == 7 { ret "__tok_arg_len" }
+  ret "__tok_arg_copy"
+}
+fn w_runtime_sig(i:i64) {
+  np := 0
+  nr := 0
+  if i == 0 { np = 3 }
+  else if i == 1 { np = 1 }
+  else if i == 2 { np = 2; nr = 1 }
+  else if i == 3 { np = 2; nr = 1 }
+  else if i == 4 { np = 4; nr = 1 }
+  else if i == 5 { np = 4; nr = 1 }
+  else if i == 6 { nr = 1 }
+  else if i == 7 { np = 1; nr = 1 }
+  else { np = 2 }
+  for j in 0..np { w_sig_tmp[j] = 0x7e }
+  if i == 2 { w_sig_tmp[np] = 0x7c }
+  else if nr > 0 { w_sig_tmp[np] = 0x7e }
+  w_sig_store(i, np, nr)
+}
+fn w_add_defined(kind:i64, f:i64) -> i64 {
+  pos := w_ndefined
+  w_def_kind[pos] = kind
+  w_def_fn[pos] = f
+  w_ndefined += 1
+  ret w_nimports + pos
+}
+fn w_index_functions() !io {
+  if arena_mib > 1024 {
+    die(0, "--arena-mib over 1024 does not fit wasm32 linear memory")
+  }
+  w_nimports = 9
+  for i in 0..9 {
+    w_import_fn[i] = 0 - 1
+    w_runtime_sig(i)
+  }
+  for f in 0..nfns {
+    w_extern_idx[f] = 0 - 1
+    w_fn_idx[f] = 0 - 1
+    w_wrap_idx[f] = 0 - 1
+  }
+  for f in 0..nfns {
+    if fextern[f] != 0 {
+      for i in 0..9 {
+        if src_eq(fname_off[f], fname_len[f],
+                  w_runtime_name(i)) {
+          die(fline[f],
+            "extern fn clashes with the wasm runtime import")
+        }
+      }
+      idx := w_nimports
+      w_nimports += 1
+      w_extern_idx[f] = idx
+      w_import_fn[idx] = f
+      np := w_sig_words(f, 0)
+      nr := 0
+      if fret[f] != TY_VOID {
+        w_sig_tmp[np] = w_vt(fret[f])
+        nr = 1
+      }
+      w_sig_store(idx, np, nr)
+    }
+    if fexport[f] != 0 {
+      if src_eq(fname_off[f], fname_len[f], "memory") ||
+         (!lib_mode &&
+          src_eq(fname_off[f], fname_len[f], "_start")) {
+        die(fline[f], "export fn clashes with a wasm module export")
+      }
+    }
+  }
+  w_ndefined = 0
+  init_idx := w_add_defined(0, 0 - 1)
+  w_sig_store(init_idx, 0, 0)
+  for f in 0..nfns {
+    if fextern[f] == 0 {
+      idx := w_add_defined(1, f)
+      w_fn_idx[f] = idx
+      at := 0
+      if is_agg_ty(fret[f]) {
+        w_sig_tmp[0] = 0x7e
+        at = 1
+      }
+      np := w_sig_words(f, at)
+      nr := 0
+      if !is_agg_ty(fret[f]) {
+        if is_slice_ty(fret[f]) {
+          w_sig_tmp[np] = 0x7e
+          w_sig_tmp[np + 1] = 0x7e
+          nr = 2
+        } else if fret[f] != TY_VOID {
+          w_sig_tmp[np] = w_vt(fret[f])
+          nr = 1
+        }
+      }
+      w_sig_store(idx, np, nr)
+    }
+  }
+  for f in 0..nfns {
+    if fexport[f] != 0 {
+      idx := w_add_defined(2, f)
+      w_wrap_idx[f] = idx
+      np := w_sig_words(f, 0)
+      nr := 0
+      if fret[f] != TY_VOID {
+        w_sig_tmp[np] = w_vt(fret[f])
+        nr = 1
+      }
+      w_sig_store(idx, np, nr)
+    }
+  }
+  if !lib_mode {
+    w_main_idx = w_add_defined(3, 0 - 1)
+    w_sig_tmp[0] = 0x7e
+    w_sig_store(w_main_idx, 0, 1)
+    w_start_idx = w_add_defined(4, 0 - 1)
+    w_sig_store(w_start_idx, 0, 0)
+  }
+  w_tokinit_idx = w_add_defined(5, 0 - 1)
+  w_sig_tmp[0] = 0x7e
+  w_sig_store(w_tokinit_idx, 0, 1)
+  // helpers: 0 alloc, 1 trap, 2 print_i64, 3 arena_mark,
+  // 4 arena_reset, 5 readfile
+  for h in 0..6 {
+    idx := w_add_defined(6, h)
+    w_helper_idx[h] = idx
+    np := 0
+    nr := 0
+    if h == 0 { np = 1; nr = 1 }
+    else if h == 1 { np = 1 }
+    else if h == 2 { np = 2 }
+    else if h == 3 { nr = 1 }
+    else if h == 4 { np = 1 }
+    else { np = 2; nr = 2 }
+    for j in 0..np { w_sig_tmp[j] = 0x7e }
+    for j in 0..nr { w_sig_tmp[np + j] = 0x7e }
+    w_sig_store(idx, np, nr)
+  }
+}
+fn w_layout() {
+  addr := 4096 + w_blen[4]
+  addr = (addr + 7) / 8 * 8
+  w_float_base = addr
+  addr += 8 * w_nfloats
+  addr = (addr + 7) / 8 * 8
+  for g in 0..nglobals {
+    addr = (addr + 7) / 8 * 8
+    w_global_addr[g] = addr
+    gsz := 16
+    if esize(gty[g]) > 16 {
+      gsz = (esize(gty[g]) + 7) / 8 * 8
+    }
+    addr += gsz
+  }
+  addr = (addr + 15) / 16 * 16
+  w_stack_base = addr
+  w_stack_top = addr + 131072
+  w_arena_base = w_stack_top
+  w_arena_end = w_arena_base + arena_mib * 1048576
+}
+fn w_begin_fn(defpos:i64, nparams:i64, ret_ty:i64) {
+  w_blen[0] = 0
+  w_depth = 0
+  w_loop_top = 0
+  w_cur_def = defpos
+  w_nparams = nparams
+  w_ret_ty = ret_ty
+  w_frame_base = nparams
+  if w_smax_i[defpos] == 0 && w_smax_f[defpos] == 0 &&
+     !w_emit_on {
+    w_reserve_i = 24
+    w_reserve_f = 8
+  } else {
+    w_reserve_i = w_smax_i[defpos]
+    w_reserve_f = w_smax_f[defpos]
+  }
+  w_scratch_i_n = 0
+  w_scratch_f_n = 0
+  w_scratch_i_max = 0
+  w_scratch_f_max = 0
+  w_ndecl_locals = 0
+  w_local_base = nparams + 1 + w_reserve_i + w_reserve_f
+  w_shadow_next = 0
+  ltop = 0
+  scope_depth = 0
+  push_scope()
+}
+fn w_restore_sp() {
+  if w_frame[w_cur_def] != 0 || !w_emit_on {
+    w_get_local(w_frame_base)
+    w_wrap_i32()
+    w_set_global(0)
+  }
+}
+fn w_store_body(defpos:i64, nlocals:i64) {
+  // locals valtype bytes are in w_tmp_locals[0..nlocals);
+  // body bytes are in buffer 0 (prologue already prepended
+  // by w_finish_fn, or manual body)
+  w_loc_off[defpos] = w_locpool_len
+  for i in 0..nlocals {
+    w_locpool[w_locpool_len] = u8(w_tmp_locals[i])
+    w_locpool_len += 1
+  }
+  w_loc_len[defpos] = nlocals
+  w_body_off[defpos] = w_blen[1]
+  if w_emit_on {
+    cur := w_buf(0)
+    w_bbytes(1, sub(cur, 0, w_blen[0]))
+  }
+  w_body_len[defpos] = w_blen[1] - w_body_off[defpos]
+}
+fn w_finish_fn() !io {
+  frame := (w_shadow_next + 15) / 16 * 16
+  if frame > 131072 {
+    die(0, "aggregate frame over the wasm shadow stack (128 KiB)")
+  }
+  w_frame[w_cur_def] = frame
+  w_smax_i[w_cur_def] = w_scratch_i_max
+  w_smax_f[w_cur_def] = w_scratch_f_max
+  // fallthrough
+  w_restore_sp()
+  if w_ret_ty != TY_VOID { w_e(0x00) }
+  if frame != 0 {
+    // prologue into buffer 5 by swapping it with buffer 0
+    saved_len := w_blen[0]
+    w_blen[5] = 0
+    tmpb := w_b0
+    w_b0 = w_b5
+    w_b5 = tmpb
+    tmpcap := w_bcap[0]
+    w_bcap[0] = w_bcap[5]
+    w_bcap[5] = tmpcap
+    w_blen[0] = 0
+    w_get_global(0); w_extend_u()
+    w_set_local(w_frame_base)
+    w_get_global(0); w_const_i32(frame); w_e(0x6a)
+    w_set_global(0)
+    w_get_global(0); w_const_i32(w_stack_top); w_e(0x4b)
+    w_trap_if(4)
+    pro_len := w_blen[0]
+    tmpb2 := w_b0
+    w_b0 = w_b5
+    w_b5 = tmpb2
+    tmpcap2 := w_bcap[0]
+    w_bcap[0] = w_bcap[5]
+    w_bcap[5] = tmpcap2
+    w_blen[5] = pro_len
+    // prepend: shift body in buffer 0 right by pro_len
+    if w_emit_on {
+      w_bensure(0, pro_len)
+      b := w_buf(0)
+      i := saved_len
+      for i > 0 {
+        i -= 1
+        b[i + pro_len] = b[i]
+      }
+      pro := w_buf(5)
+      for j in 0..pro_len { b[j] = pro[j] }
+    }
+    w_blen[0] = saved_len + pro_len
+  }
+  n := 0
+  w_tmp_locals[n] = 0x7e
+  n += 1
+  for i in 0..w_scratch_i_max {
+    w_tmp_locals[n] = 0x7e
+    n += 1
+  }
+  for i in 0..w_scratch_f_max {
+    w_tmp_locals[n] = 0x7c
+    n += 1
+  }
+  for i in 0..w_ndecl_locals {
+    w_tmp_locals[n] = w_decl_locals[i]
+    n += 1
+  }
+  w_store_body(w_cur_def, n)
+}
+fn w_manual(defpos:i64, nparams:i64) {
+  w_blen[0] = 0
+  w_depth = 0
+  w_loop_top = 0
+  w_cur_def = defpos
+  w_nparams = nparams
+  w_ret_ty = TY_VOID
+  w_frame_base = nparams
+  w_shadow_next = 0
+  w_scratch_i_n = 0
+  w_scratch_f_n = 0
+  ltop = 0
+  scope_depth = 0
+  push_scope()
+}
+fn w_scratch_i() -> i64 !io {
+  if w_scratch_i_n >= 24 {
+    die(0, "expression nested too deeply for wasm scratch locals")
+  }
+  i := w_nparams + 1 + w_scratch_i_n
+  w_scratch_i_n += 1
+  if w_scratch_i_n > w_scratch_i_max {
+    w_scratch_i_max = w_scratch_i_n
+  }
+  ret i
+}
+fn w_release_i(n:i64) { w_scratch_i_n -= n }
+fn w_scratch_f() -> i64 !io {
+  if w_scratch_f_n >= 8 {
+    die(0, "expression nested too deeply for wasm scratch locals")
+  }
+  i := w_nparams + 1 + w_reserve_i + w_scratch_f_n
+  w_scratch_f_n += 1
+  if w_scratch_f_n > w_scratch_f_max {
+    w_scratch_f_max = w_scratch_f_n
+  }
+  ret i
+}
+fn w_release_f(n:i64) { w_scratch_f_n -= n }
+fn w_alloc_local(ty:i64) -> i64 {
+  i := w_local_base + w_ndecl_locals
+  if is_slice_ty(ty) {
+    w_decl_locals[w_ndecl_locals] = 0x7e
+    w_decl_locals[w_ndecl_locals + 1] = 0x7e
+    w_ndecl_locals += 2
+  } else if ty == TY_F64 {
+    w_decl_locals[w_ndecl_locals] = 0x7c
+    w_ndecl_locals += 1
+  } else {
+    w_decl_locals[w_ndecl_locals] = 0x7e
+    w_ndecl_locals += 1
+  }
+  ret i
+}
+fn w_shadow_alloc(size:i64) -> i64 {
+  off := w_shadow_next
+  w_shadow_next += (size + 7) / 8 * 8
+  ret off
+}
+fn w_load_at(ty:i64, off:i64) !io {
+  if is_agg_ty(ty) {
+    if off != 0 { w_const_i64(off); w_e(0x7c) }
+    ret
+  }
+  if is_slice_ty(ty) {
+    a := w_scratch_i()
+    w_set_local(a)
+    w_get_local(a)
+    if off != 0 { w_const_i64(off); w_e(0x7c) }
+    w_wrap_i32(); w_e(0x29); w_memarg(3, 0)
+    w_get_local(a)
+    if off != 0 { w_const_i64(off); w_e(0x7c) }
+    w_wrap_i32(); w_e(0x29); w_memarg(3, 8)
+    w_release_i(1)
+    ret
+  }
+  w_wrap_i32()
+  if ty == TY_F64 { w_e(0x2b); w_memarg(3, off) }
+  else if ty == TY_I32 { w_e(0x34); w_memarg(2, off) }
+  else if ty == TY_U8 || ty == TY_BOOL {
+    w_e(0x31); w_memarg(0, off)
+  } else { w_e(0x29); w_memarg(3, off) }
+}
+fn w_copy_mem(dst:i64, src:i64, size:i64) {
+  w_get_local(dst); w_wrap_i32()
+  w_get_local(src); w_wrap_i32()
+  w_const_i32(size)
+  w_e(0xfc); w_e(0x0a); w_e(0x00); w_e(0x00)
+}
+fn w_zero_temp(off:i64, size:i64) {
+  w_push_temp(off); w_wrap_i32()
+  w_const_i32(0); w_const_i32(size)
+  w_e(0xfc); w_e(0x0b); w_e(0x00)
+}
+fn w_store_at_addr(addr:i64, ty:i64) !io {
+  if is_agg_ty(ty) {
+    src := w_scratch_i()
+    w_set_local(src)
+    w_copy_mem(addr, src, esize(ty))
+    w_release_i(1)
+    ret
+  }
+  if is_slice_ty(ty) {
+    ln := w_scratch_i()
+    pt := w_scratch_i()
+    w_set_local(ln); w_set_local(pt)
+    w_get_local(addr); w_wrap_i32()
+    w_get_local(pt); w_e(0x37); w_memarg(3, 0)
+    w_get_local(addr); w_wrap_i32()
+    w_get_local(ln); w_e(0x37); w_memarg(3, 8)
+    w_release_i(2)
+    ret
+  }
+  if ty == TY_F64 {
+    v := w_scratch_f()
+    w_set_local(v)
+    w_get_local(addr); w_wrap_i32()
+    w_get_local(v); w_e(0x39); w_memarg(3, 0)
+    w_release_f(1)
+    ret
+  }
+  v := w_scratch_i()
+  w_set_local(v)
+  w_get_local(addr); w_wrap_i32()
+  w_get_local(v)
+  if ty == TY_I32 { w_e(0x3e); w_memarg(2, 0) }
+  else if ty == TY_U8 || ty == TY_BOOL {
+    w_e(0x3c); w_memarg(0, 0)
+  } else { w_e(0x37); w_memarg(3, 0) }
+  w_release_i(1)
+}
+fn w_store_local_value(idx:i64, ty:i64) !io {
+  if is_agg_ty(ty) {
+    src := w_scratch_i()
+    w_set_local(src)
+    w_copy_mem(idx, src, esize(ty))
+    w_release_i(1)
+    ret
+  }
+  if is_slice_ty(ty) {
+    w_set_local(idx + 1)
+    w_set_local(idx)
+    ret
+  }
+  w_set_local(idx)
+}
+fn w_load_local_value(idx:i64, ty:i64) {
+  if is_slice_ty(ty) {
+    w_get_local(idx)
+    w_get_local(idx + 1)
+  } else {
+    w_get_local(idx)
+  }
+}
+fn w_store_global_value(g:i64, ty:i64) !io {
+  addr := w_global_addr[g]
+  if is_agg_ty(ty) {
+    src := w_scratch_i()
+    w_set_local(src)
+    a := w_scratch_i()
+    w_const_i64(addr); w_set_local(a)
+    w_copy_mem(a, src, esize(ty))
+    w_release_i(2)
+    ret
+  }
+  if is_slice_ty(ty) {
+    ln := w_scratch_i()
+    pt := w_scratch_i()
+    w_set_local(ln); w_set_local(pt)
+    w_const_i32(addr); w_get_local(pt)
+    w_e(0x37); w_memarg(3, 0)
+    w_const_i32(addr + 8); w_get_local(ln)
+    w_e(0x37); w_memarg(3, 0)
+    w_release_i(2)
+    ret
+  }
+  if ty == TY_F64 {
+    v := w_scratch_f()
+    w_set_local(v)
+    w_const_i32(addr); w_get_local(v)
+    w_e(0x39); w_memarg(3, 0)
+    w_release_f(1)
+    ret
+  }
+  v := w_scratch_i()
+  w_set_local(v)
+  w_const_i32(addr); w_get_local(v)
+  if ty == TY_I32 { w_e(0x3e); w_memarg(2, 0) }
+  else if ty == TY_U8 || ty == TY_BOOL {
+    w_e(0x3c); w_memarg(0, 0)
+  } else { w_e(0x37); w_memarg(3, 0) }
+  w_release_i(1)
+}
+fn w_load_global_value(g:i64, ty:i64) {
+  addr := w_global_addr[g]
+  if is_agg_ty(ty) { w_const_i64(addr); ret }
+  if is_slice_ty(ty) {
+    w_const_i32(addr); w_e(0x29); w_memarg(3, 0)
+    w_const_i32(addr + 8); w_e(0x29); w_memarg(3, 0)
+    ret
+  }
+  w_const_i32(addr)
+  if ty == TY_F64 { w_e(0x2b); w_memarg(3, 0) }
+  else if ty == TY_I32 { w_e(0x34); w_memarg(2, 0) }
+  else if ty == TY_U8 || ty == TY_BOOL {
+    w_e(0x31); w_memarg(0, 0)
+  } else { w_e(0x29); w_memarg(3, 0) }
+}
+fn w_store_temp_const(off:i64, delta:i64, val:i64) {
+  w_push_temp(off + delta); w_wrap_i32()
+  w_const_i64(val); w_e(0x37); w_memarg(3, 0)
+}
+fn w_binop(op:i64, ty:i64) !io {
+  if ty == TY_F64 {
+    if op == sym('+') { w_e(0xa0) }
+    else if op == sym('-') { w_e(0xa1) }
+    else if op == sym('*') { w_e(0xa2) }
+    else if op == sym('/') { w_e(0xa3) }
+    else if op == TK_EQ { w_e(0x61); w_extend_u() }
+    else if op == TK_NE { w_e(0x62); w_extend_u() }
+    else if op == sym('<') { w_e(0x63); w_extend_u() }
+    else if op == sym('>') { w_e(0x64); w_extend_u() }
+    else if op == TK_LE { w_e(0x65); w_extend_u() }
+    else if op == TK_GE { w_e(0x66); w_extend_u() }
+    ret
+  }
+  if op == sym('/') || op == sym('%') {
+    lhs := w_scratch_i()
+    rhs := w_scratch_i()
+    w_set_local(rhs); w_set_local(lhs)
+    w_get_local(rhs); w_e(0x50)
+    w_trap_if(1)
+    w_get_local(lhs)
+    w_const_i64(0 - 9223372036854775807 - 1)
+    w_e(0x51)
+    w_get_local(rhs); w_const_i64(0 - 1); w_e(0x51)
+    w_e(0x71)
+    w_e(0x04); w_e(0x7e); w_depth += 1
+    if op == sym('/') { w_get_local(lhs) }
+    else { w_const_i64(0) }
+    w_e(0x05)
+    w_get_local(lhs); w_get_local(rhs)
+    if op == sym('/') { w_e(0x7f) } else { w_e(0x81) }
+    w_e(0x0b); w_depth -= 1
+    w_release_i(2)
+    w_wrap_ty(ty)
+    ret
+  }
+  if op == sym('+') { w_e(0x7c); w_wrap_ty(ty) }
+  else if op == sym('-') { w_e(0x7d); w_wrap_ty(ty) }
+  else if op == sym('*') { w_e(0x7e); w_wrap_ty(ty) }
+  else if op == sym('&') { w_e(0x83) }
+  else if op == sym('|') { w_e(0x84) }
+  else if op == sym('^') { w_e(0x85) }
+  else if op == TK_SHL { w_e(0x86) }
+  else if op == TK_SHR { w_e(0x87) }
+  else if op == TK_EQ { w_e(0x51); w_extend_u() }
+  else if op == TK_NE { w_e(0x52); w_extend_u() }
+  else if op == sym('<') { w_e(0x53); w_extend_u() }
+  else if op == sym('>') { w_e(0x55); w_extend_u() }
+  else if op == TK_LE { w_e(0x57); w_extend_u() }
+  else if op == TK_GE { w_e(0x59); w_extend_u() }
+}
+fn w_block(blk:i64) !io {
+  push_scope()
+  st := nchild[blk]
+  for st >= 0 {
+    w_stmt(st)
+    st = nnext[st]
+  }
+  pop_scope()
+}
+fn w_drop_value(ty:i64) {
+  if ty == TY_VOID { ret }
+  w_drop()
+  if is_slice_ty(ty) { w_drop() }
+}
+fn w_compound_op(op:i64) -> i64 {
+  if op == TK_PLUSEQ { ret sym('+') }
+  if op == TK_MINUSEQ { ret sym('-') }
+  if op == TK_MULEQ { ret sym('*') }
+  if op == TK_ANDEQ { ret sym('&') }
+  if op == TK_OREQ { ret sym('|') }
+  if op == TK_XOREQ { ret sym('^') }
+  if op == TK_SHLEQ { ret TK_SHL }
+  ret TK_SHR
+}
+fn w_stmt(st:i64) !io {
+  tag := ntag[st]
+  if tag == ND_DECL {
+    ty := nty[st]
+    w_expr(nchild[st], ty)
+    idx := w_alloc_local(ty)
+    if is_agg_ty(ty) {
+      off := w_shadow_alloc(esize(ty))
+      src := w_scratch_i()
+      w_set_local(src)
+      w_push_temp(off); w_set_local(idx)
+      w_copy_mem(idx, src, esize(ty))
+      w_release_i(1)
+    } else {
+      w_store_local_value(idx, ty)
+    }
+    push_local(noff[st], nnlen[st], ty, idx)
+    ret
+  }
+  if tag == ND_ASSIGN {
+    tgt := nchild[st]
+    val := nnext[tgt]
+    op := na[st]
+    ty := nty[tgt]
+    if ntag[tgt] == ND_VAR {
+      li := find_local(noff[tgt], nnlen[tgt])
+      gi := 0 - 1
+      if li < 0 { gi = find_global(noff[tgt], nnlen[tgt]) }
+      if op == sym('=') {
+        w_expr(val, ty)
+        if li >= 0 { w_store_local_value(lslot[li], ty) }
+        else { w_store_global_value(gi, ty) }
+      } else if ty == TY_F64 {
+        old := w_scratch_f()
+        if li >= 0 { w_load_local_value(lslot[li], ty) }
+        else { w_load_global_value(gi, ty) }
+        w_set_local(old)
+        w_expr(val, ty)
+        rhs := w_scratch_f()
+        w_set_local(rhs)
+        w_get_local(old); w_get_local(rhs)
+        w_binop(w_compound_op(op), ty)
+        w_release_f(2)
+        if li >= 0 { w_store_local_value(lslot[li], ty) }
+        else { w_store_global_value(gi, ty) }
+      } else {
+        old := w_scratch_i()
+        if li >= 0 { w_load_local_value(lslot[li], ty) }
+        else { w_load_global_value(gi, ty) }
+        w_set_local(old)
+        w_expr(val, ty)
+        rhs := w_scratch_i()
+        w_set_local(rhs)
+        w_get_local(old); w_get_local(rhs)
+        w_binop(w_compound_op(op), ty)
+        w_release_i(2)
+        if li >= 0 { w_store_local_value(lslot[li], ty) }
+        else { w_store_global_value(gi, ty) }
+      }
+      ret
+    }
+    addr := w_scratch_i()
+    if ntag[tgt] == ND_FIELD { w_field_addr(tgt) }
+    else { w_index_addr(tgt) }
+    w_set_local(addr)
+    if op == sym('=') {
+      w_expr(val, ty)
+      w_store_at_addr(addr, ty)
+    } else if ty == TY_F64 {
+      old := w_scratch_f()
+      w_get_local(addr); w_load_at(ty, 0)
+      w_set_local(old)
+      w_expr(val, ty)
+      rhs := w_scratch_f()
+      w_set_local(rhs)
+      w_get_local(old); w_get_local(rhs)
+      w_binop(w_compound_op(op), ty)
+      w_release_f(2)
+      w_store_at_addr(addr, ty)
+    } else {
+      old := w_scratch_i()
+      w_get_local(addr); w_load_at(ty, 0)
+      w_set_local(old)
+      w_expr(val, ty)
+      rhs := w_scratch_i()
+      w_set_local(rhs)
+      w_get_local(old); w_get_local(rhs)
+      w_binop(w_compound_op(op), ty)
+      w_release_i(2)
+      w_store_at_addr(addr, ty)
+    }
+    w_release_i(1)
+    ret
+  }
+  if tag == ND_RET {
+    if nchild[st] >= 0 {
+      w_expr(nchild[st], w_ret_ty)
+      if is_agg_ty(w_ret_ty) {
+        src := w_scratch_i()
+        w_set_local(src)
+        w_copy_mem(0, src, esize(w_ret_ty))
+        w_release_i(1)
+      }
+    }
+    w_restore_sp()
+    w_e(0x0f)
+    ret
+  }
+  if tag == ND_EXPR {
+    e := nchild[st]
+    if ntag[e] == ND_MATCH {
+      w_gen_match(e, true)
+    } else {
+      w_expr(e, 0 - 1)
+      w_drop_value(nty[e])
+    }
+    ret
+  }
+  if tag == ND_IF {
+    cond := nchild[st]
+    w_expr(cond, 0 - 1)
+    w_wrap_i32()
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_block(nnext[cond])
+    w_e(0x05)
+    w_block(nnext[nnext[cond]])
+    w_e(0x0b); w_depth -= 1
+    ret
+  }
+  if tag == ND_FORCOND {
+    cond := nchild[st]
+    w_e(0x02); w_e(0x40); w_depth += 1
+    brk := w_depth
+    w_e(0x03); w_e(0x40); w_depth += 1
+    top := w_depth
+    w_expr(cond, 0 - 1)
+    w_wrap_i32(); w_e(0x45)
+    w_e(0x0d); w_eu(w_depth - brk)
+    w_e(0x02); w_e(0x40); w_depth += 1
+    cont := w_depth
+    w_loop_brk[w_loop_top] = brk
+    w_loop_cont[w_loop_top] = cont
+    w_loop_top += 1
+    w_block(nnext[cond])
+    w_loop_top -= 1
+    w_e(0x0b); w_depth -= 1
+    w_e(0x0c); w_eu(w_depth - top)
+    w_e(0x0b); w_depth -= 1
+    w_e(0x0b); w_depth -= 1
+    ret
+  }
+  if tag == ND_FORRANGE {
+    lo := nchild[st]
+    hi := nnext[lo]
+    var := w_alloc_local(TY_I64)
+    hiv := w_alloc_local(TY_I64)
+    w_expr(lo, TY_I64); w_set_local(var)
+    w_expr(hi, TY_I64); w_set_local(hiv)
+    w_e(0x02); w_e(0x40); w_depth += 1
+    brk := w_depth
+    w_e(0x03); w_e(0x40); w_depth += 1
+    top := w_depth
+    w_get_local(var); w_get_local(hiv); w_e(0x59)
+    w_e(0x0d); w_eu(w_depth - brk)
+    w_e(0x02); w_e(0x40); w_depth += 1
+    cont := w_depth
+    push_scope()
+    push_local(noff[st], nnlen[st], TY_I64, var)
+    w_loop_brk[w_loop_top] = brk
+    w_loop_cont[w_loop_top] = cont
+    w_loop_top += 1
+    s2 := nchild[nnext[hi]]
+    for s2 >= 0 {
+      w_stmt(s2)
+      s2 = nnext[s2]
+    }
+    w_loop_top -= 1
+    pop_scope()
+    w_e(0x0b); w_depth -= 1
+    w_get_local(var); w_const_i64(1); w_e(0x7c)
+    w_set_local(var)
+    w_e(0x0c); w_eu(w_depth - top)
+    w_e(0x0b); w_depth -= 1
+    w_e(0x0b); w_depth -= 1
+    ret
+  }
+  if tag == ND_FORSLICE {
+    xs := nchild[st]
+    et := nty[xs] - 100
+    pt := w_alloc_local(TY_I64)
+    ln := w_alloc_local(TY_I64)
+    ix := w_alloc_local(TY_I64)
+    el := w_alloc_local(et)
+    el_off := 0 - 1
+    if is_agg_ty(et) { el_off = w_shadow_alloc(esize(et)) }
+    w_expr(xs, 0 - 1)
+    w_set_local(ln); w_set_local(pt)
+    w_const_i64(0); w_set_local(ix)
+    if el_off >= 0 {
+      w_push_temp(el_off); w_set_local(el)
+    }
+    w_e(0x02); w_e(0x40); w_depth += 1
+    brk := w_depth
+    w_e(0x03); w_e(0x40); w_depth += 1
+    top := w_depth
+    w_get_local(ix); w_get_local(ln); w_e(0x59)
+    w_e(0x0d); w_eu(w_depth - brk)
+    w_get_local(pt); w_get_local(ix)
+    w_const_i64(esize(et)); w_e(0x7e); w_e(0x7c)
+    w_load_at(et, 0)
+    w_store_local_value(el, et)
+    w_e(0x02); w_e(0x40); w_depth += 1
+    cont := w_depth
+    push_scope()
+    push_local(noff[st], nnlen[st], et, el)
+    w_loop_brk[w_loop_top] = brk
+    w_loop_cont[w_loop_top] = cont
+    w_loop_top += 1
+    s2 := nchild[nnext[xs]]
+    for s2 >= 0 {
+      w_stmt(s2)
+      s2 = nnext[s2]
+    }
+    w_loop_top -= 1
+    pop_scope()
+    w_e(0x0b); w_depth -= 1
+    w_get_local(ix); w_const_i64(1); w_e(0x7c)
+    w_set_local(ix)
+    w_e(0x0c); w_eu(w_depth - top)
+    w_e(0x0b); w_depth -= 1
+    w_e(0x0b); w_depth -= 1
+    ret
+  }
+  if tag == ND_BREAK {
+    w_e(0x0c)
+    w_eu(w_depth - w_loop_brk[w_loop_top - 1])
+    ret
+  }
+  if tag == ND_CONT {
+    w_e(0x0c)
+    w_eu(w_depth - w_loop_cont[w_loop_top - 1])
+    ret
+  }
+  die(nline[st], "internal: bad statement (wasm)")
+}
+fn w_field_addr(e:i64) !io {
+  base := nchild[e]
+  w_expr(base, 0 - 1)
+  off := moff[ne[e]]
+  if off != 0 { w_const_i64(off); w_e(0x7c) }
+}
+fn w_index_addr(e:i64) !io {
+  base := nchild[e]
+  et := nty[base] - 100
+  pt := w_scratch_i()
+  ln := w_scratch_i()
+  ix := w_scratch_i()
+  w_expr(base, 0 - 1)
+  w_set_local(ln); w_set_local(pt)
+  w_expr(nnext[base], TY_I64)
+  w_set_local(ix)
+  w_get_local(ix); w_get_local(ln); w_e(0x5a)
+  w_trap_if(0)
+  w_get_local(pt); w_get_local(ix)
+  w_const_i64(esize(et)); w_e(0x7e); w_e(0x7c)
+  w_release_i(3)
+}
+fn w_gen_match(e:i64, statement:bool) !io {
+  scrut := nchild[e]
+  st := nty[scrut]
+  result_ty := TY_VOID
+  if !statement { result_ty = nty[e] }
+  result_local := 0 - 1
+  result_off := 0 - 1
+  if !statement {
+    if is_agg_ty(result_ty) {
+      result_off = w_shadow_alloc(esize(result_ty))
+    } else {
+      result_local = w_alloc_local(result_ty)
+    }
+  }
+  tmp := w_scratch_i()
+  w_expr(scrut, 0 - 1)
+  w_set_local(tmp)
+  w_e(0x02); w_e(0x40); w_depth += 1
+  end := w_depth
+  arm := nnext[scrut]
+  for arm >= 0 {
+    pty := 0 - 1
+    if nnlen[arm] != 0 {
+      if is_result_ty(st) {
+        tagv := ne[arm]
+        pty = nd[arm]
+        w_get_local(tmp); w_wrap_i32()
+        w_e(0x29); w_memarg(3, 0)
+        w_const_i64(tagv); w_e(0x51)
+        w_e(0x04); w_e(0x40); w_depth += 1
+      } else {
+        m := ne[arm]
+        pty = mty[m]
+        w_get_local(tmp); w_wrap_i32()
+        w_e(0x29); w_memarg(3, 0)
+        w_const_i64(mtag[m]); w_e(0x51)
+        w_e(0x04); w_e(0x40); w_depth += 1
+      }
+    }
+    push_scope()
+    if nb[arm] > 0 {
+      idx := w_alloc_local(pty)
+      if is_agg_ty(pty) {
+        off := w_shadow_alloc(esize(pty))
+        w_get_local(tmp); w_load_at(pty, 8)
+        src := w_scratch_i()
+        w_set_local(src)
+        w_push_temp(off); w_set_local(idx)
+        w_copy_mem(idx, src, esize(pty))
+        w_release_i(1)
+      } else {
+        w_get_local(tmp); w_load_at(pty, 8)
+        w_store_local_value(idx, pty)
+      }
+      push_local(na[arm], nb[arm], pty, idx)
+    }
+    body := nchild[arm]
+    if nc[arm] != 0 {
+      w_block(body)
+    } else if statement {
+      w_expr(body, 0 - 1)
+      w_drop_value(nty[body])
+    } else {
+      w_expr(body, result_ty)
+      if is_agg_ty(result_ty) {
+        src := w_scratch_i()
+        w_set_local(src)
+        a := w_scratch_i()
+        w_push_temp(result_off); w_set_local(a)
+        w_copy_mem(a, src, esize(result_ty))
+        w_release_i(2)
+      } else {
+        w_store_local_value(result_local, result_ty)
+      }
+    }
+    pop_scope()
+    w_e(0x0c); w_eu(w_depth - end)
+    if nnlen[arm] != 0 {
+      w_e(0x0b); w_depth -= 1
+    }
+    arm = nnext[arm]
+  }
+  w_e(0x00)
+  w_e(0x0b); w_depth -= 1
+  w_release_i(1)
+  if !statement {
+    if is_agg_ty(result_ty) {
+      w_push_temp(result_off)
+    } else {
+      w_load_local_value(result_local, result_ty)
+    }
+  }
+}
+fn w_float_int_text(off:i64, n:i64) -> bool {
+  if n > 2 && src[off] == '0' && src[off + 1] == 'x' {
+    ret true
+  }
+  for i in 0..n {
+    c := src[off + i]
+    if c == '.' || c == 'e' || c == 'E' { ret false }
+  }
+  ret true
+}
+fn w_parse_int_text(off:i64, n:i64) -> i64 {
+  v := 0
+  if n > 2 && src[off] == '0' && src[off + 1] == 'x' {
+    for i in 2..n {
+      c := src[off + i]
+      if c == '_' { continue }
+      v = v * 16
+      if is_digit(c) { v += i64(c - '0') }
+      else if c >= 'a' && c <= 'f' { v += i64(c - 'a') + 10 }
+      else if c >= 'A' && c <= 'F' { v += i64(c - 'A') + 10 }
+    }
+    ret v
+  }
+  for i in 0..n {
+    c := src[off + i]
+    if c != '_' { v = v * 10 + i64(c - '0') }
+  }
+  ret v
+}
+fn w_expr(e:i64, want:i64) !io {
+  tag := ntag[e]
+  if tag == ND_INT {
+    w_const_i64(nval[e])
+    if want == TY_F64 { w_e(0xb9) }
+    ret
+  }
+  if tag == ND_FLOAT {
+    if w_float_int_text(noff[e], nnlen[e]) {
+      // int literal adapted to f64 context by the checker
+      w_const_i64(w_parse_int_text(noff[e], nnlen[e]))
+      w_e(0xb9)
+      if na[e] != 0 { w_e(0x9a) }
+      ret
+    }
+    if w_fslot[e] == 0 {
+      w_fslot[e] = i32(w_nfloats + 1)
+      w_float_off[w_nfloats] = noff[e]
+      w_float_len[w_nfloats] = nnlen[e]
+      w_nfloats += 1
+    }
+    slot := i64(w_fslot[e]) - 1
+    w_const_i32(w_float_base + slot * 8)
+    w_e(0x2b); w_memarg(3, 0)
+    ret
+  }
+  if tag == ND_CHAR { w_const_i64(nval[e]); ret }
+  if tag == ND_BOOL { w_const_i64(nval[e]); ret }
+  if tag == ND_STR {
+    w_push_str(sub(pool, noff[e], noff[e] + nnlen[e]))
+    ret
+  }
+  if tag == ND_VAR {
+    li := find_local(noff[e], nnlen[e])
+    if li >= 0 {
+      w_load_local_value(lslot[li], lty[li])
+    } else {
+      gi := find_global(noff[e], nnlen[e])
+      w_load_global_value(gi, gty[gi])
+    }
+    ret
+  }
+  if tag == ND_ARRAY {
+    et := nty[e] - 100
+    n := arg_count(e)
+    pt := w_scratch_i()
+    w_const_i64(n * esize(et))
+    w_call_idx(w_helper_idx[0])
+    w_set_local(pt)
+    a := nchild[e]
+    i := 0
+    for a >= 0 {
+      addr := w_scratch_i()
+      w_get_local(pt)
+      if i * esize(et) != 0 {
+        w_const_i64(i * esize(et)); w_e(0x7c)
+      }
+      w_set_local(addr)
+      w_expr(a, et)
+      w_store_at_addr(addr, et)
+      w_release_i(1)
+      a = nnext[a]
+      i += 1
+    }
+    w_get_local(pt); w_const_i64(n)
+    w_release_i(1)
+    ret
+  }
+  if tag == ND_FIELD {
+    base := nchild[e]
+    if ntag[base] == ND_VAR {
+      ti := find_type(noff[base], nnlen[base])
+      li := find_local(noff[base], nnlen[base])
+      gi := find_global(noff[base], nnlen[base])
+      if ti >= 0 && li < 0 && gi < 0 {
+        // enum variant without payload
+        off := w_shadow_alloc(tsize[ti])
+        w_zero_temp(off, tsize[ti])
+        w_store_temp_const(off, 0, mtag[ne[e]])
+        w_push_temp(off)
+        ret
+      }
+    }
+    w_field_addr(e)
+    w_load_at(nty[e], 0)
+    ret
+  }
+  if tag == ND_DOTCALL {
+    ti := find_type(na[e], nb[e])
+    pty := mty[ne[e]]
+    off := w_shadow_alloc(tsize[ti])
+    w_zero_temp(off, tsize[ti])
+    w_store_temp_const(off, 0, mtag[ne[e]])
+    addr := w_scratch_i()
+    w_push_temp(off + 8); w_set_local(addr)
+    w_expr(nchild[e], pty)
+    w_store_at_addr(addr, pty)
+    w_release_i(1)
+    w_push_temp(off)
+    ret
+  }
+  if tag == ND_STRUCTLIT {
+    ti := find_type(noff[e], nnlen[e])
+    off := w_shadow_alloc(tsize[ti])
+    w_zero_temp(off, tsize[ti])
+    a := nchild[e]
+    for a >= 0 {
+      m := find_member(ti, fl_off[a], fl_len[a])
+      addr := w_scratch_i()
+      w_push_temp(off + moff[m]); w_set_local(addr)
+      w_expr(a, mty[m])
+      w_store_at_addr(addr, mty[m])
+      w_release_i(1)
+      a = nnext[a]
+    }
+    w_push_temp(off)
+    ret
+  }
+  if tag == ND_MATCH {
+    w_gen_match(e, false)
+    ret
+  }
+  if tag == ND_INDEX {
+    w_index_addr(e)
+    w_load_at(nty[e], 0)
+    ret
+  }
+  if tag == ND_UN {
+    op := na[e]
+    child := nchild[e]
+    if op == sym('-') {
+      ty := nty[e]
+      if ty == TY_F64 || want == TY_F64 {
+        w_expr(child, TY_F64)
+        w_e(0x9a)
+      } else {
+        w_const_i64(0)
+        w_expr(child, ty)
+        w_e(0x7d)
+        w_wrap_ty(ty)
+      }
+    } else if op == sym('~') {
+      w_expr(child, 0 - 1)
+      w_const_i64(0 - 1); w_e(0x85)
+    } else {
+      w_expr(child, 0 - 1)
+      w_e(0x50); w_extend_u()
+    }
+    ret
+  }
+  if tag == ND_BIN {
+    op := na[e]
+    left := nchild[e]
+    right := nnext[left]
+    if op == TK_AND || op == TK_OR {
+      w_expr(left, 0 - 1)
+      w_wrap_i32()
+      w_e(0x04); w_e(0x7e); w_depth += 1
+      if op == TK_AND {
+        w_expr(right, 0 - 1)
+        w_e(0x05); w_const_i64(0)
+      } else {
+        w_const_i64(1)
+        w_e(0x05); w_expr(right, 0 - 1)
+      }
+      w_e(0x0b); w_depth -= 1
+      ret
+    }
+    lt := nty[left]
+    rt := nty[right]
+    ty := lt
+    if lt == TY_INT { ty = rt }
+    if ty == TY_INT { ty = TY_I64 }
+    w_expr(left, ty)
+    w_expr(right, ty)
+    w_binop(op, ty)
+    ret
+  }
+  if tag == ND_TRY {
+    inner := nty[e]
+    tmp := w_scratch_i()
+    w_expr(nchild[e], 0 - 1)
+    w_set_local(tmp)
+    w_get_local(tmp); w_wrap_i32()
+    w_e(0x29); w_memarg(3, 0)
+    w_const_i64(0); w_e(0x52)
+    w_e(0x04); w_e(0x40); w_depth += 1
+    off := w_shadow_alloc(esize(w_ret_ty))
+    w_zero_temp(off, esize(w_ret_ty))
+    w_store_temp_const(off, 0, 1)
+    addr := w_scratch_i()
+    w_push_temp(off + 8); w_set_local(addr)
+    w_get_local(tmp); w_load_at(TY_I64, 8)
+    w_store_at_addr(addr, TY_I64)
+    w_release_i(1)
+    src := w_scratch_i()
+    w_push_temp(off); w_set_local(src)
+    w_copy_mem(0, src, esize(w_ret_ty))
+    w_release_i(1)
+    w_restore_sp(); w_e(0x0f)
+    w_e(0x0b); w_depth -= 1
+    w_get_local(tmp); w_load_at(inner, 8)
+    w_release_i(1)
+    ret
+  }
+  if tag == ND_CALL {
+    w_call_expr(e, want)
+    ret
+  }
+  die(nline[e], "internal: bad expression (wasm)")
+}
+fn w_call_expr(e:i64, want:i64) !io {
+  off := noff[e]
+  n := nnlen[e]
+  if src_eq(off, n, "ok") || src_eq(off, n, "err") {
+    want_ty := nty[e]
+    pty := nd[e]
+    off2 := w_shadow_alloc(esize(want_ty))
+    w_zero_temp(off2, esize(want_ty))
+    if src_eq(off, n, "ok") {
+      w_store_temp_const(off2, 0, 0)
+    } else {
+      w_store_temp_const(off2, 0, 1)
+    }
+    addr := w_scratch_i()
+    w_push_temp(off2 + 8); w_set_local(addr)
+    w_expr(arg_at(e, 0), pty)
+    w_store_at_addr(addr, pty)
+    w_release_i(1)
+    w_push_temp(off2)
+    ret
+  }
+  if src_eq(off, n, "f64") {
+    a := arg_at(e, 0)
+    if nty[a] == TY_F64 { w_expr(a, 0 - 1) }
+    else { w_expr(a, TY_I64); w_e(0xb9) }
+    ret
+  }
+  if src_eq(off, n, "i64") || src_eq(off, n, "i32") ||
+     src_eq(off, n, "u8") {
+    a := arg_at(e, 0)
+    if nty[a] == TY_F64 {
+      w_expr(a, 0 - 1)
+      w_e(0xfc); w_e(0x06)
+    } else {
+      w_expr(a, 0 - 1)
+    }
+    if src_eq(off, n, "i32") { w_wrap_ty(TY_I32) }
+    else if src_eq(off, n, "u8") { w_wrap_ty(TY_U8) }
+    else { w_wrap_ty(TY_I64) }
+    ret
+  }
+  if src_eq(off, n, "len") {
+    w_expr(arg_at(e, 0), 0 - 1)
+    ln := w_scratch_i()
+    w_set_local(ln); w_drop()
+    w_get_local(ln); w_release_i(1)
+    ret
+  }
+  if src_eq(off, n, "addr") {
+    a := arg_at(e, 0)
+    if ntag[a] == ND_FIELD { w_field_addr(a) }
+    else if ntag[a] == ND_INDEX { w_index_addr(a) }
+    else {
+      w_expr(a, 0 - 1)
+      if is_slice_ty(nty[a]) { w_drop() }
+    }
+    ret
+  }
+  if src_eq(off, n, "sub") {
+    et := nty[arg_at(e, 0)] - 100
+    pt := w_scratch_i()
+    ln := w_scratch_i()
+    lo := w_scratch_i()
+    hi := w_scratch_i()
+    w_expr(arg_at(e, 0), 0 - 1)
+    w_set_local(ln); w_set_local(pt)
+    w_expr(arg_at(e, 1), TY_I64); w_set_local(lo)
+    w_expr(arg_at(e, 2), TY_I64); w_set_local(hi)
+    w_get_local(lo); w_get_local(ln); w_e(0x56)
+    w_trap_if(0)
+    w_get_local(hi); w_get_local(ln); w_e(0x56)
+    w_trap_if(0)
+    w_get_local(hi); w_get_local(lo); w_e(0x54)
+    w_trap_if(0)
+    w_get_local(pt); w_get_local(lo)
+    w_const_i64(esize(et)); w_e(0x7e); w_e(0x7c)
+    w_get_local(hi); w_get_local(lo); w_e(0x7d)
+    w_release_i(4)
+    ret
+  }
+  if src_eq(off, n, "alloc") {
+    et := na[e]
+    nv := w_scratch_i()
+    w_expr(arg_at(e, 1), TY_I64); w_set_local(nv)
+    w_get_local(nv); w_const_i64(esize(et)); w_e(0x7e)
+    w_call_idx(w_helper_idx[0])
+    w_get_local(nv); w_release_i(1)
+    ret
+  }
+  if src_eq(off, n, "print") || src_eq(off, n, "eprint") {
+    err := 0
+    if src_eq(off, n, "eprint") { err = 1 }
+    a := arg_at(e, 0)
+    ty := nty[a]
+    if ty == 100 + TY_U8 {
+      w_expr(a, 0 - 1); w_const_i64(err); w_call_idx(0)
+    } else if ty == TY_BOOL {
+      v := w_scratch_i()
+      w_expr(a, 0 - 1); w_set_local(v)
+      w_get_local(v); w_wrap_i32()
+      w_e(0x04); w_e(0x40); w_depth += 1
+      w_push_str("true"); w_const_i64(err); w_call_idx(0)
+      w_e(0x05)
+      w_push_str("false"); w_const_i64(err); w_call_idx(0)
+      w_e(0x0b); w_depth -= 1
+      w_release_i(1)
+    } else if ty == TY_F64 {
+      w_expr(a, TY_F64)
+      fname := "__tok_print_f64"
+      if err == 1 { fname = "__tok_eprint_f64" }
+      f := find_fn_str(fname)
+      w_call_idx(w_fn_idx[f])
+    } else {
+      w_expr(a, 0 - 1); w_const_i64(err)
+      w_call_idx(w_helper_idx[2])
+    }
+    ret
+  }
+  if src_eq(off, n, "exit") {
+    w_expr(arg_at(e, 0), TY_I64)
+    w_call_idx(1)
+    w_e(0x00)
+    ret
+  }
+  if src_eq(off, n, "arena_mark") {
+    w_call_idx(w_helper_idx[3])
+    ret
+  }
+  if src_eq(off, n, "arena_reset") {
+    w_expr(arg_at(e, 0), TY_I64)
+    w_call_idx(w_helper_idx[4])
+    ret
+  }
+  if src_eq(off, n, "nargs") {
+    w_call_idx(6)
+    ret
+  }
+  if src_eq(off, n, "arg") {
+    nv := w_scratch_i()
+    ln := w_scratch_i()
+    dst := w_scratch_i()
+    w_expr(arg_at(e, 0), TY_I64); w_set_local(nv)
+    w_get_local(nv); w_call_idx(7); w_set_local(ln)
+    w_const_i64(0); w_set_local(dst)
+    w_get_local(ln); w_const_i64(0); w_e(0x55)
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_get_local(ln)
+    w_call_idx(w_helper_idx[0])
+    w_set_local(dst)
+    w_get_local(nv); w_get_local(dst); w_call_idx(8)
+    w_e(0x05)
+    w_const_i64(0); w_set_local(ln)
+    w_e(0x0b); w_depth -= 1
+    w_get_local(dst); w_get_local(ln)
+    w_release_i(3)
+    ret
+  }
+  if src_eq(off, n, "readfile") {
+    w_expr(arg_at(e, 0), 0 - 1)
+    w_call_idx(w_helper_idx[5])
+    ret
+  }
+  if src_eq(off, n, "tryreadfile") {
+    pt := w_scratch_i()
+    ln := w_scratch_i()
+    w_expr(arg_at(e, 0), 0 - 1)
+    w_call_idx(w_helper_idx[5])
+    w_set_local(ln); w_set_local(pt)
+    off2 := w_shadow_alloc(24)
+    w_zero_temp(off2, 24)
+    w_get_local(ln); w_e(0x50)
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_store_temp_const(off2, 0, 1)
+    w_store_temp_const(off2, 8, 1)
+    w_e(0x05)
+    w_store_temp_const(off2, 0, 0)
+    addr := w_scratch_i()
+    w_push_temp(off2 + 8); w_set_local(addr)
+    w_get_local(pt); w_store_at_addr(addr, TY_I64)
+    w_push_temp(off2 + 16); w_set_local(addr)
+    w_get_local(ln); w_store_at_addr(addr, TY_I64)
+    w_release_i(1)
+    w_e(0x0b); w_depth -= 1
+    w_push_temp(off2)
+    w_release_i(2)
+    ret
+  }
+  if src_eq(off, n, "writefile") {
+    w_expr(arg_at(e, 0), 0 - 1)
+    w_expr(arg_at(e, 1), 0 - 1)
+    w_call_idx(5)
+    w_wrap_ty(TY_BOOL)
+    ret
+  }
+  if src_eq(off, n, "trywritefile") {
+    w_expr(arg_at(e, 0), 0 - 1)
+    w_expr(arg_at(e, 1), 0 - 1)
+    w_call_idx(5)
+    res := w_scratch_i()
+    w_set_local(res)
+    off2 := w_shadow_alloc(16)
+    w_zero_temp(off2, 16)
+    w_get_local(res); w_e(0x50)
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_store_temp_const(off2, 0, 1)
+    w_e(0x05)
+    w_store_temp_const(off2, 0, 0)
+    w_e(0x0b); w_depth -= 1
+    w_store_temp_const(off2, 8, 1)
+    w_push_temp(off2)
+    w_release_i(1)
+    ret
+  }
+  f := na[e]
+  sret_off := 0 - 1
+  if fextern[f] == 0 && is_agg_ty(fret[f]) {
+    sret_off = w_shadow_alloc(esize(fret[f]))
+    w_push_temp(sret_off)
+  }
+  a := nchild[e]
+  for i in 0..fnparams[f] {
+    pt := pty[fparam0[f] + i]
+    w_expr(a, pt)
+    if is_agg_ty(pt) {
+      src := w_scratch_i()
+      w_set_local(src)
+      off2 := w_shadow_alloc(esize(pt))
+      a2 := w_scratch_i()
+      w_push_temp(off2); w_set_local(a2)
+      w_copy_mem(a2, src, esize(pt))
+      w_release_i(2)
+      w_push_temp(off2)
+    }
+    a = nnext[a]
+  }
+  if fextern[f] != 0 {
+    w_call_idx(w_extern_idx[f])
+    if fret[f] == TY_I32 || fret[f] == TY_U8 ||
+       fret[f] == TY_BOOL {
+      w_wrap_ty(fret[f])
+    }
+  } else {
+    w_call_idx(w_fn_idx[f])
+    if sret_off >= 0 { w_push_temp(sret_off) }
+  }
+}
+fn find_fn_str(name:[]u8) -> i64 {
+  for f in 0..nfns {
+    if src_eq(fname_off[f], fname_len[f], name) { ret f }
+  }
+  ret 0 - 1
+}
+fn w_gen_init(defpos:i64) !io {
+  w_begin_fn(defpos, 0, TY_VOID)
+  for g in 0..nglobals {
+    w_expr(ginit[g], gty[g])
+    w_store_global_value(g, gty[g])
+  }
+  w_finish_fn()
+}
+fn w_gen_fn(defpos:i64, f:i64) !io {
+  nparams := 0
+  if is_agg_ty(fret[f]) { nparams = 1 }
+  for i in 0..fnparams[f] {
+    if is_slice_ty(pty[fparam0[f] + i]) { nparams += 2 }
+    else { nparams += 1 }
+  }
+  w_begin_fn(defpos, nparams, fret[f])
+  idx := 0
+  if is_agg_ty(fret[f]) { idx = 1 }
+  for i in 0..fnparams[f] {
+    p := fparam0[f] + i
+    push_local(pname_off[p], pname_len[p], pty[p], idx)
+    if is_slice_ty(pty[p]) { idx += 2 }
+    else { idx += 1 }
+  }
+  w_block(fbody[f])
+  w_finish_fn()
+}
+fn w_gen_export(defpos:i64, f:i64) !io {
+  nparams := 0
+  for i in 0..fnparams[f] {
+    if is_slice_ty(pty[fparam0[f] + i]) { nparams += 2 }
+    else { nparams += 1 }
+  }
+  w_manual(defpos, nparams)
+  w_call_idx(w_tokinit_idx); w_drop()
+  idx := 0
+  for i in 0..fnparams[f] {
+    pt := pty[fparam0[f] + i]
+    if is_slice_ty(pt) {
+      w_get_local(idx); w_get_local(idx + 1)
+      idx += 2
+    } else {
+      w_get_local(idx)
+      idx += 1
+      if pt == TY_I32 || pt == TY_U8 || pt == TY_BOOL {
+        w_wrap_ty(pt)
+      }
+    }
+  }
+  w_call_idx(w_fn_idx[f])
+  w_store_body(defpos, 0)
+}
+fn w_main_fn() -> i64 {
+  for f in 0..nfns {
+    if src_eq(fname_off[f], fname_len[f], "main") { ret f }
+  }
+  ret 0 - 1
+}
+fn w_gen_mainwrap(defpos:i64) !io {
+  w_manual(defpos, 0)
+  w_call_idx(w_tokinit_idx); w_drop()
+  mf := w_main_fn()
+  w_call_idx(w_fn_idx[mf])
+  if fret[mf] == TY_VOID { w_const_i64(0) }
+  w_store_body(defpos, 0)
+}
+fn w_gen_start(defpos:i64) !io {
+  w_manual(defpos, 0)
+  w_call_idx(w_tokinit_idx); w_drop()
+  mf := w_main_fn()
+  w_call_idx(w_fn_idx[mf])
+  if fret[mf] == TY_VOID { w_const_i64(0) }
+  w_call_idx(1); w_e(0x00)
+  w_store_body(defpos, 0)
+}
+fn w_gen_tok_init(defpos:i64) !io {
+  w_manual(defpos, 0)
+  w_get_global(2)
+  w_e(0x04); w_e(0x40); w_depth += 1
+  w_const_i64(0); w_e(0x0f)
+  w_e(0x0b); w_depth -= 1
+  w_const_i32(1); w_set_global(2)
+  for i in 0..w_nfloats {
+    w_const_i32(w_float_base + i * 8)
+    // tokc.py's lexer strips underscores from float text;
+    // intern the same stripped spelling for byte parity
+    ftmp := alloc(u8, w_float_len[i])
+    m := 0
+    for j in 0..w_float_len[i] {
+      c := src[w_float_off[i] + j]
+      if c != '_' { ftmp[m] = c; m += 1 }
+    }
+    w_push_str(sub(ftmp, 0, m))
+    w_call_idx(2)
+    w_e(0x39); w_memarg(3, 0)
+  }
+  w_call_idx(w_nimports)
+  w_const_i64(0)
+  w_store_body(defpos, 0)
+}
+fn w_msg(i:i64) -> []u8 {
+  if i == 0 { ret "trap: index out of bounds\n" }
+  if i == 1 { ret "trap: division by zero\n" }
+  if i == 2 { ret "trap: arena exhausted\n" }
+  if i == 3 { ret "trap: bad arena mark\n" }
+  ret "trap: stack overflow\n"
+}
+fn w_gen_helper(defpos:i64, h:i64) !io {
+  if h == 0 {
+    w_manual(defpos, 1)
+    w_get_local(0); w_const_i64(0); w_e(0x53)
+    w_trap_if(2)
+    w_get_local(0); w_const_i64(15); w_e(0x7c)
+    w_const_i64(0 - 16); w_e(0x83); w_set_local(1)
+    w_get_local(1); w_const_i64(0); w_e(0x53)
+    w_trap_if(2)
+    w_get_global(1); w_extend_u(); w_set_local(2)
+    w_get_local(2); w_get_local(1); w_e(0x7c)
+    w_set_local(3)
+    w_get_local(3); w_const_i64(w_arena_end); w_e(0x55)
+    w_trap_if(2)
+    w_get_local(3)
+    w_e(0x3f); w_e(0x00); w_extend_u()
+    w_const_i64(65536); w_e(0x7e); w_e(0x55)
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_get_local(3)
+    w_e(0x3f); w_e(0x00); w_extend_u()
+    w_const_i64(65536); w_e(0x7e); w_e(0x7d)
+    w_const_i64(65535); w_e(0x7c)
+    w_const_i64(65536); w_e(0x7f)
+    w_wrap_i32()
+    w_e(0x40); w_e(0x00)
+    w_const_i32(0 - 1); w_e(0x46)
+    w_trap_if(2)
+    w_e(0x0b); w_depth -= 1
+    w_get_local(3); w_wrap_i32(); w_set_global(1)
+    w_get_local(2)
+    w_tmp_locals[0] = 0x7e
+    w_tmp_locals[1] = 0x7e
+    w_tmp_locals[2] = 0x7e
+    w_store_body(defpos, 3)
+    ret
+  }
+  if h == 1 {
+    w_manual(defpos, 1)
+    w_push_str(w_msg(0))
+    w_set_local(2); w_set_local(1)
+    for i in 1..5 {
+      w_get_local(0); w_const_i64(i); w_e(0x51)
+      w_e(0x04); w_e(0x40); w_depth += 1
+      w_push_str(w_msg(i))
+      w_set_local(2); w_set_local(1)
+      w_e(0x0b); w_depth -= 1
+    }
+    w_get_local(1); w_get_local(2); w_const_i64(0)
+    w_call_idx(0); w_e(0x00)
+    w_tmp_locals[0] = 0x7e
+    w_tmp_locals[1] = 0x7e
+    w_store_body(defpos, 2)
+    ret
+  }
+  if h == 2 {
+    w_manual(defpos, 2)
+    w_get_global(0); w_extend_u(); w_set_local(2)
+    w_get_global(0); w_const_i32(32); w_e(0x6a)
+    w_set_global(0)
+    w_get_global(0); w_const_i32(w_stack_top); w_e(0x4b)
+    w_trap_if(4)
+    w_get_local(2); w_const_i64(32); w_e(0x7c)
+    w_set_local(3)
+    w_get_local(0); w_const_i64(0); w_e(0x53)
+    w_extend_u(); w_set_local(5)
+    w_get_local(0); w_set_local(4)
+    w_get_local(5); w_wrap_i32()
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_const_i64(0); w_get_local(4); w_e(0x7d)
+    w_set_local(4)
+    w_e(0x0b); w_depth -= 1
+    w_get_local(0); w_e(0x50)
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_get_local(3); w_const_i64(1); w_e(0x7d)
+    w_set_local(3)
+    w_get_local(3); w_wrap_i32()
+    w_const_i64(48); w_e(0x3c); w_memarg(0, 0)
+    w_e(0x05)
+    w_e(0x02); w_e(0x40); w_depth += 1
+    brk := w_depth
+    w_e(0x03); w_e(0x40); w_depth += 1
+    top := w_depth
+    w_get_local(4); w_e(0x50)
+    w_e(0x0d); w_eu(w_depth - brk)
+    w_get_local(3); w_const_i64(1); w_e(0x7d)
+    w_set_local(3)
+    w_get_local(3); w_wrap_i32()
+    w_get_local(4); w_const_i64(10); w_e(0x82)
+    w_const_i64(48); w_e(0x7c)
+    w_e(0x3c); w_memarg(0, 0)
+    w_get_local(4); w_const_i64(10); w_e(0x80)
+    w_set_local(4)
+    w_e(0x0c); w_eu(w_depth - top)
+    w_e(0x0b); w_depth -= 1
+    w_e(0x0b); w_depth -= 1
+    w_get_local(5); w_wrap_i32()
+    w_e(0x04); w_e(0x40); w_depth += 1
+    w_get_local(3); w_const_i64(1); w_e(0x7d)
+    w_set_local(3)
+    w_get_local(3); w_wrap_i32()
+    w_const_i64(45); w_e(0x3c); w_memarg(0, 0)
+    w_e(0x0b); w_depth -= 1
+    w_e(0x0b); w_depth -= 1
+    w_get_local(3)
+    w_get_local(2); w_const_i64(32); w_e(0x7c)
+    w_get_local(3); w_e(0x7d)
+    w_get_local(1)
+    w_call_idx(0)
+    w_get_local(2); w_wrap_i32(); w_set_global(0)
+    for i in 0..4 { w_tmp_locals[i] = 0x7e }
+    w_store_body(defpos, 4)
+    ret
+  }
+  if h == 3 {
+    w_manual(defpos, 0)
+    w_get_global(1); w_extend_u()
+    w_const_i64(w_arena_base); w_e(0x7d)
+    w_store_body(defpos, 0)
+    ret
+  }
+  if h == 4 {
+    w_manual(defpos, 1)
+    w_get_local(0); w_const_i64(0); w_e(0x53)
+    w_trap_if(3)
+    w_const_i64(w_arena_base); w_get_local(0); w_e(0x7c)
+    w_set_local(1)
+    w_get_local(1); w_get_global(1); w_extend_u()
+    w_e(0x55); w_trap_if(3)
+    w_get_local(1); w_wrap_i32(); w_set_global(1)
+    w_tmp_locals[0] = 0x7e
+    w_store_body(defpos, 1)
+    ret
+  }
+  w_manual(defpos, 2)
+  w_get_local(0); w_get_local(1); w_call_idx(3)
+  w_set_local(2)
+  w_get_local(2); w_const_i64(0); w_e(0x57)
+  w_e(0x04); w_e(0x40); w_depth += 1
+  w_const_i64(0); w_const_i64(0); w_e(0x0f)
+  w_e(0x0b); w_depth -= 1
+  w_get_local(2)
+  w_call_idx(w_helper_idx[0]); w_set_local(3)
+  w_get_local(0); w_get_local(1)
+  w_get_local(3); w_get_local(2); w_call_idx(4)
+  w_set_local(4)
+  w_get_local(4); w_const_i64(0); w_e(0x57)
+  w_e(0x04); w_e(0x40); w_depth += 1
+  w_const_i64(0); w_const_i64(0); w_e(0x0f)
+  w_e(0x0b); w_depth -= 1
+  w_get_local(3); w_get_local(4)
+  for i in 0..3 { w_tmp_locals[i] = 0x7e }
+  w_store_body(defpos, 3)
+}
+fn w_gen_all() !io {
+  w_blen[1] = 0
+  w_locpool_len = 0
+  for pos in 0..w_ndefined {
+    kind := w_def_kind[pos]
+    f := w_def_fn[pos]
+    if kind == 0 { w_gen_init(pos) }
+    else if kind == 1 { w_gen_fn(pos, f) }
+    else if kind == 2 { w_gen_export(pos, f) }
+    else if kind == 3 { w_gen_mainwrap(pos) }
+    else if kind == 4 { w_gen_start(pos) }
+    else if kind == 5 { w_gen_tok_init(pos) }
+    else { w_gen_helper(pos, f) }
+  }
+}
+w_type_off := alloc(i64, 0)
+w_type_len := alloc(i64, 0)
+w_ntypes2 := 0
+w_func_type := alloc(i64, 0)
+fn w_out_uleb(n:i64) {
+  for true {
+    byte := n & 127
+    n = n >> 7
+    if n != 0 { oc(u8(byte | 128)) }
+    else { oc(u8(byte)); ret }
+  }
+}
+fn w_out_section(id:i64) {
+  oc(u8(id))
+  w_out_uleb(w_blen[2])
+  b := w_buf(2)
+  o(sub(b, 0, w_blen[2]))
+}
+fn w_assemble() !io {
+  // dedupe signatures in function-index order
+  w_ntypes2 = 0
+  total := w_nimports + w_ndefined
+  for i in 0..total {
+    found := 0 - 1
+    for t in 0..w_ntypes2 {
+      if w_type_len[t] == w_sig_len[i] {
+        same := true
+        for j in 0..w_sig_len[i] {
+          if w_sigpool[w_type_off[t] + j] !=
+             w_sigpool[w_sig_off[i] + j] {
+            same = false
+          }
+        }
+        if same { found = t }
+      }
+    }
+    if found < 0 {
+      found = w_ntypes2
+      w_type_off[found] = w_sig_off[i]
+      w_type_len[found] = w_sig_len[i]
+      w_ntypes2 += 1
+    }
+    w_func_type[i] = found
+  }
+  out_len = 0
+  oc(0); o("asm"); oc(1); oc(0); oc(0); oc(0)
+  // type section
+  w_blen[2] = 0
+  w_buleb(2, w_ntypes2)
+  for t in 0..w_ntypes2 {
+    off := w_type_off[t]
+    np := i64(w_sigpool[off])
+    nr := i64(w_sigpool[off + 1 + np])
+    w_bb(2, 0x60)
+    w_buleb(2, np)
+    for j in 0..np { w_bb(2, i64(w_sigpool[off + 1 + j])) }
+    w_buleb(2, nr)
+    for j in 0..nr {
+      w_bb(2, i64(w_sigpool[off + 2 + np + j]))
+    }
+  }
+  w_out_section(1)
+  // import section
+  w_blen[2] = 0
+  w_buleb(2, w_nimports)
+  for i in 0..w_nimports {
+    w_bname(2, "env")
+    if w_import_fn[i] < 0 {
+      w_bname(2, w_runtime_name(i))
+    } else {
+      f := w_import_fn[i]
+      w_bname(2, sub(src, fname_off[f],
+                     fname_off[f] + fname_len[f]))
+    }
+    w_bb(2, 0)
+    w_buleb(2, w_func_type[i])
+  }
+  w_out_section(2)
+  // function section
+  w_blen[2] = 0
+  w_buleb(2, w_ndefined)
+  for pos in 0..w_ndefined {
+    w_buleb(2, w_func_type[w_nimports + pos])
+  }
+  w_out_section(3)
+  // memory section
+  w_blen[2] = 0
+  w_buleb(2, 1)
+  w_bb(2, 1)
+  w_buleb(2, (w_arena_base + 65536 + 65535) / 65536)
+  w_buleb(2, (w_arena_end + 65535) / 65536)
+  w_out_section(5)
+  // global section
+  w_blen[2] = 0
+  w_buleb(2, 3)
+  w_bb(2, 0x7f); w_bb(2, 1)
+  w_bb(2, 0x41); w_bsleb(2, w_stack_base); w_bb(2, 0x0b)
+  w_bb(2, 0x7f); w_bb(2, 1)
+  w_bb(2, 0x41); w_bsleb(2, w_arena_base); w_bb(2, 0x0b)
+  w_bb(2, 0x7f); w_bb(2, 1)
+  w_bb(2, 0x41); w_bsleb(2, 0); w_bb(2, 0x0b)
+  w_out_section(6)
+  // export section
+  nexports := 2
+  for f in 0..nfns {
+    if fexport[f] != 0 { nexports += 1 }
+  }
+  if !lib_mode { nexports += 2 }
+  w_blen[2] = 0
+  w_buleb(2, nexports)
+  w_bname(2, "memory"); w_bb(2, 2); w_buleb(2, 0)
+  w_bname(2, "tok_init"); w_bb(2, 0); w_buleb(2, w_tokinit_idx)
+  for f in 0..nfns {
+    if fexport[f] != 0 {
+      w_bname(2, sub(src, fname_off[f],
+                     fname_off[f] + fname_len[f]))
+      w_bb(2, 0); w_buleb(2, w_wrap_idx[f])
+    }
+  }
+  if !lib_mode {
+    w_bname(2, "main"); w_bb(2, 0); w_buleb(2, w_main_idx)
+    w_bname(2, "_start"); w_bb(2, 0); w_buleb(2, w_start_idx)
+  }
+  w_out_section(7)
+  // code section
+  w_blen[2] = 0
+  w_buleb(2, w_ndefined)
+  for pos in 0..w_ndefined {
+    w_blen[3] = 0
+    // local declarations, grouped runs
+    nruns := 0
+    i := 0
+    for i < w_loc_len[pos] {
+      j := i
+      for j < w_loc_len[pos] &&
+          w_locpool[w_loc_off[pos] + j] ==
+          w_locpool[w_loc_off[pos] + i] {
+        j += 1
+      }
+      nruns += 1
+      i = j
+    }
+    w_buleb(3, nruns)
+    i = 0
+    for i < w_loc_len[pos] {
+      j := i
+      for j < w_loc_len[pos] &&
+          w_locpool[w_loc_off[pos] + j] ==
+          w_locpool[w_loc_off[pos] + i] {
+        j += 1
+      }
+      w_buleb(3, j - i)
+      w_bb(3, i64(w_locpool[w_loc_off[pos] + i]))
+      i = j
+    }
+    bodies := w_buf(1)
+    w_bbytes(3, sub(bodies, w_body_off[pos],
+                    w_body_off[pos] + w_body_len[pos]))
+    w_bb(3, 0x0b)
+    w_buleb(2, w_blen[3])
+    sec3 := w_buf(3)
+    w_bbytes(2, sub(sec3, 0, w_blen[3]))
+  }
+  w_out_section(10)
+  // data section
+  w_blen[2] = 0
+  if w_blen[4] > 0 {
+    w_buleb(2, 1)
+    w_bb(2, 0); w_bb(2, 0x41); w_bsleb(2, 4096); w_bb(2, 0x0b)
+    w_buleb(2, w_blen[4])
+    poolb := w_buf(4)
+    w_bbytes(2, sub(poolb, 0, w_blen[4]))
+  } else {
+    w_buleb(2, 0)
+  }
+  w_out_section(11)
+  // name section
+  w_blen[3] = 0
+  w_buleb(3, total)
+  for i in 0..w_nimports {
+    w_buleb(3, i)
+    if w_import_fn[i] < 0 {
+      w_bname(3, w_runtime_name(i))
+    } else {
+      f := w_import_fn[i]
+      w_bname(3, sub(src, fname_off[f],
+                     fname_off[f] + fname_len[f]))
+    }
+  }
+  for pos in 0..w_ndefined {
+    w_buleb(3, w_nimports + pos)
+    kind := w_def_kind[pos]
+    f := w_def_fn[pos]
+    if kind == 0 { w_bname(3, "__init_globals") }
+    else if kind == 1 {
+      if src_eq(fname_off[f], fname_len[f], "main") {
+        w_bname(3, "tok_main")
+      } else {
+        w_bname(3, sub(src, fname_off[f],
+                       fname_off[f] + fname_len[f]))
+      }
+    } else if kind == 2 {
+      w_bname(3, sub(src, fname_off[f],
+                     fname_off[f] + fname_len[f]))
+    } else if kind == 3 { w_bname(3, "main") }
+    else if kind == 4 { w_bname(3, "_start") }
+    else if kind == 5 { w_bname(3, "tok_init") }
+    else if f == 0 { w_bname(3, "__alloc") }
+    else if f == 1 { w_bname(3, "__trap") }
+    else if f == 2 { w_bname(3, "__print_i64") }
+    else if f == 3 { w_bname(3, "__arena_mark") }
+    else if f == 4 { w_bname(3, "__arena_reset") }
+    else { w_bname(3, "__readfile") }
+  }
+  w_blen[2] = 0
+  w_bname(2, "name")
+  w_bb(2, 1)
+  w_buleb(2, w_blen[3])
+  sec3b := w_buf(3)
+  w_bbytes(2, sub(sec3b, 0, w_blen[3]))
+  w_out_section(0)
+}
+fn w_alloc_globals() {
+  // lazy: native-target compiles pay no arena for wasm
+  w_b0 = alloc(u8, 65536)
+  w_b1 = alloc(u8, 65536)
+  w_b2 = alloc(u8, 65536)
+  w_b3 = alloc(u8, 65536)
+  w_b4 = alloc(u8, 16384)
+  w_b5 = alloc(u8, 512)
+  w_blen = alloc(i64, 16)
+  w_bcap = alloc(i64, 16)
+  w_intern_off = alloc(i64, 8192)
+  w_intern_len = alloc(i64, 8192)
+  w_fslot = alloc(i32, 131072)
+  w_float_off = alloc(i64, 8192)
+  w_float_len = alloc(i64, 8192)
+  w_import_fn = alloc(i64, 4096)
+  w_extern_idx = alloc(i64, 1024)
+  w_fn_idx = alloc(i64, 1024)
+  w_wrap_idx = alloc(i64, 1024)
+  w_def_kind = alloc(i64, 4096)
+  w_def_fn = alloc(i64, 4096)
+  w_helper_idx = alloc(i64, 8)
+  w_sigpool = alloc(u8, 65536)
+  w_sig_off = alloc(i64, 4096)
+  w_sig_len = alloc(i64, 4096)
+  w_sig_tmp = alloc(i64, 256)
+  w_global_addr = alloc(i64, 1024)
+  w_body_off = alloc(i64, 4096)
+  w_body_len = alloc(i64, 4096)
+  w_loc_off = alloc(i64, 4096)
+  w_loc_len = alloc(i64, 4096)
+  w_locpool = alloc(u8, 65536)
+  w_frame = alloc(i64, 4096)
+  w_smax_i = alloc(i64, 4096)
+  w_smax_f = alloc(i64, 4096)
+  w_loop_brk = alloc(i64, 1024)
+  w_loop_cont = alloc(i64, 1024)
+  w_decl_locals = alloc(i64, 4096)
+  w_tmp_locals = alloc(i64, 8192)
+  w_type_off = alloc(i64, 4096)
+  w_type_len = alloc(i64, 4096)
+  w_func_type = alloc(i64, 4096)
+}
+fn gen_wasm_program() !io {
+  w_alloc_globals()
+  w_buf_init()
+  w_index_functions()
+  w_emit_on = false
+  w_gen_all()
+  w_layout()
+  w_emit_on = true
+  w_gen_all()
+  w_assemble()
+}
 // ------------------------------------------------------------- runtime
 fn gen_runtime() {
   if is_windows() { gen_runtime_x86_windows() }
@@ -6532,7 +8775,7 @@ fn gen_runtime_riscv() {
   o("# runtime: _start, UART print, arena, traps, host builtins\n")
   if !lib_mode {
     o("_start:\n  li t0, 0x6000\n  csrs mstatus, t0\n")
-    o("  la sp, __stack_top\n  call __init_globals\n")
+    o("  la sp, __stack_top\n"); o_init_call()
     o("  call tok_main\n  mv a1, a0\n  li a0, 0xdead\n  ebreak\n")
   }
   o("__print_str:\n  li t0, 0x10000000\n  mv t1, a0\n  mv t2, a1\n")
@@ -6593,14 +8836,14 @@ fn gen_runtime_riscv_linux() {
     o("# runtime: C entry main (extern fn present; link with libc/musl), syscall print, arena, traps\nmain:\n  la t0, __argc\n")
     o("  sd a0, 0(t0)\n  la t0, __argv\n  sd a1, 0(t0)\n")
     o("  la t0, __ext_saved_sp\n  sd sp, 0(t0)\n  la t0, __ext_saved_ra\n")
-    o("  sd ra, 0(t0)\n  la sp, __stack_top\n  call __init_globals\n")
+    o("  sd ra, 0(t0)\n  la sp, __stack_top\n"); o_init_call()
     o("  call tok_main\n  la t0, __ext_saved_sp\n  ld sp, 0(t0)\n")
     o("  la t0, __ext_saved_ra\n  ld ra, 0(t0)\n  ret\n")
   } else {
     o("# runtime: _start, write(2) print, arena, traps, host builtins\n_start:\n  ld a0, 0(sp)\n")
     o("  addi a1, sp, 8\n  la t0, __argc\n  sd a0, 0(t0)\n")
     o("  la t0, __argv\n  sd a1, 0(t0)\n  la sp, __stack_top\n")
-    o("  call __init_globals\n  call tok_main\n  li a7, 94\n")
+    o_init_call(); o("  call tok_main\n  li a7, 94\n")
     o("  ecall\n")
   }
   o("__print_str:\n  mv t1, a0\n  mv t2, a1\n")
@@ -6720,13 +8963,13 @@ fn gen_runtime_x86() {
     o("main:\n  movsxd rax, edi\n  mov [rip+__argc], rax\n")
     o("  mov [rip+__argv], rsi\n")
     o("  mov [rip+__ext_saved_rsp], rsp\n")
-    o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+    o("  lea rsp, [rip+__stack_top]\n"); o_init_call()
     o("  call tok_main\n  mov rsp, [rip+__ext_saved_rsp]\n  ret\n")
   } else {
     o("# runtime: _start, write print, arena, traps, host builtins\n")
     o("_start:\n  mov rax, [rsp]\n  mov [rip+__argc], rax\n")
     o("  lea rax, [rsp+8]\n  mov [rip+__argv], rax\n")
-    o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+    o("  lea rsp, [rip+__stack_top]\n"); o_init_call()
     o("  call tok_main\n  mov rdi, rax\n  mov rax, 60\n  syscall\n")
   }
   o("__print_str:\n  mov rsi, rax\n  mov rdi, [rip+__out_fd]\n")
@@ -6827,7 +9070,7 @@ fn gen_runtime_x86_macos() {
     o("_main:\n")
     o("  movsxd rax, edi\n  mov [rip+__argc], rax\n")
     o("  mov [rip+__argv], rsi\n  mov [rip+__ext_saved_rsp], rsp\n")
-    o("  lea rsp, [rip+__stack_top]\n  call __init_globals\n")
+    o("  lea rsp, [rip+__stack_top]\n"); o_init_call()
     o("  call tok_main\n  mov rsp, [rip+__ext_saved_rsp]\n")
     o("  ret\n")
   }
@@ -6984,7 +9227,7 @@ fn gen_runtime_x86_windows() {
   if !lib_mode {
     o("tok_entry:\n")
     o("  lea rsp, [rip+__stack_top]\n  call __win_init\n")
-    o("  call __init_globals\n  call tok_main\n")
+    o_init_call(); o("  call tok_main\n")
     o("  mov rcx, rax\n  push rbp\n")
     o("  mov rbp, rsp\n  and rsp, -16\n")
     o("  sub rsp, 32\n  call ExitProcess\n")
@@ -7216,7 +9459,7 @@ fn gen_runtime_x86_windows() {
 
 // ------------------------------------------------------------- main
 fn usage() !io {
-  eprint("usage: tokc prog.tok [--version] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]\n")
+  eprint("usage: tokc prog.tok [--version] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos|wasm] [--no-opt] [--lib] [--arena-mib N] [-o out.s]\n")
   eprint("assembly only; assemble/link with clang+ld/lld (see README)\n")
   eprint("arm64-macos is tokc.py only for now\n")
   exit(2)
@@ -7456,6 +9699,7 @@ fn main() !io {
       else if lit_eq(t, "x86_64-windows") { target = 2 }
       else if lit_eq(t, "x86_64-macos") { target = 3 }
       else if lit_eq(t, "riscv64-linux") { target = 4 }
+      else if lit_eq(t, "wasm") { target = 5 }
       else if lit_eq(t, "riscv64") { target = 0 }
       else { usage() }
     } else if lit_eq(a, "--no-opt") {
@@ -7490,6 +9734,21 @@ fn main() !io {
     i += 1
   }
   if len(input) == 0 { usage() }
+  if len(output) == 0 && target == 5 {
+    buf := alloc(u8, len(input) + 6)
+    n := len(input)
+    for j in 0..n { buf[j] = input[j] }
+    if n > 4 && buf[n - 4] == '.' && buf[n - 3] == 't' &&
+       buf[n - 2] == 'o' && buf[n - 1] == 'k' {
+      n -= 4
+    }
+    buf[n] = '.'
+    buf[n + 1] = 'w'
+    buf[n + 2] = 'a'
+    buf[n + 3] = 's'
+    buf[n + 4] = 'm'
+    output = sub(buf, 0, n + 5)
+  }
   if len(output) == 0 {
     buf := alloc(u8, len(input) + 3)
     n := len(input)
@@ -7535,9 +9794,9 @@ fn main() !io {
   lex()
   parse_program()
   check_program()
-  optimise()
+  if target != 5 { optimise() }
   gen_program()
-  peephole()
+  if target != 5 { peephole() }
   if !writefile(output, sub(out, 0, out_len)) {
     eprint("tokc: cannot write ")
     eprint(output)
@@ -7553,6 +9812,7 @@ fn main() !io {
   else if target == 2 { print("x86_64-windows") }
   else if target == 3 { print("x86_64-macos") }
   else if target == 4 { print("riscv64-linux") }
+  else if target == 5 { print("wasm") }
   else { print("riscv64") }
   print(")\n")
 }
