@@ -194,7 +194,8 @@ the short-circuit logical operators on `bool`.
   to the UART), `len(xs)`, `alloc(T, n)` (§7), `sub(xs, lo, hi)`
   (bounds-checked slice view, same type), `addr(x)` (address of a slice, struct/enum,
   field or element as `i64`, for C interop §9), the conversion forms
-  `i64(x)` etc., and the host builtins (§6.1).
+  `i64(x)` etc., the math builtins (§8, Floats), and the host
+  builtins (§6.1).
 
 ## 5. Statements **[subset]**
 
@@ -490,6 +491,43 @@ fn main() !io {
   RISC-V lp64d fa-regs); extern f64 beyond register capacity
   is rejected except on Win64 stack positions, and arm64
   variadic externs remain unsupported.
+  Math builtins (pure, no `!io`; `f64 -> f64`, integer literals
+  adapt, an `i64` variable is a compile error — write `f64(x)`):
+  stage 1 `sqrt fabs floor ceil round trunc` and two-argument
+  `fmin fmax` lower to hardware instructions on every target
+  (x86-64 SSE2 baseline: `sqrtsd`, sign-mask `and`, and
+  `cvttsd2si` sequences for floor/ceil/round/trunc — no SSE4.1
+  `roundsd` assumed; RISC-V `fsqrt.d`/`fabs.d`/`fmin.d`/
+  `fmax.d`/`fcvt.l.d` rounding modes; arm64 `fsqrt`/`fabs`/
+  `frint*`/`fmin`/`fmax`; wasm `f64.sqrt`/`f64.abs`/`f64.floor`/
+  `f64.ceil`/`f64.nearest`/`f64.trunc`/`f64.min`/`f64.max`).
+  Semantics are one spec on all targets: IEEE-754 —
+  `sqrt(-1)` is NaN, `sqrt(-0.0)` is `-0.0`, floor/ceil/round/
+  trunc preserve signed zero and pass NaN/inf/`|x| >= 2^52`
+  through unchanged, `round` is round-half-to-even (not libm
+  `round` half-away, not JS `Math.round` half-up), and
+  `fmin`/`fmax` propagate NaN (unlike libm `fmin`, which returns
+  the non-NaN operand) and order `-0.0` below `+0.0`. NaN
+  payloads are unspecified. The optimiser constant-folds stage 1
+  exactly (`tokc.py` for any literal argument; `tokc.tok` for
+  integer-literal arguments, since float-literal text is
+  assembler-parsed there — same observable result); stage 2 is
+  never folded, so a folded result can never differ in the last
+  ulp from the libm call. Stage 2 `sin cos tan asin acos atan
+  exp log log2 log10` and two-argument `atan2 pow hypot` lower
+  to an auto-declared `extern fn` libm call — no declaration
+  needed; using one makes the program a libc program (C entry
+  `main` on Linux, `-lm` added by `--exe` linking on Linux;
+  msvcrt on Windows, libSystem on macOS; `--lib` hosts link
+  libm themselves). Bare-metal `riscv64` and `wasm` have no
+  libm: a stage-2 call there is a compile error naming the
+  target (unless `--lib`, where the host provides the symbol).
+  Precision is the platform libm's: correctly-rounded-ish, not
+  guaranteed bit-identical across platforms (the same licence
+  JS gives `Math.*`, which is implementation-approximated).
+  Math names are not reserved: a user `fn`/`extern fn` named
+  e.g. `sqrt` shadows the builtin, so code that declared
+  `extern fn sqrt(x:f64) -> f64` keeps compiling unchanged.
 
 ## 9. C interop **[subset]**
 
@@ -693,9 +731,10 @@ All native targets, optimised or not (arm64 via `tokc.py` only):
   declaration/assignment of such trees operate directly on the
   destination register, and float literals are pooled constants
   usable as memory operands (`addsd xmm8, [rip+.Lf0]`).
-  Comparisons and impure trees (calls, `match`, conversions)
-  keep the generic path, so NaN/flag semantics live in one
-  place. `arm64-macos` (`tokc.py`-only) keeps f64 as bits in
+  `sqrt`/`fabs`/`fmin`/`fmax` calls are part of a pure tree
+  (in-register); floor/ceil/round/trunc and comparisons and
+  impure trees (other calls, `match`, conversions) keep the
+  generic path, so NaN/flag semantics live in one place. `arm64-macos` (`tokc.py`-only) keeps f64 as bits in
   integer registers for now. No reassociation is ever done:
   floating-point results are bit-identical optimised or not.
 - Vectorisation (optimised, x86-64 only, both compilers):

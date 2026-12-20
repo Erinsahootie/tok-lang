@@ -10,6 +10,25 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Math builtins (both compilers, SPEC §8): stage-1
+  `sqrt fabs floor ceil round trunc fmin fmax` lower to hardware
+  instructions on every target (x86-64 SSE2 sequences — no
+  SSE4.1 `roundsd` assumed; RISC-V `fsqrt.d`/`fcvt` rounding
+  modes; arm64 `frint*`; wasm `f64.*`), one documented
+  semantics (`round` half-to-even, `fmin`/`fmax` propagate NaN
+  and order `-0.0` below `+0.0`, signed zeros preserved), and
+  constant-fold exactly under the optimiser. Stage-2
+  `sin cos tan asin acos atan atan2 exp log log2 log10 pow
+  hypot` lower to auto-declared libm externs (no declaration
+  needed; `--exe` adds `-lm` on Linux; msvcrt/libSystem on
+  Windows/macOS); bare-metal `riscv64` and `wasm` are a compile
+  error naming the target instead of a link failure. Math
+  names are not reserved — a user `fn`/`extern fn` of the same
+  name shadows the builtin. tok-js drops its hand-declared
+  libm externs and uses the builtins in its Math fast/general
+  paths (`trunc`/`fmin`/`fmax` included); its JIT Math
+  intrinsics were already inline/libm-shim and are unchanged.
+
 - `wasm` target in both compilers: Tok compiles to
   WebAssembly (`.wasm` binary, byte-identical modules from
   `tokc.py` and `tokc.tok`; design + `env` host contract in

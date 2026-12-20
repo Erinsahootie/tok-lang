@@ -1,6 +1,9 @@
 // f64: IEEE-754 double, hardware FP on every target.
 // Literals 1.5 / 1e10, int literals adapt in f64 context,
 // conversions explicit, x/0.0 is inf (never a trap).
+// Math builtins: sqrt/fabs/floor/ceil/round/trunc/fmin/fmax are
+// hardware on every target; sin/cos/exp/log/pow/... call libm
+// and need a libc target (not bare-metal riscv64 / wasm).
 fn area(r:f64) -> f64 { ret 3.141592653589793 * r * r }
 fn main() !io {
   print(1.5 + 2.25); print(" ")
@@ -15,5 +18,9 @@ fn main() !io {
   xs := [1.5, 2.5, 3.0]
   s := 0.0
   for x in xs { s += x }
-  print(s); print("\n")
+  print(s); print(" ")
+  print(sqrt(2.0)); print(" ")
+  print(floor(-1.5)); print(" ")
+  print(round(2.5)); print(" ")
+  print(fmin(1.0, 2.0)); print("\n")
 }

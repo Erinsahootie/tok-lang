@@ -546,6 +546,90 @@ fn find_global(off:i64, n:i64) -> i64 {
   }
   ret 0 - 1
 }
+// Math builtins (SPEC section 4), mirroring tokc.py MATH1/LIBM:
+// f64 -> f64, pure, names NOT reserved (a user fn/extern with
+// the same name shadows the builtin). Stage 1 = hardware
+// instructions on every target; stage 2 = auto-declared extern
+// libm call (inject_libm below).
+fn math1_code(off:i64, n:i64) -> i64 {
+  if src_eq(off, n, "sqrt") { ret 1 }
+  if src_eq(off, n, "fabs") { ret 2 }
+  if src_eq(off, n, "floor") { ret 3 }
+  if src_eq(off, n, "ceil") { ret 4 }
+  if src_eq(off, n, "round") { ret 5 }
+  if src_eq(off, n, "trunc") { ret 6 }
+  if src_eq(off, n, "fmin") { ret 7 }
+  if src_eq(off, n, "fmax") { ret 8 }
+  ret 0
+}
+fn math1_arity(off:i64, n:i64) -> i64 {
+  c := math1_code(off, n)
+  if c == 0 { ret 0 }
+  if c >= 7 { ret 2 }
+  ret 1
+}
+fn libm_arity(off:i64, n:i64) -> i64 {
+  if src_eq(off, n, "sin") || src_eq(off, n, "cos") ||
+     src_eq(off, n, "tan") || src_eq(off, n, "asin") ||
+     src_eq(off, n, "acos") || src_eq(off, n, "atan") ||
+     src_eq(off, n, "exp") || src_eq(off, n, "log") ||
+     src_eq(off, n, "log2") || src_eq(off, n, "log10") {
+    ret 1
+  }
+  if src_eq(off, n, "atan2") || src_eq(off, n, "pow") ||
+     src_eq(off, n, "hypot") {
+    ret 2
+  }
+  ret 0
+}
+fn inject_libm() !io {
+  // a stage-2 call with no user fn/extern of that name becomes
+  // an auto-declared extern libm fn, so the ordinary extern
+  // path (C ABI, libc entry, link) applies; bare-metal riscv64
+  // and the wasm host contract have no libm: compile error
+  // naming the target, unless --lib (host provides the symbol)
+  for ndx in 0..nnodes {
+    if ntag[ndx] != ND_CALL { continue }
+    ar := libm_arity(noff[ndx], nnlen[ndx])
+    if ar == 0 { continue }
+    if find_fn(noff[ndx], nnlen[ndx]) >= 0 { continue }
+    if !lib_mode && (target == 0 || target == 5) {
+      eprint("tokc: line ")
+      eprint(nline[ndx])
+      eprint(": ")
+      eprint(sub(src, noff[ndx], noff[ndx] + nnlen[ndx]))
+      if target == 0 {
+        eprint(" is a libm builtin and target riscv64 has no libm (no libc); use a stage-1 builtin (sqrt/fabs/floor/ceil/round/trunc/fmin/fmax), declare the extern fn yourself and provide it, or build --lib for a host that links libm\n")
+        exit(1)
+      }
+      eprint(" is a libm builtin and target wasm has no libm (no libc); use a stage-1 builtin (sqrt/fabs/floor/ceil/round/trunc/fmin/fmax), declare the extern fn yourself and provide it, or build --lib for a host that links libm\n")
+      exit(1)
+    }
+    if nfns >= 1024 { die(nline[ndx], "too many functions") }
+    f := nfns
+    nfns += 1
+    fname_off[f] = noff[ndx]
+    fname_len[f] = nnlen[ndx]
+    fline[f] = nline[ndx]
+    fparam0[f] = nparams
+    fnparams[f] = ar
+    fret[f] = TY_F64
+    fio[f] = 0
+    freach[f] = 0
+    fextern[f] = 1
+    fexport[f] = 0
+    fbody[f] = 0 - 1
+    fnode0[f] = nnodes
+    fnode1[f] = nnodes
+    for i in 0..ar {
+      pname_off[nparams] = noff[ndx]
+      pname_len[nparams] = nnlen[ndx]
+      pty[nparams] = TY_F64
+      pslot[nparams] = 0
+      nparams += 1
+    }
+  }
+}
 fn is_int_ty(ty:i64) -> bool { ret ty >= 1 && ty <= 3 }
 fn is_result_ty(ty:i64) -> bool { ret ty >= 500 && ty < 1000 }
 fn is_agg_ty(ty:i64) -> bool {
@@ -2325,6 +2409,16 @@ fn check_call(e:i64) -> i64 !io {
     fits(TY_I64, arg_at(e, 0), "exit code")
     ret TY_VOID
   }
+  if find_fn(off, n) < 0 && math1_arity(off, n) > 0 {
+    if argc != math1_arity(off, n) {
+      die(line, "wrong number of arguments for math builtin")
+    }
+    for i in 0..argc {
+      fits(TY_F64, arg_at(e, i), "math builtin argument")
+    }
+    na[e] = 0 - 1
+    ret TY_F64
+  }
   f := find_fn(off, n)
   if f < 0 { die(line, "unknown function") }
   if fio[f] != 0 && !cur_io {
@@ -2403,6 +2497,7 @@ fn inline_bad(e:i64, f:i64) -> bool {
     ret true
   }
   if tag == ND_CALL &&
+     !(math1_arity(noff[e], nnlen[e]) > 0 && na[e] < 0) &&
      !src_eq(noff[e], nnlen[e], "i64") &&
      !src_eq(noff[e], nnlen[e], "i32") &&
      !src_eq(noff[e], nnlen[e], "u8") &&
@@ -2472,6 +2567,74 @@ fn copy_expr(e:i64, f:i64, call:i64) -> i64 !io {
     a = nnext[a]
   }
   ret ndx
+}
+fn f64_bits(x:f64) -> i64 {
+  // exact bit pattern of a finite/zero/inf/nan f64, by scaling
+  // (the optimiser fold below only produces such values)
+  if x != x { ret 9221120237041090560 }
+  sign := 0
+  if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { sign = 1 }
+  if x == 0.0 { ret sign << 63 }
+  ax := fabs(x)
+  if ax / 2.0 == ax {
+    ret (sign << 63) | 9218868437227405312
+  }
+  e := 0
+  for ax >= 2.0 { ax = ax / 2.0; e += 1 }
+  for ax < 1.0 { ax = ax * 2.0; e -= 1 }
+  m := i64((ax - 1.0) * 4503599627370496.0)
+  ret (sign << 63) | ((e + 1023) << 52) | m
+}
+fn int_lit_val(a:i64) -> i64 {
+  // integer-literal argument value, or -2^63 sentinel when the
+  // argument is not an exact integer literal (float-literal
+  // text is assembler-parsed here; tokc.py folds those too)
+  neg := false
+  if ntag[a] == ND_UN && na[a] == sym('-') {
+    neg = true
+    a = nchild[a]
+  }
+  if ntag[a] == ND_INT {
+    if neg { ret 0 - nval[a] }
+    ret nval[a]
+  }
+  if ntag[a] != ND_FLOAT || na[a] > 1 { ret 0 - 9223372036854775807 - 1 }
+  if na[a] == 1 { neg = true }
+  if nnlen[a] > 15 { ret 0 - 9223372036854775807 - 1 }
+  v := 0
+  for i in 0..nnlen[a] {
+    c := src[noff[a] + i]
+    if c < '0' || c > '9' { ret 0 - 9223372036854775807 - 1 }
+    v = v * 10 + i64(c - '0')
+  }
+  if neg { ret 0 - v }
+  ret v
+}
+fn fold_math1(e:i64) {
+  code := math1_code(noff[e], nnlen[e])
+  v0 := int_lit_val(arg_at(e, 0))
+  if v0 == 0 - 9223372036854775807 - 1 { ret }
+  x := f64(v0)
+  r := x
+  if code == 1 { r = sqrt(x) }
+  else if code == 2 { r = fabs(x) }
+  else if code == 3 { r = floor(x) }
+  else if code == 4 { r = ceil(x) }
+  else if code == 5 { r = round(x) }
+  else if code == 6 { r = trunc(x) }
+  else {
+    v1 := int_lit_val(arg_at(e, 1))
+    if v1 == 0 - 9223372036854775807 - 1 { ret }
+    if code == 7 { r = fmin(x, f64(v1)) }
+    else { r = fmax(x, f64(v1)) }
+  }
+  // folded float node: na = 2, nval = exact bits; the .Lf
+  // label emits .quad bits so every float load site works
+  ntag[e] = ND_FLOAT
+  na[e] = 2
+  nval[e] = f64_bits(r)
+  nchild[e] = 0 - 1
+  nty[e] = TY_F64
 }
 fn fold_expr(e:i64) !io {
   if e < 0 { ret }
@@ -2616,6 +2779,9 @@ fn fold_expr(e:i64) !io {
     if src_eq(noff[e], nnlen[e], "i64") && arg_count(e) == 1 {
       x := arg_at(e, 0)
       if ntag[x] == ND_INT { make_int(e, nval[x]) }
+    }
+    if math1_arity(noff[e], nnlen[e]) > 0 && na[e] < 0 {
+      fold_math1(e)
     }
     ret
   }
@@ -3541,6 +3707,17 @@ fn pure_f(e:i64) -> bool {
   if tag == ND_UN && na[e] == sym('-') {
     ret pure_f(nchild[e])
   }
+  if tag == ND_CALL && na[e] < 0 {
+    c := math1_code(noff[e], nnlen[e])
+    if c == 1 || c == 2 || c == 7 || c == 8 {
+      a := nchild[e]
+      for a >= 0 {
+        if !pure_f(a) { ret false }
+        a = nnext[a]
+      }
+      ret true
+    }
+  }
   if tag == ND_FLOAT || tag == ND_INT || tag == ND_VAR {
     ret true
   }
@@ -3557,6 +3734,15 @@ fn f_depth(e:i64) -> i64 {
     ret 1 + r
   }
   if ntag[e] == ND_UN { ret f_depth(nchild[e]) }
+  if ntag[e] == ND_CALL {
+    if arg_count(e) == 2 {
+      l := f_depth(arg_at(e, 0))
+      r := f_depth(arg_at(e, 1))
+      if l > r { ret 1 + l }
+      ret 1 + r
+    }
+    ret f_depth(arg_at(e, 0))
+  }
   ret 0
 }
 fn f_tree_ok(e:i64) -> bool {
@@ -3638,6 +3824,14 @@ fn eval_f(e:i64, depth:i64) !io {
       o(ftemp_reg(depth + 1))
       o("\n")
     }
+    ret
+  }
+  if ntag[e] == ND_CALL {
+    // sqrt/fabs/fmin/fmax in-register (pure_f gated)
+    eval_f(arg_at(e, 0), depth)
+    if arg_count(e) == 2 { eval_f(arg_at(e, 1), depth + 1) }
+    math1_regs(math1_code(noff[e], nnlen[e]), dst,
+               ftemp_reg(depth + 1))
     ret
   }
   if ntag[e] == ND_UN {
@@ -5452,6 +5646,171 @@ fn gen_call_args(e:i64) !io {
     j -= 1
   }
 }
+fn math1_regs(code:i64, dst:[]u8, srcr:[]u8) {
+  // sqrt/fabs/fmin/fmax with operands in float registers
+  // (dst = left/only, srcr = right). fmin/fmax propagate NaN
+  // and order -0 below +0: RISC-V fmin.d/fmax.d order the
+  // zeros but return the non-NaN operand (NaN checked first);
+  // x86 minsd/maxsd return the second operand on NaN or equal
+  // zeros, so the fixup is explicit. Mirrors tokc.py.
+  if is_x86() {
+    if code == 1 {
+      o("  sqrtsd "); o(dst); o(", "); o(dst); o("\n")
+    } else if code == 2 {
+      o("  andpd "); o(dst); o(", [rip+.Lf_abs]\n")
+    } else {
+      lnan := new_label()
+      ldone := new_label()
+      leq := new_label()
+      lswap := new_label()
+      o("  ucomisd "); o(dst); o(", "); o(srcr); o("\n")
+      o("  jp .L"); on(lnan); o("\n")
+      if code == 7 { o("  ja .L") } else { o("  jb .L") }
+      on(lswap); o("\n")
+      o("  je .L"); on(leq); o("\n")
+      o("  jmp .L"); on(ldone); o("\n")
+      emit_label(lswap)
+      o("  movaps "); o(dst); o(", "); o(srcr); o("\n")
+      o("  jmp .L"); on(ldone); o("\n")
+      emit_label(leq)
+      if code == 7 { o("  orpd ") } else { o("  andpd ") }
+      o(dst); o(", "); o(srcr); o("\n")
+      o("  jmp .L"); on(ldone); o("\n")
+      emit_label(lnan)
+      o("  addsd "); o(dst); o(", "); o(srcr); o("\n")
+      emit_label(ldone)
+    }
+  } else {
+    if code == 1 {
+      o("  fsqrt.d "); o(dst); o(", "); o(dst); o("\n")
+    } else if code == 2 {
+      o("  fabs.d "); o(dst); o(", "); o(dst); o("\n")
+    } else {
+      lnan := new_label()
+      ldone := new_label()
+      o("  feq.d t1, "); o(dst); o(", "); o(dst); o("\n")
+      o("  feq.d t2, "); o(srcr); o(", "); o(srcr); o("\n")
+      o("  and t1, t1, t2\n")
+      rv_branch_l("bnez t1", lnan)
+      if code == 7 { o("  fmin.d ") } else { o("  fmax.d ") }
+      o(dst); o(", "); o(dst); o(", "); o(srcr); o("\n")
+      rv_jmp_l(ldone)
+      emit_label(lnan)
+      o("  fadd.d "); o(dst); o(", "); o(dst); o(", ")
+      o(srcr); o("\n")
+      emit_label(ldone)
+    }
+  }
+}
+fn gen_math1(e:i64) !io {
+  // stage-1 math builtin, generic path: argument bits in the
+  // primary, result bits back in the primary. floor/ceil/
+  // round/trunc: x86-64 baseline is SSE2 (no roundsd), so
+  // guard |x|>=2^52 / inf / NaN to identity, then cvttsd2si+
+  // cvtsi2sd plus a one-step adjustment; RISC-V fcvt.l.d
+  // with the matching rounding mode under the same guard.
+  // round is half-to-even. Mirrors tokc.py gen_math1.
+  code := math1_code(noff[e], nnlen[e])
+  if arg_count(e) == 2 {
+    gen_expr(arg_at(e, 0))
+    push_p()
+    gen_expr(arg_at(e, 1))
+  } else {
+    gen_expr(arg_at(e, 0))
+  }
+  if code == 2 {
+    if is_x86() {
+      o("  mov rcx, 9223372036854775807\n  and rax, rcx\n")
+    } else {
+      o("  li t1, 9223372036854775807\n  and a0, a0, t1\n")
+    }
+    ret
+  }
+  if code == 1 {
+    if is_x86() {
+      o("  movq xmm0, rax\n  sqrtsd xmm0, xmm0\n")
+      o("  movq rax, xmm0\n")
+    } else {
+      o("  fmv.d.x fa0, a0\n  fsqrt.d fa0, fa0\n")
+      o("  fmv.x.d a0, fa0\n")
+    }
+    ret
+  }
+  if code >= 7 {
+    if is_x86() {
+      o("  pop rcx\n  movq xmm1, rcx\n  movq xmm0, rax\n")
+      math1_regs(code, "xmm1", "xmm0")
+      o("  movq rax, xmm1\n")
+    } else {
+      pop_reg("t3")
+      o("  fmv.d.x fa1, t3\n  fmv.d.x fa0, a0\n")
+      math1_regs(code, "fa1", "fa0")
+      o("  fmv.x.d a0, fa1\n")
+    }
+    ret
+  }
+  ldone := new_label()
+  if is_x86() {
+    o("  mov rdx, rax\n")
+    o("  mov rcx, 9223372036854775807\n  and rcx, rax\n")
+    o("  mov r8, 4841369599423283200\n")
+    o("  cmp rcx, r8\n  jae .L"); on(ldone); o("\n")
+    o("  movq xmm0, rax\n  cvttsd2si rcx, xmm0\n")
+    o("  cvtsi2sd xmm1, rcx\n")
+    if code == 3 || code == 4 {
+      if code == 3 { o("  ucomisd xmm1, xmm0\n") }
+      else { o("  ucomisd xmm0, xmm1\n") }
+      lskip := new_label()
+      o("  jbe .L"); on(lskip); o("\n")
+      o("  mov r8, 4607182418800017408\n  movq xmm2, r8\n")
+      if code == 3 { o("  subsd xmm1, xmm2\n") }
+      else { o("  addsd xmm1, xmm2\n") }
+      emit_label(lskip)
+    } else if code == 5 {
+      ladd := new_label()
+      lsub := new_label()
+      lfin := new_label()
+      ltie := new_label()
+      o("  movaps xmm2, xmm0\n  subsd xmm2, xmm1\n")
+      o("  mov r8, 4602678819172646912\n  movq xmm3, r8\n")
+      o("  ucomisd xmm2, xmm3\n  ja .L"); on(ladd); o("\n")
+      o("  mov r8, -4620693217682128896\n  movq xmm3, r8\n")
+      o("  ucomisd xmm2, xmm3\n  jb .L"); on(lsub); o("\n")
+      o("  ucomisd xmm2, xmm3\n  je .L"); on(ltie); o("\n")
+      o("  mov r8, 4602678819172646912\n  movq xmm3, r8\n")
+      o("  ucomisd xmm2, xmm3\n  jne .L"); on(lfin); o("\n")
+      emit_label(ltie)
+      o("  test rcx, 1\n  jz .L"); on(lfin); o("\n")
+      o("  xorpd xmm3, xmm3\n  ucomisd xmm2, xmm3\n")
+      o("  ja .L"); on(ladd); o("\n")
+      emit_label(lsub)
+      o("  mov r8, 4607182418800017408\n  movq xmm3, r8\n")
+      o("  subsd xmm1, xmm3\n  jmp .L"); on(lfin); o("\n")
+      emit_label(ladd)
+      o("  mov r8, 4607182418800017408\n  movq xmm3, r8\n")
+      o("  addsd xmm1, xmm3\n")
+      emit_label(lfin)
+    }
+    o("  movq rax, xmm1\n")
+    o("  mov rcx, -9223372036854775808\n  and rcx, rdx\n")
+    o("  or rax, rcx\n")
+    emit_label(ldone)
+  } else {
+    o("  mv t3, a0\n")
+    o("  li t1, 9223372036854775807\n  and t1, t1, a0\n")
+    o("  li t2, 4841369599423283200\n")
+    rv_branch_l("bltu t1, t2", ldone)
+    o("  fmv.d.x fa0, a0\n")
+    if code == 3 { o("  fcvt.l.d a1, fa0, rdn\n") }
+    else if code == 4 { o("  fcvt.l.d a1, fa0, rup\n") }
+    else if code == 5 { o("  fcvt.l.d a1, fa0, rne\n") }
+    else { o("  fcvt.l.d a1, fa0, rtz\n") }
+    o("  fcvt.d.l fa1, a1\n  fmv.x.d a0, fa1\n")
+    o("  li t1, -9223372036854775808\n  and t1, t1, t3\n")
+    o("  or a0, a0, t1\n")
+    emit_label(ldone)
+  }
+}
 fn gen_call(e:i64) !io {
   off := noff[e]
   n := nnlen[e]
@@ -5658,6 +6017,10 @@ fn gen_call(e:i64) !io {
       pop_reg("a0")
     }
     call_lit("__writefile")
+    ret
+  }
+  if math1_arity(off, n) > 0 && na[e] < 0 {
+    gen_math1(e)
     ret
   }
   f := na[e]
@@ -6434,15 +6797,23 @@ fn gen_program() !io {
       if is_macos() { o(".align 3\n") } else { o(".align 8\n") }
       o(".Lf")
       on(ndx)
-      o(": .double ")
-      if na[ndx] != 0 { oc('-') }
-      o_src(noff[ndx], nnlen[ndx])
-      o("\n")
+      if na[ndx] == 2 {
+        o(": .quad ")
+        on(nval[ndx])
+        o("\n")
+      } else {
+        o(": .double ")
+        if na[ndx] != 0 { oc('-') }
+        o_src(noff[ndx], nnlen[ndx])
+        o("\n")
+      }
     }
   }
   // xorpd sign mask: 16-byte aligned, 16 bytes wide
   if is_macos() { o(".align 4\n") } else { o(".align 16\n") }
   o(".Lf_sign: .quad -9223372036854775808, 0\n")
+  if is_macos() { o(".align 4\n") } else { o(".align 16\n") }
+  o(".Lf_abs: .quad 9223372036854775807, 0\n")
   emit_bytes(".Lmsg_bounds", "trap: index out of bounds\n")
   emit_bytes(".Lmsg_div0", "trap: division by zero\n")
   emit_bytes(".Lmsg_alloc", "trap: arena exhausted\n")
@@ -8129,6 +8500,20 @@ fn w_call_expr(e:i64, want:i64) !io {
     w_release_i(1)
     ret
   }
+  if math1_arity(off, n) > 0 && na[e] < 0 {
+    a := nchild[e]
+    for a >= 0 { w_expr(a, TY_F64); a = nnext[a] }
+    c := math1_code(off, n)
+    if c == 2 { w_e(0x99) }
+    else if c == 4 { w_e(0x9b) }
+    else if c == 3 { w_e(0x9c) }
+    else if c == 6 { w_e(0x9d) }
+    else if c == 5 { w_e(0x9e) }
+    else if c == 1 { w_e(0x9f) }
+    else if c == 7 { w_e(0xa4) }
+    else { w_e(0xa5) }
+    ret
+  }
   f := na[e]
   sret_off := 0 - 1
   if fextern[f] == 0 && is_agg_ty(fret[f]) {
@@ -9659,6 +10044,20 @@ fn float_prelude() -> []u8 {
   // identical text to tokc.py FLOAT_PRELUDE
   ret "\n// ---- float printing prelude (injected by tokc) ----\nfn __tok_out_s(s:[]u8, err:bool) !io {\n  if err { eprint(s) } else { print(s) }\n}\nfn __tok_out_i(v:i64, err:bool) !io {\n  if err { eprint(v) } else { print(v) }\n}\nfn __tok_print_fixed(x:f64, err:bool) !io {\n  ip := i64(x)\n  frac := i64((x - f64(ip)) * 1000000.0 + 0.5)\n  if frac == 1000000 { ip += 1; frac = 0 }\n  __tok_out_i(ip, err)\n  __tok_out_s(\".\", err)\n  if frac == 0 { __tok_out_s(\"0\", err); ret }\n  buf := alloc(u8, 6)\n  d := 100000\n  for i in 0..6 {\n    buf[i] = u8(48 + frac / d)\n    frac = frac % d\n    d = d / 10\n  }\n  n := 6\n  for n > 1 && buf[n - 1] == '0' { n -= 1 }\n  __tok_out_s(sub(buf, 0, n), err)\n}\nfn __tok_print_f64(x:f64) !io { __tok_f64(x, false) }\nfn __tok_eprint_f64(x:f64) !io { __tok_f64(x, true) }\nfn __tok_f64(x:f64, err:bool) !io {\n  if x != x { __tok_out_s(\"nan\", err); ret }\n  if x == 0.0 {\n    if 1.0 / x < 0.0 { __tok_out_s(\"-0.0\", err) }\n    else { __tok_out_s(\"0.0\", err) }\n    ret\n  }\n  if x < 0.0 { __tok_out_s(\"-\", err); x = 0.0 - x }\n  if x / 2.0 == x { __tok_out_s(\"inf\", err); ret }\n  e := 0\n  if x >= 1000000000000000.0 || x < 0.0001 {\n    for x >= 10.0 { x = x / 10.0; e += 1 }\n    for x < 1.0 { x = x * 10.0; e -= 1 }\n    __tok_print_fixed(x, err)\n    __tok_out_s(\"e\", err)\n    __tok_out_i(e, err)\n    ret\n  }\n  __tok_print_fixed(x, err)\n}\n"
 }
+fn prog_word_at(i:i64, lit:[]u8) -> bool {
+  if i + len(lit) > prog_len { ret false }
+  for j in 0..len(lit) {
+    if prog[i + j] != lit[j] { ret false }
+  }
+  if i > 0 && (is_alpha(prog[i - 1]) || is_digit(prog[i - 1])) {
+    ret false
+  }
+  k := i + len(lit)
+  if k < prog_len && (is_alpha(prog[k]) || is_digit(prog[k])) {
+    ret false
+  }
+  ret true
+}
 fn needs_float_prelude() -> bool {
   // mirrors tokc.py _needs_float_prelude on the expanded program
   for i in 0..prog_len {
@@ -9670,6 +10069,21 @@ fn needs_float_prelude() -> bool {
       after_ok := i + 3 >= prog_len || !(is_alpha(prog[i + 3]) ||
                                          is_digit(prog[i + 3]))
       if before_ok && after_ok { ret true }
+    }
+    // math builtin call: result is f64 even with no f64
+    // literal/type in sight (print(sqrt(2)))
+    if prog_word_at(i, "sqrt") || prog_word_at(i, "fabs") ||
+       prog_word_at(i, "floor") || prog_word_at(i, "ceil") ||
+       prog_word_at(i, "round") || prog_word_at(i, "trunc") ||
+       prog_word_at(i, "fmin") || prog_word_at(i, "fmax") ||
+       prog_word_at(i, "sin") || prog_word_at(i, "cos") ||
+       prog_word_at(i, "tan") || prog_word_at(i, "asin") ||
+       prog_word_at(i, "acos") || prog_word_at(i, "atan") ||
+       prog_word_at(i, "atan2") || prog_word_at(i, "exp") ||
+       prog_word_at(i, "log") || prog_word_at(i, "log2") ||
+       prog_word_at(i, "log10") || prog_word_at(i, "pow") ||
+       prog_word_at(i, "hypot") {
+      ret true
     }
     if is_digit(c) && i + 2 < prog_len && prog[i + 1] == '.' &&
        is_digit(prog[i + 2]) {
@@ -9793,6 +10207,7 @@ fn main() !io {
   }
   lex()
   parse_program()
+  inject_libm()
   check_program()
   if target != 5 { optimise() }
   gen_program()

@@ -428,6 +428,43 @@ RANGES={"u8":(0,255),"i32":(-2**31,2**31-1),"i64":(-2**63,2**63-1)}
 BUILTINS={"print","eprint","len","alloc","sub","readfile","writefile",
           "nargs","arg","exit","addr","arena_mark","arena_reset",
           "ok","err","tryreadfile","trywritefile"}
+# Math builtins (SPEC section 4): f64 -> f64, pure (no !io).
+# Unlike BUILTINS these names are NOT reserved: a user fn or
+# extern fn with the same name shadows the builtin, so existing
+# code that declares `extern fn sqrt(...)` keeps compiling.
+# Stage 1 lowers to hardware instructions on every target;
+# stage 2 (LIBM) lowers to an auto-declared extern libm call
+# (see _inject_libm) and needs a libc/libm at link time.
+MATH1={"sqrt":1,"fabs":1,"floor":1,"ceil":1,"round":1,"trunc":1,
+       "fmin":2,"fmax":2}
+LIBM={"sin":1,"cos":1,"tan":1,"asin":1,"acos":1,"atan":1,
+      "exp":1,"log":1,"log2":1,"log10":1,
+      "atan2":2,"pow":2,"hypot":2}
+def _math1_fold(name,vals):
+    """Exact stage-1 result for literal arguments (optimiser).
+    round is round-half-to-even; fmin/fmax propagate NaN and
+    order -0 below +0; sqrt of a negative is NaN. NaN payloads
+    are unspecified (hardware and fold may differ in bits)."""
+    import math
+    x=vals[0]
+    if name=="sqrt":
+        return math.sqrt(x) if x>=0 or x==0 else float("nan")
+    if name=="fabs": return math.fabs(x)
+    if name in ("floor","ceil","round","trunc"):
+        if x!=x or x in (float("inf"),float("-inf")) or \
+           abs(x)>=2.0**52:
+            return x
+        r=float({"floor":math.floor,"ceil":math.ceil,
+                 "trunc":math.trunc}[name](x)) \
+            if name!="round" else float(round(x))
+        return math.copysign(r,x) if r==0 else r
+    y=vals[1]
+    if x!=x or y!=y: return float("nan")
+    if x==y:  # also settles -0 vs +0
+        sx=math.copysign(1.0,x); sy=math.copysign(1.0,y)
+        if name=="fmin": return x if sx<sy else y
+        return x if sx>sy else y
+    return min(x,y) if name=="fmin" else max(x,y)
 def is_result(t): return t.startswith("!")
 def result_inner(t): return t[1:]
 
@@ -1052,6 +1089,13 @@ class Checker:
                 s.fits("[]u8",args[0],line,"writefile path")
                 s.fits("[]u8",args[1],line,"writefile data")
                 return "bool"
+            if name not in s.fns and name in MATH1:
+                if len(args)!=MATH1[name]:
+                    raise Err(f"{name} takes {MATH1[name]} f64 "
+                              f"argument(s), got {len(args)}",line)
+                for a in args:
+                    s.fits("f64",a,line,f"{name} argument")
+                return "f64"
             if name not in s.fns: raise Err(f"unknown function {name}",line)
             f=s.fns[name]
             if f[5] and not s.fn[5]:
@@ -1366,6 +1410,9 @@ class Gen:
         if tag=="bin" and e[2] in ("+","-","*","/"):
             return s.pure_f(e[3]) and s.pure_f(e[4])
         if tag=="un" and e[2]=="-": return s.pure_f(e[3])
+        if tag=="call" and e[2] in ("sqrt","fabs","fmin","fmax") \
+           and e[2] not in s.fns:
+            return all(s.pure_f(a) for a in e[3])
         if tag in ("float","int","var"): return True
         if tag in ("index","field"):
             def has_call(x):
@@ -1379,6 +1426,9 @@ class Gen:
         if e[0]=="bin":
             return 1+max(s.f_depth(e[3]),s.f_depth(e[4]))
         if e[0]=="un": return s.f_depth(e[3])
+        if e[0]=="call" and len(e[3])==2:
+            return 1+max(s.f_depth(e[3][0]),s.f_depth(e[3][1]))
+        if e[0]=="call": return s.f_depth(e[3][0])
         return 0
     def eval_f(s,e,depth):
         """Evaluate pure f64 tree e into FTEMP[depth]."""
@@ -1411,6 +1461,13 @@ class Gen:
                    "/":"fdiv"}[e[2]]
                 t.e(f"  {m}.d {dst}, {dst}, {src}")
             return
+        elif e[0]=="call":  # sqrt/fabs/fmin/fmax, in-register
+            s.eval_f(e[3][0],depth)
+            if len(e[3])==2: s.eval_f(e[3][1],depth+1)
+            s.math1_regs(e[2],dst,
+                         s.FTEMP[t.arch][depth+1]
+                         if len(e[3])==2 else None)
+            return
         elif e[0]=="un":  # unary minus: flip the sign bit
             s.eval_f(e[3],depth)
             if t.arch=="x86":
@@ -1441,6 +1498,179 @@ class Gen:
             else: t.e("  fmv.x.d a0, fa1")
             t.store_local(off)
         return True
+    def math1_regs(s,name,dst,src):
+        """sqrt/fabs/fmin/fmax with operands already in float
+        registers (dst = left/only, src = right). fmin/fmax
+        propagate NaN and order -0 below +0 on every target:
+        RISC-V fmin.d/fmax.d already order the zeros but return
+        the non-NaN operand, so NaN is checked first there;
+        x86 minsd/maxsd return the second operand on NaN or
+        equal zeros, so the fixup is explicit."""
+        t=s.t
+        if t.arch=="x86":
+            if name=="sqrt": t.e(f"  sqrtsd {dst}, {dst}")
+            elif name=="fabs":
+                m=s.fconst(9223372036854775807)
+                t.e(f"  andpd {dst}, [rip+.Lf{m}]")
+            else:
+                lnan=s.new_label("mnan"); ldone=s.new_label("mdone")
+                leq=s.new_label("meq")
+                t.e(f"  ucomisd {dst}, {src}")
+                t.e(f"  jp {lnan}")
+                t.e(f"  {'ja' if name=='fmin' else 'jb'} {ldone}2")
+                t.e(f"  je {leq}")
+                t.e(f"  jmp {ldone}")
+                t.label(ldone+"2"); t.e(f"  movaps {dst}, {src}")
+                t.e(f"  jmp {ldone}")
+                t.label(leq)
+                t.e(f"  {'orpd' if name=='fmin' else 'andpd'} "
+                    f"{dst}, {src}")
+                t.e(f"  jmp {ldone}")
+                t.label(lnan); t.e(f"  addsd {dst}, {src}")
+                t.label(ldone)
+        else:  # riscv
+            if name=="sqrt": t.e(f"  fsqrt.d {dst}, {dst}")
+            elif name=="fabs": t.e(f"  fabs.d {dst}, {dst}")
+            else:
+                lnan=s.new_label("mnan"); ldone=s.new_label("mdone")
+                t.e(f"  feq.d t1, {dst}, {dst}")
+                t.e(f"  feq.d t2, {src}, {src}")
+                t.e("  and t1, t1, t2")
+                t.branch_far("bnez t1",lnan)
+                t.e(f"  {'fmin' if name=='fmin' else 'fmax'}.d "
+                    f"{dst}, {dst}, {src}")
+                t.jmp(ldone)
+                t.label(lnan); t.e(f"  fadd.d {dst}, {dst}, {src}")
+                t.label(ldone)
+    def gen_math1(s,name,args):
+        """Stage-1 math builtin, generic path: argument bits in
+        the primary register, result bits back in the primary.
+        floor/ceil/round/trunc: x86-64 baseline is SSE2 (no
+        roundsd guarantee), so guard |x|>=2^52 / inf / NaN to
+        identity, then cvttsd2si+cvtsi2sd (exact below 2^52)
+        plus a one-step adjustment; RISC-V uses fcvt.l.d with
+        the matching rounding mode under the same guard;
+        arm64 has frintm/p/n/z. round is half-to-even."""
+        t=s.t
+        if len(args)==2:
+            s.expr(args[0],"f64"); t.push(); s.expr(args[1],"f64")
+        else:
+            s.expr(args[0],"f64")
+        if t.arch=="arm64":
+            if len(args)==2:
+                t.pop("x2"); t.e("  fmov d1, x2"); t.e("  fmov d0, x0")
+                t.e(f"  {'fmin' if name=='fmin' else 'fmax'} d0, d1, d0")
+            elif name=="fabs":
+                t.e("  fmov d0, x0"); t.e("  fabs d0, d0")
+            elif name=="sqrt":
+                t.e("  fmov d0, x0"); t.e("  fsqrt d0, d0")
+            else:
+                m={"floor":"frintm","ceil":"frintp",
+                   "round":"frintn","trunc":"frintz"}[name]
+                t.e("  fmov d0, x0"); t.e(f"  {m} d0, d0")
+            t.e("  fmov x0, d0"); return
+        if name=="fabs":
+            if t.arch=="x86":
+                t.e("  mov rcx, 9223372036854775807")
+                t.e("  and rax, rcx")
+            else:
+                t.e("  li t1, 9223372036854775807")
+                t.e("  and a0, a0, t1")
+            return
+        if name=="sqrt":
+            if t.arch=="x86":
+                t.e("  movq xmm0, rax"); t.e("  sqrtsd xmm0, xmm0")
+                t.e("  movq rax, xmm0")
+            else:
+                t.e("  fmv.d.x fa0, a0"); t.e("  fsqrt.d fa0, fa0")
+                t.e("  fmv.x.d a0, fa0")
+            return
+        if name in ("fmin","fmax"):
+            if t.arch=="x86":
+                t.pop("rcx")
+                t.e("  movq xmm1, rcx"); t.e("  movq xmm0, rax")
+                s.math1_regs(name,"xmm1","xmm0")
+                t.e("  movq rax, xmm1")
+            else:
+                t.pop("t3")
+                t.e("  fmv.d.x fa1, t3"); t.e("  fmv.d.x fa0, a0")
+                s.math1_regs(name,"fa1","fa0")
+                t.e("  fmv.x.d a0, fa1")
+            return
+        # floor / ceil / round / trunc
+        ldone=s.new_label("rnd")
+        if t.arch=="x86":
+            t.e("  mov rdx, rax")            # original bits (sign)
+            t.e("  mov rcx, 9223372036854775807")
+            t.e("  and rcx, rax")
+            t.e("  mov r8, 4841369599423283200")  # bits of 2^52
+            t.e("  cmp rcx, r8"); t.e(f"  jae {ldone}")
+            t.e("  movq xmm0, rax")
+            t.e("  cvttsd2si rcx, xmm0")     # trunc, exact here
+            t.e("  cvtsi2sd xmm1, rcx")
+            if name in ("floor","ceil"):
+                # floor: trunc > x (negative fraction) -> -1
+                # ceil:  x > trunc (positive fraction) -> +1
+                if name=="floor": t.e("  ucomisd xmm1, xmm0")
+                else: t.e("  ucomisd xmm0, xmm1")
+                lskip=s.new_label("rndskip")
+                t.e(f"  jbe {lskip}")
+                t.e("  mov r8, 4607182418800017408")  # 1.0
+                t.e("  movq xmm2, r8")
+                t.e("  subsd xmm1, xmm2" if name=="floor"
+                    else "  addsd xmm1, xmm2")
+                t.label(lskip)
+            elif name=="round":
+                # diff = x - trunc in (-1,1); step away from
+                # zero past .5, and on an exact .5 tie step
+                # only when trunc is odd (half-to-even)
+                ladd=s.new_label("rndadd"); lsub=s.new_label("rndsub")
+                lfin=s.new_label("rndfin")
+                t.e("  movaps xmm2, xmm0"); t.e("  subsd xmm2, xmm1")
+                t.e("  mov r8, 4602678819172646912")  # 0.5
+                t.e("  movq xmm3, r8")
+                t.e("  ucomisd xmm2, xmm3"); t.e(f"  ja {ladd}")
+                t.e("  mov r8, -4620693217682128896")  # -0.5 bits
+                t.e("  movq xmm3, r8")
+                t.e("  ucomisd xmm2, xmm3"); t.e(f"  jb {lsub}")
+                t.e("  ucomisd xmm2, xmm3"); t.e(f"  je {lfin}2")
+                t.e("  mov r8, 4602678819172646912")
+                t.e("  movq xmm3, r8")
+                t.e("  ucomisd xmm2, xmm3"); t.e(f"  jne {lfin}")
+                t.label(lfin+"2")
+                t.e("  test rcx, 1"); t.e(f"  jz {lfin}")
+                t.e("  xorpd xmm3, xmm3")
+                t.e("  ucomisd xmm2, xmm3"); t.e(f"  ja {ladd}")
+                t.label(lsub)
+                t.e("  mov r8, 4607182418800017408")
+                t.e("  movq xmm3, r8"); t.e("  subsd xmm1, xmm3")
+                t.e(f"  jmp {lfin}")
+                t.label(ladd)
+                t.e("  mov r8, 4607182418800017408")
+                t.e("  movq xmm3, r8"); t.e("  addsd xmm1, xmm3")
+                t.label(lfin)
+            t.e("  movq rax, xmm1")
+            # signed zero: a zero result takes x's sign
+            # (floor(-0.5)=-1 and friends are nonzero, and a
+            # positive result only comes from a positive x)
+            t.e("  mov rcx, -9223372036854775808")
+            t.e("  and rcx, rdx"); t.e("  or rax, rcx")
+            t.label(ldone)
+        else:  # riscv
+            t.e("  mv t3, a0")               # original bits (sign)
+            t.e("  li t1, 9223372036854775807")
+            t.e("  and t1, t1, a0")
+            t.e("  li t2, 4841369599423283200")  # bits of 2^52
+            t.branch_far("bltu t1, t2",ldone)
+            t.e("  fmv.d.x fa0, a0")
+            rm={"floor":"rdn","ceil":"rup","round":"rne",
+                "trunc":"rtz"}[name]
+            t.e(f"  fcvt.l.d a1, fa0, {rm}")
+            t.e("  fcvt.d.l fa1, a1")
+            t.e("  fmv.x.d a0, fa1")
+            t.e("  li t1, -9223372036854775808")
+            t.e("  and t1, t1, t3"); t.e("  or a0, a0, t1")
+            t.label(ldone)
     def spill_fregs(s):
         # x86-64 SysV/macOS: xmm regs are caller-saved, so a
         # callee (Tok, runtime or extern C) may clobber xmm8-15.
@@ -1755,6 +1985,7 @@ class Gen:
             return rt if lt=="int" else lt
         if tag=="call":
             if e[2] in INTS or e[2]=="f64": return e[2]
+            if e[2] in MATH1 and e[2] not in s.fns: return "f64"
             if e[2] in ("len","addr","arena_mark"): return "i64"
             if e[2]=="alloc": return "[]"+e[3][0][2]
             if e[2] in ("print","eprint","exit","arena_reset"): return "void"
@@ -1830,8 +2061,8 @@ class Gen:
             bs=txt.encode()
             t.e("  .byte "+",".join(str(b) for b in bs) if bs else "  .byte 0")
         for i,bits in enumerate(s.fconsts):
-            if bits==-9223372036854775808:
-                # xorpd sign mask: memory operand must be
+            if bits in (-9223372036854775808,9223372036854775807):
+                # xorpd/andpd masks: memory operand must be
                 # 16-byte aligned, and 16 bytes wide
                 al=".align 4" if t.os=="macos" else ".align 16"
                 t.e(al); t.e(f".Lf{i}: .quad {bits}, 0")
@@ -3671,6 +3902,8 @@ class Gen:
                 else:
                     t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
                 s.call("__trywritefile"); return
+            if name in MATH1 and name not in s.fns:
+                s.gen_math1(name,args); return
             f=s.fns[name]
             if f[6] is None:
                 # extern fn: the platform C ABI. A slice crosses
@@ -5249,6 +5482,7 @@ class WasmGen:
         if tag=="call":
             name=e[2]
             if name in INTS or name=="f64": return name
+            if name in MATH1 and name not in s.fns: return "f64"
             if name in ("len","addr","arena_mark","nargs"):
                 return "i64"
             if name=="alloc": return "[]"+e[3][0][2]
@@ -6216,6 +6450,12 @@ class WasmGen:
             s.push_temp(off)
             s.release_i()
             return
+        if name in MATH1 and name not in s.fns:
+            for a in args: s.expr(a,"f64")
+            s.e({"fabs":0x99,"ceil":0x9b,"floor":0x9c,
+                 "trunc":0x9d,"round":0x9e,"sqrt":0x9f,
+                 "fmin":0xa4,"fmax":0xa5}[name])
+            return
         f=s.fns[name]
         sret_off=None
         if f[6] is not None and is_agg(f[4],s.types):
@@ -6551,8 +6791,45 @@ fn __tok_f64(x:f64, err:bool) !io {
   __tok_print_fixed(x, err)
 }
 """
+def _inject_libm(fns,target_name,lib):
+    """Stage-2 math builtins: a call to sin/cos/.../pow with no
+    user fn/extern of that name becomes an auto-declared extern
+    libm call, so the ordinary extern path (C ABI, libc entry,
+    link) applies. Targets with no libm (bare-metal riscv64,
+    the wasm host contract) are a compile error naming the
+    target, unless --lib (the host provides the symbol). A
+    user-declared extern of the same name shadows this and is
+    the linker's problem, as for any bare-metal extern."""
+    defined={f[2] for f in fns if f[0]=="fn"}
+    used={}
+    def scan(x):
+        if isinstance(x,tuple):
+            if len(x)>=4 and x[0]=="call" and x[2] in LIBM and \
+               x[2] not in defined and x[2] not in used:
+                used[x[2]]=x[1]
+            for y in x: scan(y)
+        elif isinstance(x,list):
+            for y in x: scan(y)
+    for f in fns: scan(f)
+    for name,line in used.items():
+        if not lib and target_name in ("riscv64","wasm"):
+            raise Err(f"{name} is a libm builtin and target "
+                      f"{target_name} has no libm (no libc); use a "
+                      f"stage-1 builtin (sqrt/fabs/floor/ceil/"
+                      f"round/trunc/fmin/fmax), declare "
+                      f"`extern fn {name}` and provide it "
+                      f"yourself, or build --lib for a host that "
+                      f"links libm",line)
+        params=[("x","f64")] if LIBM[name]==1 else \
+               [("x","f64"),("y","f64")]
+        fns.append(("fn",line,name,params,"f64",False,None,False))
+    return fns
+
 def _needs_float_prelude(src):
-    return re.search(r"\bf64\b|\d\.\d|\d[eE][+-]?\d",src) is not None
+    return re.search(r"\bf64\b|\d\.\d|\d[eE][+-]?\d"
+                     r"|\b(?:sqrt|fabs|floor|ceil|round|trunc|fmin|fmax"
+                     r"|sin|cos|tan|asin|acos|atan|atan2|exp|log|log2"
+                     r"|log10|pow|hypot)\s*\(",src) is not None
 
 def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
                    arena_mib=64):
@@ -6563,6 +6840,7 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
         src=src.rstrip()+"\n"+FLOAT_PRELUDE
     lines=src.splitlines()
     fns=Parser(lex(src),lines).parse_program()
+    fns=_inject_libm(fns,target_name,lib)
     Checker(fns,lib=lib).run()
     # argument-register budget differs per target; check BEFORE
     # optimisation so inlining/dead-function elimination cannot
@@ -6648,8 +6926,11 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
                     "/opt/riscv64-linux-musl-cross); assembly is "
                     "written, link it with e.g. "
                     "riscv64-linux-musl-gcc -static prog.s -o prog")
+            extra=["-lm"] if set(_undefined_calls(asm)) & (set(LIBM) | set(MATH1)) \
+                  else []
             subprocess.run([cc,"-static",obj,"-o",exe_path]+
-                           [f"-l{lib}" for lib in libs],check=True)
+                           [f"-l{lib}" for lib in libs]+extra,
+                           check=True)
         else:
             # own _start + syscalls: static ELF, no libc at all
             subprocess.run([_tool("ld.lld"),"-static","-e","_start",
@@ -6713,8 +6994,11 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
             # C runtime + libc (and any --link libraries): the
             # generated main is called by crt, which initialises
             # libc before any extern fn runs.
+            extra=["-lm"] if set(_undefined_calls(asm)) & (set(LIBM) | set(MATH1)) \
+                  else []
             subprocess.run([_tool("clang"),obj,"-o",exe_path]+
-                           [f"-l{lib}" for lib in libs],check=True)
+                           [f"-l{lib}" for lib in libs]+extra,
+                           check=True)
         else:
             subprocess.run(["ld","-o",exe_path,obj],check=True)
 
@@ -6844,7 +7128,8 @@ def optimise(fns):
         def has_call(e):
             if isinstance(e,list): return any(has_call(x) for x in e)
             return isinstance(e,tuple) and (
-                (e[0]=="call" and e[2] not in INTS and e[2]!="len") or
+                (e[0]=="call" and e[2] not in INTS and e[2]!="len"
+                 and not (e[2] in MATH1 and e[2] not in by_name)) or
                 any(has_call(x) for x in e[2:]))
         # never inline a body that reads a global: at the call
         # site that name may be shadowed by a local, and the
@@ -6884,6 +7169,17 @@ def optimise(fns):
                 return ("int",e[1],len(e[3][0][2]))
             if e[2]=="i64" and e[3][0][0]=="int":
                 return ("int",e[1],_wrap64(e[3][0][2]))
+            if e[2] in MATH1 and e[2] not in by_name:
+                def _flit(a):
+                    if a[0]=="float": return a[2]
+                    if a[0]=="int": return float(a[2])
+                    if a[0]=="un" and a[2]=="-":
+                        v=_flit(a[3])
+                        return -v if v is not None else None
+                    return None
+                vals=[_flit(a) for a in e[3]]
+                if all(v is not None for v in vals):
+                    return ("float",e[1],_math1_fold(e[2],vals))
             # u8(x)/i32(x) of a literal is NOT folded to a bare
             # int: the literal is untyped, so the declaration /
             # return / element would silently become i64 and

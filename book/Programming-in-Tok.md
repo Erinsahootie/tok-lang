@@ -2299,6 +2299,18 @@ SPEC §9.
 | `nargs` | `nargs() -> i64` | yes | includes program name; 0 on bare metal |
 | `arg` | `arg(n:i64) -> []u8` | yes | empty slice out of range |
 | `exit` | `exit(code:i64)` | yes | never returns |
+| `sqrt` `fabs` `floor` `ceil` `round` `trunc` | `sqrt(x:f64) -> f64` | no | hardware math, every target; `round` is half-to-even |
+| `fmin` `fmax` | `fmin(x:f64, y:f64) -> f64` | no | NaN propagates; `-0.0` below `+0.0` |
+| `sin` `cos` `tan` `asin` `acos` `atan` `exp` `log` `log2` `log10` `atan2` `pow` `hypot` | `sin(x:f64) -> f64` | no | libm builtins, no `extern fn` needed; libc targets only |
+
+Math builtins are pure (no `!io`) and take `f64` (integer
+literals adapt; write `f64(x)` for an `i64` variable). The
+first two rows compile to hardware instructions everywhere,
+including bare-metal RISC-V and wasm. The libm row calls the
+platform math library, so it needs a libc target; on
+bare-metal `riscv64` or `wasm` the compiler says so instead of
+failing at link time. Defining your own `fn sqrt(...)` shadows
+the builtin — the names are not reserved.
 
 ## Appendix B: Grammar summary
 

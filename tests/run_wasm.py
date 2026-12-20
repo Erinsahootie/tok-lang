@@ -56,6 +56,12 @@ CASES = [
                 ' print((0 - 256) >> 4); print(" ");'
                 ' y := 5; y <<= 3; y >>= 2; y &= 12; y |= 3;'
                 ' y ^= 1; print(y); print("\\n") }'),
+    ("math1", "fn main() !io { x := 2.0; print(sqrt(x));"
+              ' print(" "); print(floor(-1.5)); print(" ");'
+              ' print(round(-1.5)); print(" ");'
+              ' print(fmin(1.0, 2.0)); print(" ");'
+              ' print(1.0 / fmax(-0.0, 0.0)); print(" ");'
+              ' print(sqrt(-1.0)); print("\\n") }'),
     ("fib", "fn fib(n:i64) -> i64 { if n < 2 { ret n }"
             " ret fib(n-1) + fib(n-2) }"
             'fn main() !io { print(fib(20)); print("\\n") }'),

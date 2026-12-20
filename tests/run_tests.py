@@ -249,6 +249,57 @@ fn main() !io {
   print(2.5e-7); print("\\n")
 }
 """, "3.75 12.566371 0.3 3.333333 9 3.5 inf nan -0.0 1.5e20 2.5e-7\n", 0),
+ ("math1", """
+fn main() !io {
+  x := 2.0
+  print(sqrt(x)); print(" ")
+  print(sqrt(16.0)); print(" ")
+  print(fabs(-3.5)); print(" ")
+  print(floor(-1.5)); print(" ")
+  print(ceil(-1.5)); print(" ")
+  print(round(2.5)); print(" ")
+  print(round(3.5)); print(" ")
+  print(round(-2.5)); print(" ")
+  print(trunc(-1.9)); print(" ")
+  print(fmin(1.0, 2.0)); print(" ")
+  print(fmax(1.0, 2.0)); print(" ")
+  print(sqrt(2)); print("\\n")
+}
+""", "1.414214 4.0 3.5 -2.0 -1.0 2.0 4.0 -2.0 -1.0 1.0 2.0 1.414214\n", 0),
+ ("math1-edges", """
+fn show(x:f64) !io { print(x); print(" ") }
+fn main() !io {
+  nan := 0.0 / 0.0
+  inf := 1.0 / 0.0
+  xs := alloc(f64, 6)
+  xs[0] = -0.5; xs[1] = -1.5; xs[2] = 2.5
+  xs[3] = 2251799813685248.5; xs[4] = 1e300; xs[5] = -0.0
+  for i in 0..6 {
+    x := xs[i]
+    show(floor(x)); show(ceil(x)); show(round(x)); show(trunc(x))
+    show(1.0 / ceil(x)); show(1.0 / round(x)); print("\\n")
+  }
+  show(sqrt(-1.0)); show(1.0 / sqrt(-0.0)); show(floor(nan))
+  show(ceil(inf)); show(round(0.0 - inf)); show(fmin(nan, 1.0))
+  show(fmin(1.0, nan)); show(fmax(nan, 1.0))
+  show(1.0 / fmin(-0.0, 0.0)); show(1.0 / fmax(-0.0, 0.0))
+  show(fabs(-0.0)); print("\\n")
+  a := 3.0; b := 4.0
+  show(sqrt(a * a + b * b))
+  show(fabs(a - b) + fmin(a, b) * fmax(a, b)); print("\\n")
+}
+""", "-1.0 -0.0 -0.0 -0.0 -inf -inf \n"
+     "-2.0 -1.0 -2.0 -1.0 -1.0 -0.5 \n"
+     "2.0 3.0 2.0 2.0 0.333333 0.5 \n"
+     "2.2518e15 2.2518e15 2.2518e15 2.2518e15 4.440892e-16 4.440892e-16 \n"
+     "1.0e300 1.0e300 1.0e300 1.0e300 10.0e-301 10.0e-301 \n"
+     "-0.0 -0.0 -0.0 -0.0 -inf -inf \n"
+     "nan -inf nan inf -inf nan nan nan -inf inf 0.0 \n"
+     "5.0 13.0 \n", 0),
+ ("math-shadow", """
+fn sqrt(x:f64) -> f64 { ret x + 100.0 }
+fn main() !io { print(sqrt(1.0)); print("\\n") }
+""", "101.0\n", 0),
  ("floats-compare-slice", """
 fn main() !io {
   xs := [1.5, 2.5, 3.0]
@@ -454,6 +505,12 @@ ERR_CASES = [
  ("shift-f64-count", "fn main() !io { print(1 << 1.5) }", "i64-only"),
  ("bitwise-compound-u8", "fn main() !io { x := u8(3); x &= 1; print(x) }",
   "i64-only"),
+ ("math-i64-arg", "fn main() !io { x := 3; print(sqrt(x)) }",
+  "expected f64, got i64"),
+ ("math-arity", "fn main() !io { print(fmin(1.0)) }",
+  "fmin takes 2"),
+ ("math-libm-bare", "fn main() !io { print(sin(1.0)) }",
+  "target riscv64 has no libm"),
  ("float-mod", "fn main() !io { print(1.5 % 1.0) }", "% needs integers"),
  ("float-int-mix", "fn main() !io { x := 1; print(x + 1.5) }", "differ"),
  ("err-match-not-exhaustive", "fn f() -> !i64 { ret ok(1) } fn main() !io { print(match f() { Ok(v) => v }) }", "not exhaustive"),
@@ -493,6 +550,13 @@ EXTERN_CASES = [
   "fn add(a:i64, b:i64) -> i64 { ret a + b }"
   'fn main() !io { print(add(100, labs(0-5) + labs(0-7)));'
   ' print("\\n") }', "112\n", 0),
+ ("libm-builtins",
+  'fn main() !io { print(sin(1.0)); print(" ");'
+  ' print(pow(2.0, 10.0)); print(" "); print(hypot(3.0, 4.0));'
+  ' print(" "); print(log2(8.0)); print(" ");'
+  ' print(exp(0.0)); print(" "); print(atan2(1.0, 1.0));'
+  ' print("\\n") }',
+  "0.841471 1024.0 5.0 3.0 1.0 0.785398\n", 0),
  ("extern-void-bool", "extern fn srand(seed:u8) !io\n"
   "fn main() !io { srand(1); xs := [1,2];"
   ' print(addr(xs) != 0); print("\\n") }', "true\n", 0),

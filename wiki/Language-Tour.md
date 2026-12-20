@@ -85,6 +85,14 @@ add no newline, and need no format string. Host builtins (all
 filesystem or argv, so these return defined failure (empty slice
 / `false` / 0) instead of crashing.
 
+Math builtins are pure `f64 -> f64` calls: `sqrt`, `fabs`,
+`floor`, `ceil`, `round` (half-to-even), `trunc`, `fmin`, and
+`fmax` are hardware instructions on every target; `sin`, `cos`,
+`tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log2`,
+`log10`, `pow`, and `hypot` call libm with no `extern fn`
+declaration needed (libc targets only — bare-metal RISC-V and
+wasm give a compile error naming the target).
+
 ## Structs, enums, match
 
 ```tok

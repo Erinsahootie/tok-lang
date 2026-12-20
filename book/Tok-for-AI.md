@@ -577,6 +577,15 @@ Output: `99 2 hi!` then newline — `ys` aliases `xs`.
 | `nargs()` | → i64 | yes | argument count **including program name** |
 | `arg(n)` | i64 → []u8 | yes | argv[n]; empty slice if out of range (incl. negative) |
 | `exit(code)` | i64 → void | yes | terminate immediately, low byte is exit code; never returns |
+| `sqrt(x)` `fabs(x)` `floor(x)` `ceil(x)` `round(x)` `trunc(x)` | f64 → f64 | no | hardware on every target; `round` half-to-even; signed zero preserved; NaN/inf pass through; `sqrt(-1)` NaN, `sqrt(-0.0)` = `-0.0` |
+| `fmin(x,y)` `fmax(x,y)` | f64,f64 → f64 | no | hardware; NaN propagates (either order); `-0.0` orders below `+0.0` |
+| `sin cos tan asin acos atan exp log log2 log10` (1 arg), `atan2 pow hypot` (2 args) | f64 → f64 | no | libm builtins: auto-declared extern, no declaration needed; libc targets only — bare-metal `riscv64`/`wasm` compile error naming the target (unless `--lib`); precision is platform libm's |
+
+Math names are **not reserved**: a user `fn`/`extern fn` named
+`sqrt` (etc.) shadows the builtin. An `i64` variable argument is
+a compile error (`sqrt argument: expected f64, got i64 ... write
+f64(x)`); integer literals adapt (`sqrt(2)`). Stage-1 calls
+constant-fold exactly under the optimiser; stage-2 never folds.
 
 Arity/type errors are exact: `print(x) takes one argument`,
 `print cannot print []i64`, `len(xs) takes one slice`,

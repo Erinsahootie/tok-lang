@@ -246,7 +246,16 @@ fn main() !io {
 - `alloc(T, n)` allocates a slice from the arena. No GC, no
   per-object free; `arena_mark()` / `arena_reset(mark)` reclaim
   scratch space in long-running programs (SPEC §7).
-- `print(x)` prints integers, bools, and strings; no format string.
+- `print(x)` prints integers, bools, strings, and `f64`; no format
+  string.
+- Math builtins (pure, `f64 -> f64`): `sqrt fabs floor ceil round
+  trunc fmin fmax` are hardware instructions on every target
+  (`round` is half-to-even; `fmin`/`fmax` propagate NaN and order
+  `-0.0` below `+0.0`); `sin cos tan asin acos atan atan2 exp log
+  log2 log10 pow hypot` call libm with no `extern fn` declaration
+  needed (libc targets only — bare-metal RISC-V/wasm are a compile
+  error naming the target). A user function with a math name
+  shadows the builtin. See SPEC §8.
 
 Examples in `examples/`: `hello`, `fib` (recursion + slices),
 `fizzbuzz`, `primes`, `strings` (arena + mutation), `structs`

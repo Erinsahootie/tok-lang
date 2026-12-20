@@ -122,6 +122,18 @@ corpus += [
      " print(~~y); print(\" \"); print(y << 64); print(\"\\n\") }"),
 ]
 corpus += [
+    ("math1-fold-vs-runtime",
+     "fn main() !io { x := 2.0; print(sqrt(x) + sqrt(2.0) +"
+     " floor(-1.5) + round(2.5) + round(-1.5) + fmin(1.0, 2.0) +"
+     " fabs(-3.5) + trunc(-1.9)); print(\" \");"
+     " print(1.0 / fmin(-0.0, 0.0)); print(\" \");"
+     " print(sqrt(-1.0)); print(\"\\n\") }"),
+    ("math1-tree",
+     "fn main() !io { a := 3.0; b := 4.0;"
+     " print(sqrt(a * a + b * b) + fabs(a - b) * fmax(a, b));"
+     " print(\"\\n\") }"),
+]
+corpus += [
     ("vec-overlap-fwd",
      "fn main() !io { c := alloc(i64, 8);"
      " for i in 0..len(c) { c[i] = i }"

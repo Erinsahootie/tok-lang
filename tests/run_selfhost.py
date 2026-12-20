@@ -292,6 +292,12 @@ QUIRK_CASES = [
      " x -= z * 0.5; print(x); print(\" \"); print(z);"
      " print(\" \"); print(rec(50, 1.0)); print(\"\\n\") }",
      "121.857666 64.09375 191.628419\n"),
+    ("math1",
+     "fn main() !io { x := 2.0; print(sqrt(x)); print(\" \");"
+     " print(sqrt(2)); print(\" \"); print(round(-1.5));"
+     " print(\" \"); print(fmin(-0.0, 0.0)); print(\" \");"
+     " print(1.0 / fmax(-0.0, 0.0)); print(\"\\n\") }",
+     "1.414214 1.414214 -2.0 -0.0 inf\n"),
     ("alloc-not-inlined",
      "g := alloc(u8, 16)\n"
      "fn a(c:u8) -> bool { ret c >= 'a' }\n"

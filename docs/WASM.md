@@ -37,6 +37,13 @@ offsets into linear memory. Arithmetic wraps; narrow results
 are re-wrapped. Integer `/`/`%` by zero trap (below);
 `i64`-min / -1 wraps (special-cased, wasm would trap).
 Shifts mask the count mod 64, `>>` is arithmetic — as native.
+Stage-1 math builtins (`sqrt fabs floor ceil round trunc fmin
+fmax`) are the native `f64.sqrt`/`f64.abs`/`f64.floor`/
+`f64.ceil`/`f64.nearest`/`f64.trunc`/`f64.min`/`f64.max`
+instructions (SPEC §8 semantics match wasm exactly); stage-2
+libm builtins (`sin`, `pow`, ...) are a compile error naming
+the target, since the host contract has no libm — declare an
+`extern fn` and provide `env.<name>` yourself if you want one.
 `f64` arithmetic/comparison is IEEE; `i64(f64)` is
 `i64.trunc_sat_f64_s` (saturates, NaN -> 0 — the wasm-defined
 result; native targets give their hardware result, SPEC §8).

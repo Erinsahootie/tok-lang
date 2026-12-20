@@ -70,6 +70,12 @@ to reclaim scratch in loops/long-running programs; `print(x)` no
 format string; globals are top-level `name := expr`;
 `extern fn` for C interop (scalar/void return, slices cross as
 ptr+len, pointers are `i64` via `addr()`, no aggregate by value).
+Math builtins (pure, f64 only, names shadowable by a user
+fn/extern): stage-1 `sqrt fabs floor ceil round trunc fmin fmax`
+hardware everywhere (round half-to-even, fmin/fmax NaN-propagating,
+-0 below +0); stage-2 `sin cos tan asin acos atan atan2 exp log
+log2 log10 pow hypot` auto-declared libm externs, libc targets
+only (bare riscv64/wasm compile error naming the target).
 `export fn` + `--lib` is the reverse: library assembly with no
 entry/`main`, `tok_init` + C-ABI wrappers for a C/Rust host
 (auto-init once, globals persist, host stack, single-threaded;

@@ -110,6 +110,29 @@ for target in TARGETS:
         except Exception as ex:
             check(tag, False, str(ex)[:300])
 
+# math builtins: stage-1 hardware + stage-2 libm (msvcrt /
+# libSystem provide sin/pow) cross-assemble+link per target
+MATH = """
+fn main() !io {
+  x := 2.0
+  print(sqrt(x) + floor(x) + round(2.5) + fmin(x, 1.0))
+  print(sin(x) + pow(x, 3.0) + hypot(3.0, 4.0))
+  print("\\n")
+}
+"""
+for target in TARGETS:
+    for opt in (True, False):
+        tag = f"math-{target}-{'opt' if opt else 'noopt'}"
+        try:
+            exe = cross_build(MATH, target, tag, opt)
+            ok = is_pe(exe) if target == "x86_64-windows" else \
+                is_macho(exe, arm=target == "arm64-macos")
+            if target == "arm64-macos":
+                ok = ok and has_codesig(exe)
+            check(tag, ok, "wrong executable format")
+        except Exception as ex:
+            check(tag, False, str(ex)[:300])
+
 # host builtins: args, files, eprint, exit — cross-link per target
 HOST = """
 fn main() !io {
