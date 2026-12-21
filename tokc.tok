@@ -3354,7 +3354,18 @@ fn scalar_slot() -> i64 {
 }
 fn slot_for(ty:i64) -> i64 {
   if is_slice_ty(ty) { ret alloc_slot(16) }
-  if is_agg_ty(ty) { ret alloc_slot((esize(ty) + 7) / 8 * 8) }
+  if is_agg_ty(ty) {
+    // 16-byte minimum: a <=16B aggregate travels in two
+    // registers and the callee spills both words into its
+    // param slot, so an 8-byte struct's slot must still
+    // reserve the second word — otherwise the spill
+    // overwrites the slot above it (saved s0 on riscv,
+    // corrupting every caller local addressed through it;
+    // Gemini batch 4, 212). Mirrors tokc.py.
+    n := (esize(ty) + 7) / 8 * 8
+    if n < 16 { n = 16 }
+    ret alloc_slot(n)
+  }
   if ty == TY_F64 && opt && nused_fregs < 8 {
     idx := nused_fregs
     used_fregs[nused_fregs] = idx
@@ -3582,6 +3593,20 @@ fn load_at(ty:i64) {
     if esize(ty) == 8 { o("  ld a0, 0(a0)\n") }
     else if esize(ty) == 4 { o("  lw a0, 0(a0)\n") }
     else { o("  lbu a0, 0(a0)\n") }
+  }
+}
+// primary = aggregate address; load its two register words
+// into primary/secondary for a <=16B call argument or return.
+// An aggregate of <=8 bytes has no second word: zero it
+// instead of reading past the object. Mirrors tokc.py.
+fn load_agg_pair(ty:i64) {
+  if esize(ty) <= 8 {
+    if is_x86() { o("  xor edx, edx\n  mov rax, [rax]\n") }
+    else { o("  li a1, 0\n  ld a0, 0(a0)\n") }
+  } else if is_x86() {
+    o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
+  } else {
+    o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
   }
 }
 fn gen_block(blk:i64) !io {
@@ -4534,11 +4559,7 @@ fn gen_stmt(st:i64) !io {
       gen_expr(e)
       if is_agg_ty(cur_ret_ty) {
         if esize(cur_ret_ty) <= 16 {
-          if is_x86() {
-            o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
-          } else {
-            o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
-          }
+          load_agg_pair(cur_ret_ty)
         } else {
           push_p()
           load_slot(cur_sret_slot)
@@ -5306,11 +5327,7 @@ fn gen_expr(e:i64) !io {
     rotate_store(TY_I64)
     load_slot(nd[e])
     if esize(cur_ret_ty) <= 16 {
-      if is_x86() {
-        o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
-      } else {
-        o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
-      }
+      load_agg_pair(cur_ret_ty)
     } else {
       push_p()
       load_slot(cur_sret_slot)
@@ -5665,11 +5682,7 @@ fn gen_call_args(e:i64) !io {
     gen_expr(a)
     if is_agg_ty(pt) {
       if esize(pt) <= 16 {
-        if is_x86() {
-          o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
-        } else {
-          o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
-        }
+        load_agg_pair(pt)
         push_p()
         push_s()
         regs += 2

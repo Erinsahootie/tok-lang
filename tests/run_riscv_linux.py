@@ -214,6 +214,51 @@ for name, src in (
                       out == "trap: index out of bounds\n",
                       f"exit {code} out {out!r} err {err!r}")
 
+# ---- <=8B aggregate by value, both compilers, opt + no-opt
+# ---- (Gemini corpus batch 4, 212, 2026-12-20: the callee
+# ---- spilled both register words of a <=16B aggregate into
+# ---- an 8B param slot; the second word overwrote saved s0,
+# ---- so caller locals read as 0 / len(xs) trapped. Frame
+# ---- aggregate slots are 16B minimum now.)
+for name, src, want in (
+        ("212", "struct Cell { v:i64 }\n"
+                "fn mutate_copy(c:Cell) -> i64 {"
+                " c.v = 999; ret c.v }\n"
+                "fn main() !io { a := Cell{v:1}; b := a;"
+                " b.v = 2; xs := [Cell{v:3}];"
+                " for item in xs { item.v = 888 }"
+                " t := mutate_copy(a);"
+                ' if t != 999 { print("bad") }'
+                ' print(a.v); print(","); print(b.v);'
+                ' print(","); print(xs[0].v) }', "1,2,3"),
+        ("agg4", "struct Cell { v:i32 }\n"
+                 "fn f(c:Cell) -> i64 { ret i64(c.v) }\n"
+                 "fn main() !io { a := Cell{v:1};"
+                 " b := Cell{v:2}; t := f(a);"
+                 ' print(a.v); print(","); print(b.v);'
+                 ' print(","); print(t) }', "1,2,1"),
+        ("agg8ret", "struct Cell { v:i64 }\n"
+                    "fn make() -> Cell { ret Cell{v:5} }\n"
+                    "fn take(c:Cell) -> Cell {"
+                    " c.v += 1; ret c }\n"
+                    "fn main() !io { a := Cell{v:1};"
+                    " b := take(make());"
+                    ' print(a.v); print(","); print(b.v) }',
+         "1,6")):
+    p = os.path.join(TMP, "agg8-" + name + ".tok")
+    open(p, "w").write(src)
+    for compiler in ("py", "tok"):
+        for opt in (True, False):
+            tag = (f"agg8-{name}-{compiler}-"
+                   f"{'opt' if opt else 'noopt'}")
+            base, r = build(p, tag, compiler, opt)
+            check(f"build/{tag}", base is not None, r.stderr)
+            if base:
+                code, out, err = run_elf(base + ".elf", cwd=TMP)
+                check(f"run/{tag}",
+                      code == 0 and out == want,
+                      f"exit {code} out {out!r} err {err!r}")
+
 # ---- asm shape: extern -> C main, no csrs; lib -> no entry;
 # ---- bare riscv64 unchanged (csrs + UART + ebreak)
 ext = os.path.join(TMP, "ext.tok")

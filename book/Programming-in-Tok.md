@@ -1147,7 +1147,8 @@ fn main() !io {
 Output: `42`.
 
 - **Calling convention.** A struct/enum up to 16 bytes travels
-  in two registers, like a slice. Bigger values travel by a
+  in two registers, like a slice (a struct of 8 bytes or less
+  simply has a zero second register). Bigger values travel by a
   hidden pointer to a copy, and return through a hidden pointer
   too — you never write either; they just count against the
   argument-register limit from Chapter 5. `extern fn` cannot

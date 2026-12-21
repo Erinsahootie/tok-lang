@@ -453,7 +453,10 @@ fn main() !io {
   through slices and `addr()`. Equality/comparison and `print`
   do not accept aggregates — compare/print fields.
 - **Calling convention.** A struct/enum of ≤16 bytes passes and
-  returns in two registers, like a slice. Larger values pass as
+  returns in two registers, like a slice; an aggregate of
+  ≤8 bytes has no second word, so that register is zero (never
+  read past the object), and frame slots for aggregates are
+  16 bytes minimum so both words spill safely. Larger values pass as
   one hidden pointer to a fresh caller copy (the callee copies
   it into its frame) and return through a hidden sret pointer
   passed first. These slots count against the argument-register

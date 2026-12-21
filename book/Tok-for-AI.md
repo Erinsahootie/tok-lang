@@ -255,7 +255,8 @@ after `ret`, or after a statement match whose arms all `ret`,
 is accepted (never executes). Aggregates copy
 on decl/assign/arg/ret/element-store/for-in/match-binding; no
 aggregate print/equality. Calling convention: ≤16 bytes = 2
-registers; >16 = hidden pointer in, hidden sret pointer first out;
+registers (≤8 bytes: second register zero, frame slot 16B
+minimum); >16 = hidden pointer in, hidden sret pointer first out;
 counts in register budget. `extern fn` aggregate by value = error,
 pass `addr(p)`. Forward type references allowed.
 Example: `examples/structs.tok`.
@@ -677,7 +678,7 @@ in order).
   `u8` zero-extended, `bool` 0/1. Sizes: i64 8, i32 4, u8/bool 1,
   slice 16, aggregate C-layout size.
   Locals/params: one distinct frame slot per declaration in source order,
-  never reused (slices 16 bytes); params spilled from argument registers
+  never reused (slices and aggregates 16 bytes minimum); params spilled from argument registers
   on entry. `--no-opt` is exactly this naive mapping with push/pop
   expression evaluation and every bounds check present — the reference
   semantics.

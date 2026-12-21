@@ -124,6 +124,33 @@ RUN_CASES = [
   "fn main() !io { xs := [10,20,30]; s := 0;"
   " for i in 0..len(xs) { xs[i] += 1; s += xs[i] }"
   ' print(s); print("\\n") }', "63\n", 0),
+ # <=8B aggregate by value (Gemini corpus batch 4, 212,
+ # 2026-12-20): a <=16B aggregate travels in two registers and
+ # the callee spills both words into its param slot, but the
+ # slot was sized to the type (8B) — the second-word spill
+ # overwrote the slot above it (saved s0 on riscv), zeroing
+ # caller locals addressed through it. Slots are 16B minimum
+ # now and the absent second word is zeroed, not read.
+ ("agg8-param-no-alias",
+  "struct Cell { v:i64 }\n"
+  "fn mutate_copy(c:Cell) -> i64 { c.v = 999; ret c.v }\n"
+  "fn main() !io { a := Cell{v:1}; b := a; b.v = 2;"
+  " xs := [Cell{v:3}]; for item in xs { item.v = 888 }"
+  " t := mutate_copy(a); if t != 999 { print(\"bad\") }"
+  ' print(a.v); print(","); print(b.v); print(",");'
+  " print(xs[0].v) }", "1,2,3", 0),
+ ("agg4-param-no-alias",
+  "struct Cell { v:i32 }\n"
+  "fn f(c:Cell) -> i64 { ret i64(c.v) }\n"
+  "fn main() !io { a := Cell{v:1}; b := Cell{v:2};"
+  ' t := f(a); print(a.v); print(","); print(b.v);'
+  ' print(","); print(t) }', "1,2,1", 0),
+ ("agg8-return-caller-locals",
+  "struct Cell { v:i64 }\n"
+  "fn make() -> Cell { ret Cell{v:5} }\n"
+  "fn take(c:Cell) -> Cell { c.v += 1; ret c }\n"
+  "fn main() !io { a := Cell{v:1}; b := take(make());"
+  ' print(a.v); print(","); print(b.v) }', "1,6", 0),
  ("neg-index-trap", "fn main() !io { xs := [1,2]; i := 0-1;"
                     " print(xs[i]) }", "trap: index out of bounds\n", 1),
  ("div0-trap", "fn main() !io { x := 0; print(1/x) }",

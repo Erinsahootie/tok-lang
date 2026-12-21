@@ -10,6 +10,20 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Fix: passing a struct/enum of ≤8 bytes by value corrupted
+  caller locals on RISC-V — a ≤16B aggregate travels in two
+  registers and the callee spills both words into its param
+  slot, but the slot was sized to the type (8B), so the
+  second-word spill overwrote the slot above it (saved `s0`),
+  and every caller local addressed through `s0` then read as
+  0 (`len(xs)` trapped). Frame aggregate slots are now
+  16 bytes minimum (as globals already were), and the absent
+  second word of a ≤8B aggregate is zeroed instead of read
+  past the object. Both compilers. Found by Gemini's corpus
+  batch 4 (212, 2026-12-20). Regression cases in
+  `tests/run_tests.py` and `tests/run_riscv_linux.py`
+  (both compilers, opt/--no-opt); SPEC/books state the rule.
+
 - Fix: unsound bounds-check elimination in
   `for i in 0..len(xs)` loops — the proof was taken at loop
   entry and applied to the whole body, so assigning the loop

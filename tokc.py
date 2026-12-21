@@ -1829,6 +1829,28 @@ class Gen:
             elif size==4: t.e("  movsxd rax, dword ptr [rax]")
             else: t.e("  movzx rax, byte ptr [rax]")
 
+    def load_agg_pair(s,ty):
+        """primary = aggregate address; load its two register
+        words into primary/secondary for a <=16B return. An
+        aggregate of <=8 bytes has no second word: zero it
+        instead of reading past the object (the word above a
+        frame slot, array element or arena allocation is not
+        part of the value)."""
+        t=s.t
+        if s.esize(ty)<=8:
+            if t.arch=="riscv":
+                t.e("  li a1, 0"); t.e("  ld a0, 0(a0)")
+            elif t.arch=="arm64":
+                t.e("  mov x1, #0"); t.e("  ldr x0, [x0]")
+            else:
+                t.e("  xor edx, edx"); t.e("  mov rax, [rax]")
+        elif t.arch=="riscv":
+            t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
+        elif t.arch=="arm64":
+            t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
+        else:
+            t.e("  mov rdx, [rax+8]"); t.e("  mov rax, [rax]")
+
     # ---- frame layout: one distinct slot per declaration, no reuse.
     # Predictable over compact: slot numbers follow source order.
     CALLEE={"riscv":["s1","s2","s3","s4","s5","s6"],
@@ -1863,7 +1885,14 @@ class Gen:
         def slot_for(ty):
             if is_slice(ty): return alloc_slot(16)
             if is_agg(ty,s.types):
-                return alloc_slot((s.esize(ty)+7)//8*8)
+                # 16-byte minimum: a <=16B aggregate travels in
+                # two registers and the callee spills both words
+                # into its param slot, so an 8-byte struct's slot
+                # must still reserve the second word — otherwise
+                # the spill overwrites the slot above it (saved
+                # s0 on riscv, corrupting every caller local
+                # addressed through it; Gemini batch 4, 212)
+                return alloc_slot(max(16,(s.esize(ty)+7)//8*8))
             if ty=="f64" and s.free_fregs:
                 r=s.free_fregs.pop(0); home=alloc_slot()
                 s.used_fregs.append((r,home))
@@ -1933,7 +1962,10 @@ class Gen:
         for name,ty in fn[3]:
             if is_slice(ty): s.param_slots[name]=alloc_slot(16)
             elif is_agg(ty,s.types):
-                s.param_slots[name]=alloc_slot((s.esize(ty)+7)//8*8)
+                # 16-byte minimum, as in slot_for: both register
+                # words are spilled here (see slot_for)
+                s.param_slots[name]=alloc_slot(
+                    max(16,(s.esize(ty)+7)//8*8))
             else: s.param_slots[name]=slot_for(ty)
         walk(fn[6],{**s.global_types,**dict(fn[3])})
         # hidden temps for array literals / index stores: 4 spare slots
@@ -2879,13 +2911,7 @@ class Gen:
                 rt=s.cur_ret()
                 if is_agg(rt,s.types):
                     if s.esize(rt)<=16:
-                        if t.arch=="riscv":
-                            t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
-                        elif t.arch=="arm64":
-                            t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
-                        else:
-                            t.e("  mov rdx, [rax+8]")
-                            t.e("  mov rax, [rax]")
+                        s.load_agg_pair(rt)
                     else:
                         t.push(); t.load_local(s.sret_slot)
                         s.copy_mem(s.esize(rt))
@@ -3749,12 +3775,7 @@ class Gen:
             s.rotate_store("i64")
             t.load_local(tmp2)
             if s.esize(s.cur_ret())<=16:
-                if t.arch=="riscv":
-                    t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
-                elif t.arch=="arm64":
-                    t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
-                else:
-                    t.e("  mov rdx, [rax+8]"); t.e("  mov rax, [rax]")
+                s.load_agg_pair(s.cur_ret())
             else:
                 t.push(); t.load_local(s.sret_slot)
                 s.copy_mem(s.esize(s.cur_ret()))
@@ -4137,14 +4158,7 @@ class Gen:
                 s.expr(a,pt)
                 if is_agg(pt,s.types):
                     if s.esize(pt)<=16:
-                        if t.arch=="riscv":
-                            t.e("  ld t1, 8(a0)"); t.e("  ld a0, 0(a0)")
-                            t.e("  mv a1, t1")
-                        elif t.arch=="arm64":
-                            t.e("  ldr x1, [x0, #8]"); t.e("  ldr x0, [x0]")
-                        else:
-                            t.e("  mov rdx, [rax+8]")
-                            t.e("  mov rax, [rax]")
+                        s.load_agg_pair(pt)
                         t.push(); t.push2(); nregs+=2
                     else:
                         t.push()      # src ptr
