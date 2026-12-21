@@ -1,8 +1,7 @@
 #!/bin/sh
 # Build every Tok release package into dist/ - ONE `tok` package
-# with the whole family: tokc compiler, tokpack/tokindex/tokdigest/
-# tokpatch/tokproof/tokbrief/tokdiag/tokjanitor/tokloop/tokweb, MCP
-# (10 tools),
+# with the whole family: tokc compiler, all 25 tok-tools, MCP
+# (28 tools),
 # native tok-ide (X11), web IDE static files,
 # examples, spec, books, man page.
 #
@@ -73,26 +72,25 @@ compile() { # src.tok out [extra tokc args...]
   chmod 0755 "$work/bin/$out"
 }
 compile tokc.tok tokc-native
-compile "$tools_src/pack.tok" tokpack
-compile "$tools_src/index.tok" tokindex
-compile "$tools_src/digest.tok" tokdigest
-compile "$tools_src/patch.tok" tokpatch
-compile "$tools_src/proof.tok" tokproof
-compile "$tools_src/brief.tok" tokbrief
-compile "$tools_src/diag.tok" tokdiag
-compile "$tools_src/janitor.tok" tokjanitor
-compile "$tools_src/loop.tok" tokloop
-compile "$tools_src/web.tok" tokweb
+TOOLS="pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor loop:tokloop web:tokweb fmt:tokfmt lint:toklint deps:tokdeps bench:tokbench doc:tokdoc semdiff:toksemdiff json:tokjson pin:tokpin dedup:tokdedup read:tokread skel:tokskel slice:tokslice grep:tokgrep count:tokcount state:tokstate"
+for pair in $TOOLS; do
+  compile "$tools_src/${pair%%:*}.tok" "${pair##*:}"
+done
 compile "$ide_src/ide.tok" tok-ide --link X11
-for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tok-ide; do
+tools_version=$(tr -d " \t\r\n" < "$tools_src/VERSION")
+for pair in $TOOLS; do
+  b=${pair##*:}
   "$work/bin/$b" --selftest >/dev/null || {
     echo "selftest failed: $b" >&2; exit 1; }
-done
-for b in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tok-ide; do
   got=$("$work/bin/$b" --version)
-  [ "$got" = "$b $version" ] || {
-    echo "version mismatch: $b reports '$got', VERSION is $version" >&2; exit 1; }
+  [ "$got" = "$b $tools_version" ] || {
+    echo "version mismatch: $b reports '$got', tok-tools VERSION is $tools_version" >&2; exit 1; }
 done
+"$work/bin/tok-ide" --selftest >/dev/null || {
+  echo "selftest failed: tok-ide" >&2; exit 1; }
+got=$("$work/bin/tok-ide" --version)
+[ "$got" = "tok-ide $version" ] || {
+  echo "version mismatch: tok-ide reports '$got', VERSION is $version" >&2; exit 1; }
 echo "native binaries built + selftests passed"
 
 # --- stage installed tree (shared by nfpm + binary tarball) ---
@@ -104,22 +102,19 @@ stage_tree() {
            "$root/share/doc/tok/examples" "$root/share/doc/tok/book" \
            "$root/share/man/man1"
   install -m 0755 tokc.py "$root/bin/tokc"
-  install -m 0755 "$work/bin/tokpack" "$work/bin/tokindex" \
-                  "$work/bin/tokdigest" "$work/bin/tokpatch" \
-                  "$work/bin/tokproof" "$work/bin/tokbrief" \
-                  "$work/bin/tokdiag" "$work/bin/tokjanitor" "$work/bin/tokloop" "$work/bin/tokweb" \
-                  "$work/bin/tok-ide" "$root/bin/"
+  for pair in $TOOLS; do
+    install -m 0755 "$work/bin/${pair##*:}" "$root/bin/"
+  done
+  install -m 0755 "$work/bin/tok-ide" "$root/bin/"
   install -m 0755 packaging/tok-mcp.sh "$root/bin/tok-mcp"
   # MCP server expects TOK_LANG_DIR/tokc.py + book/Tok-for-AI.md
   install -m 0644 VERSION "$root/share/tok/VERSION"
   install -m 0644 tokc.py "$root/share/tok/tokc.py"
   install -m 0644 tokc.tok "$root/share/tok/tokc.tok"
   install -m 0644 book/Tok-for-AI.md "$root/share/tok/book/"
-  cp "$tools_src"/pack.tok "$tools_src"/index.tok \
-     "$tools_src"/digest.tok "$tools_src"/patch.tok \
-     "$tools_src"/proof.tok "$tools_src"/brief.tok \
-     "$tools_src"/diag.tok "$tools_src"/janitor.tok "$tools_src"/loop.tok "$tools_src"/web.tok \
-     "$root/share/tok/tools/"
+  for pair in $TOOLS; do
+    cp "$tools_src/${pair%%:*}.tok" "$root/share/tok/tools/"
+  done
   cp "$ide_src/ide.tok" "$root/share/tok/"
   install -m 0644 "$tools_src/mcp/tok_mcp_server.py" \
                   "$tools_src/mcp/README.md" "$root/share/tok/mcp/"
@@ -129,12 +124,10 @@ stage_tree() {
   cp -R examples/modules "$root/share/doc/tok/examples/"
   cp book/*.md "$root/share/doc/tok/book/"
   cp README.md SPEC.md CHANGELOG.md LICENSE "$root/share/doc/tok/"
-  cp "$tools_src"/tokpack.md "$tools_src"/tokindex.md \
-     "$tools_src"/tokdigest.md "$tools_src"/tokpatch.md \
-     "$tools_src"/tokproof.md "$tools_src"/tokbrief.md \
-     "$tools_src"/tokdiag.md "$tools_src"/tokjanitor.md "$tools_src"/tokloop.md "$tools_src"/tokweb.md \
-     "$tools_src"/FOR-AI.md \
-     "$root/share/doc/tok/"
+  for pair in $TOOLS; do
+    cp "$tools_src/${pair##*:}.md" "$root/share/doc/tok/"
+  done
+  cp "$tools_src"/FOR-AI.md "$root/share/doc/tok/"
   sed "s/@VERSION@/$version/g" packaging/tokc.1 \
     > "$root/share/man/man1/tokc.1"
   # normalise modes: workspace group perms must not leak into pkgs
@@ -167,12 +160,10 @@ for pair in "$tools_src:tok-tools" "$ide_src:tok-native-ide" \
   cp -R "$from"/. "$work/$src/$to/"
 done
 # strip binaries/artifacts from vendored siblings
-rm -f "$work/$src/tok-tools/tokpack" "$work/$src/tok-tools/tokindex" \
-      "$work/$src/tok-tools/tokdigest" "$work/$src/tok-tools/tokpatch" \
-      "$work/$src/tok-tools/tokproof" "$work/$src/tok-tools/tokbrief" \
-      "$work/$src/tok-tools/tokdiag" "$work/$src/tok-tools/tokjanitor" \
-      "$work/$src/tok-tools/tokloop" "$work/$src/tok-tools/tokweb" \
-      "$work/$src/tok-native-ide/tok-ide" \
+for pair in $TOOLS; do
+  rm -f "$work/$src/tok-tools/${pair##*:}"
+done
+rm -f "$work/$src/tok-native-ide/tok-ide" \
       "$work/$src/tok-native-ide/screenshot.png"
 find "$work/$src" -name '__pycache__' -type d -prune -exec rm -rf {} +
 find "$work/$src" \( -name '*.pyc' -o -name '*.elf' -o -name '*.o' \
@@ -202,7 +193,13 @@ Tok $version - x86-64 Linux binary tarball (whole family)
   bin/tokjanitor context janitor (read-only disk/cache survey)
   bin/tokloop    attempt ledger / loop breaker (STOP at 3 repeats)
   bin/tokweb     webpage HTML -> clean markdown
-  bin/tok-mcp    MCP server exposing the tools to other AIs (13 tools)
+  bin/tokfmt/toklint/tokdeps/tokbench/tokdoc/toksemdiff
+               formatter, linter, deps, bench, doc, semantic diff
+  bin/tokjson/tokpin/tokdedup
+               JSON columnariser, cache-prefix pin, dedup tombstones
+  bin/tokread/tokskel/tokslice/tokgrep/tokcount/tokstate
+               re-read guard, skeletons, slice, grep, count, state
+  bin/tok-mcp    MCP server exposing the tools to other AIs (28 tools)
   bin/tok-ide    native IDE written in Tok (X11/XWayland)
   share/tok/web-ide/index.html   web IDE, open in a browser
 

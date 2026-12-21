@@ -2,26 +2,26 @@
 
 ## Easiest: install the package
 
-One `tok` package installs the whole family (compiler, tokpack/
-tokindex/tokdigest/tokpatch/tokproof/tokbrief/tokdiag/tokjanitor/tokloop/tokweb, MCP server
-with 13 tools, native IDE, web IDE). Download
+One `tok` package (v0.3.0) installs the whole family
+(compiler, all 25 tok-tools, MCP server with 28 tools,
+native IDE, web IDE). Download
 from [GitHub Releases](https://github.com/Erinsahootie/tok-lang/releases),
 check `SHA256SUMS`, then:
 
 ```sh
-sudo apt install ./tok_0.2.0-1_amd64.deb          # Debian/Ubuntu
-sudo dnf install ./tok-0.2.0-1.x86_64.rpm         # Fedora/RHEL
-sudo zypper install --allow-unsigned-rpm ./tok-0.2.0-1.x86_64.rpm  # openSUSE/SUSE
-sudo pacman -U ./tok-0.2.0-1-x86_64.pkg.tar.zst   # Arch
-tar xzf tok-0.2.0-x86_64-linux.tar.gz && cd tok-0.2.0-x86_64-linux && sudo ./install.sh
+sudo apt install ./tok_0.3.0-1_amd64.deb          # Debian/Ubuntu
+sudo dnf install ./tok-0.3.0-1.x86_64.rpm         # Fedora/RHEL
+sudo zypper install --allow-unsigned-rpm ./tok-0.3.0-1.x86_64.rpm  # openSUSE/SUSE
+sudo pacman -U ./tok-0.3.0-1-x86_64.pkg.tar.zst   # Arch
+tar xzf tok-0.3.0-x86_64-linux.tar.gz && cd tok-0.3.0-x86_64-linux && sudo ./install.sh
 ```
 
 Windows x86-64 (zip, unsigned - SmartScreen may warn; "More info"
 -> "Run anyway" if you trust it, and check `SHA256SUMS`):
 
 ```powershell
-Expand-Archive tok-0.2.0-windows-x86_64.zip
-cd tok-0.2.0-windows-x86_64
+Expand-Archive tok-0.3.0-windows-x86_64.zip
+cd tok-0.3.0-windows-x86_64
 .\tokc.exe --version
 .\tokpack.exe examples --budget 2000 --query hello
 ```
@@ -34,25 +34,25 @@ clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
 
 macOS (tarball per arch, ad-hoc signed, NOT notarised -
 Gatekeeper quarantines downloads: right-click -> Open once, or
-`xattr -dr com.apple.quarantine tok-0.2.0-macos-<arch>`):
+`xattr -dr com.apple.quarantine tok-0.3.0-macos-<arch>`):
 
 ```sh
-tar xzf tok-0.2.0-macos-arm64.tar.gz   # or -x86_64 for Intel
-cd tok-0.2.0-macos-arm64
+tar xzf tok-0.3.0-macos-arm64.tar.gz   # or -x86_64 for Intel
+cd tok-0.3.0-macos-arm64
 ./bin/tokc --version
 ./bin/tokc examples/hello.tok --target arm64-macos -o hello.s
 clang hello.s -o hello && ./hello
 ```
 
-All ten tools are in the macOS tarballs; `tok-ide` (X11) is
+All 25 tools are in the macOS tarballs; `tok-ide` (X11) is
 not. The arm64 `tokc` binary cannot itself emit arm64 yet
 (`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.2.0**. Tok versions by stage/round with
-semantic versioning (patch = fixes, minor = feature stage,
-major = breaking); the whole family shares one version, in each
+Current version: **0.3.0**. Tok versions by stage/round with
+semantic versioning (patch = small bugfixes, minor = bigger
+features, major = breaking); the family version is in each
 repo's `VERSION` file, and `tokc --version` reports it. The rest
 of this page is the from-source route.
 

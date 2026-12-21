@@ -1,4 +1,4 @@
-# Tok v0.2.0 — platforms, language growth, ten AI tools
+# Tok v0.3.0 — riscv64-linux + wasm, math builtins, 25 AI tools
 
 > New in this release pipeline: a Windows x86-64 zip and macOS
 > x86-64/arm64 tarballs. Windows and macOS x86-64 are built and
@@ -16,7 +16,10 @@
 > signed only - SmartScreen/Gatekeeper warnings apply, verify
 > against SHA256SUMS.
 
-What's new in 0.2.0: Windows x86-64 and macOS x86-64 targets
+What's new in 0.3.0 (family minor: bigger features;
+patch = small bugfixes): riscv64-linux and wasm targets,
+math builtins, compiler fixes found by other AIs writing
+Tok corpora, 25 tools / 28-tool MCP. Before that, 0.2.0: Windows x86-64 and macOS x86-64 targets
 (both compilers) and arm64 macOS (`tokc.py` only), modules
 (`use`), error values (`!T`/`ok`/`err`/`?`), f64 floats,
 self-hosted optimiser parity (inlining/peephole/regalloc),
@@ -81,43 +84,43 @@ Every package below installs all of it:
 Debian / Ubuntu:
 
 ```sh
-sudo apt install ./tok_0.2.0-1_amd64.deb
+sudo apt install ./tok_0.3.0-1_amd64.deb
 ```
 
 Fedora / RHEL:
 
 ```sh
-sudo dnf install ./tok-0.2.0-1.x86_64.rpm
+sudo dnf install ./tok-0.3.0-1.x86_64.rpm
 ```
 
 openSUSE / SUSE:
 
 ```sh
-sudo zypper install --allow-unsigned-rpm ./tok-0.2.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./tok-0.3.0-1.x86_64.rpm
 ```
 
 Arch Linux:
 
 ```sh
-sudo pacman -U ./tok-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./tok-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 Any x86-64 Linux (binary tarball, native self-hosted tokc):
 
 ```sh
-tar xzf tok-0.2.0-x86_64-linux.tar.gz
-cd tok-0.2.0-x86_64-linux && sudo ./install.sh   # or PREFIX=$HOME/.local
+tar xzf tok-0.3.0-x86_64-linux.tar.gz
+cd tok-0.3.0-x86_64-linux && sudo ./install.sh   # or PREFIX=$HOME/.local
 ```
 
-Source: `tok-0.2.0.tar.gz` (whole family; `packaging/build-packages.sh`
+Source: `tok-0.3.0.tar.gz` (whole family; `packaging/build-packages.sh`
 rebuilds every package from it).
 
 Windows x86-64 (zip, unsigned - SmartScreen may warn; "More info"
 -> "Run anyway" if you trust it, and check `SHA256SUMS`):
 
 ```powershell
-Expand-Archive tok-0.2.0-windows-x86_64.zip
-cd tok-0.2.0-windows-x86_64
+Expand-Archive tok-0.3.0-windows-x86_64.zip
+cd tok-0.3.0-windows-x86_64
 .\tokc.exe --version
 .\tokpack.exe examples --budget 2000 --query hello
 ```
@@ -130,17 +133,17 @@ clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
 
 macOS (tarball per arch, ad-hoc signed, NOT notarised -
 Gatekeeper quarantines downloads: right-click -> Open once, or
-`xattr -dr com.apple.quarantine tok-0.2.0-macos-<arch>`):
+`xattr -dr com.apple.quarantine tok-0.3.0-macos-<arch>`):
 
 ```sh
-tar xzf tok-0.2.0-macos-arm64.tar.gz   # or -x86_64 for Intel
-cd tok-0.2.0-macos-arm64
+tar xzf tok-0.3.0-macos-arm64.tar.gz   # or -x86_64 for Intel
+cd tok-0.3.0-macos-arm64
 ./bin/tokc --version
 ./bin/tokc examples/hello.tok --target arm64-macos -o hello.s
 clang hello.s -o hello && ./hello
 ```
 
-All ten tools are in the macOS tarballs; `tok-ide` (X11) is
+All 25 tools are in the macOS tarballs; `tok-ide` (X11) is
 not. The arm64 tarball was cross-built on an Intel CI runner
 and verified but not executed there (see top). The arm64
 `tokc` binary cannot itself emit arm64 yet

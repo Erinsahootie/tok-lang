@@ -12,10 +12,10 @@
 
 ## Proposed zip layout
 
-`tok-0.2.0-windows-x86_64.zip` (version from `../../VERSION`):
+`tok-0.3.0-windows-x86_64.zip` (version from `../../VERSION`):
 
 ```
-tok-0.2.0-windows-x86_64/
+tok-0.3.0-windows-x86_64/
   tokc.py                  compiler (needs Python 3 on PATH)
   tokc.cmd                 wrapper: python "%~dp0tokc.py" %*
   examples/                hello.tok, fib.tok, ...
@@ -49,18 +49,18 @@ python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello
 #    -> hello.exe (PE32+, Win32 console/file I/O, no CRT, custom entry)
 #    copy hello.exe to a real Windows machine and run it there.
 
-# 2. stage the zip layout above into tok-0.2.0-windows-x86_64/
+# 2. stage the zip layout above into tok-0.3.0-windows-x86_64/
 #    (tokc.py, tokc.cmd wrapper, examples/, book/, wiki/, docs)
 
 # 3. zip + checksum
-zip -r tok-0.2.0-windows-x86_64.zip tok-0.2.0-windows-x86_64
-sha256sum tok-0.2.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
+zip -r tok-0.3.0-windows-x86_64.zip tok-0.3.0-windows-x86_64
+sha256sum tok-0.3.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
 ```
 
 ## winget
 
 `winget/Erinsahootie.Tok.yaml` is a **draft** singleton manifest:
-version `0.2.0` (from `VERSION`), real v0.2.0 release URL and
+version `0.3.0` (from `VERSION`), release URL and
 `InstallerSha256` (checked against the release `SHA256SUMS`),
 portable aliases for `tokc.exe` + the nine tools in the zip.
 Before any submission to microsoft/winget-pkgs:

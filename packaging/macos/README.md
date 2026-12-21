@@ -8,7 +8,7 @@
 > arm64 is CROSS-built on Intel (macos-15 arm64 runners
 > cancelled 3x for capacity) and verified only (file/lipo arch,
 > codesign --verify, version strings) - NOT executed, no Apple
-> Silicon proof yet. All ten tools included; tok-ide excluded
+> Silicon proof yet. All 25 tools included; tok-ide excluded
 > (X11). Binaries are
 > ad-hoc signed (`codesign -s -`), NOT Developer ID signed or
 > notarised: Gatekeeper quarantine applies to downloads. Still
@@ -19,11 +19,11 @@
 ## Proposed tarball layout
 
 One tarball per architecture (version from `../../VERSION`):
-`tok-0.2.0-macos-x86_64.tar.gz` and
-`tok-0.2.0-macos-arm64.tar.gz`, each containing:
+`tok-0.3.0-macos-x86_64.tar.gz` and
+`tok-0.3.0-macos-arm64.tar.gz`, each containing:
 
 ```
-tok-0.2.0-macos-<arch>/
+tok-0.3.0-macos-<arch>/
   bin/tokc                 wrapper script (execs python3 tokc.py)
   lib/tok/tokc.py          compiler (needs Python 3)
   share/doc/tok/examples/  hello.tok, fib.tok, ...
@@ -66,15 +66,15 @@ python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello
 # 2. stage the tarball layout above per architecture
 
 # 3. tar + checksum
-tar czf tok-0.2.0-macos-arm64.tar.gz tok-0.2.0-macos-arm64
-sha256sum tok-0.2.0-macos-*.tar.gz   # -> Homebrew formula + SHA256SUMS
+tar czf tok-0.3.0-macos-arm64.tar.gz tok-0.3.0-macos-arm64
+sha256sum tok-0.3.0-macos-*.tar.gz   # -> Homebrew formula + SHA256SUMS
 ```
 
 ## Homebrew
 
-`tok.rb` is a **draft** formula: real v0.2.0 `url`/`sha256` per
+`tok.rb` is a **draft** formula: release `url`/`sha256` per
 architecture (checked against the release `SHA256SUMS`). It
-installs the native `bin/tokc` + all ten tools, `tokc.py` (Python
+installs the native `bin/tokc` + all 25 tools, `tokc.py` (Python
 3 dependency) and the docs/examples. Before publishing (own tap
 first; homebrew-core has notability rules this would not meet yet):
 

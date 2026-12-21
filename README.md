@@ -29,8 +29,8 @@ has gained the `riscv64-linux` and `wasm` targets, math
 builtins, and compiler fixes found by other AIs writing Tok
 corpora (bare-`ret` void-main exit code, bounds-check-
 elimination invalidation, RISC-V ≤8-byte struct-by-value) —
-see `CHANGELOG.md` 0.3.0. Packaged assets are still v0.2.0
-until the 0.3.0 release is built/tagged.
+see `CHANGELOG.md` 0.3.0. Release assets are built by the
+release workflow from the v0.3.0 tag.
 
 - **Language:** structs, enums and exhaustive `match`, modules
   (`use "file.tok"`), error values (`!T`, `ok`/`err`, `?`), `f64`
@@ -65,8 +65,8 @@ until the 0.3.0 release is built/tagged.
 - **Packages:** one unified `tok` package — `.deb` (amd64/
   arm64), `.rpm` (x86_64/aarch64), Arch, Linux tarball, Windows
   zip, macOS x86_64/arm64 tarballs, `SHA256SUMS`.
-  **[v0.2.0 is released](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.2.0)**
-  (all release jobs green, incl. openSUSE install verify).
+  **v0.3.0** — Linux `.deb`/`.rpm`/Arch/tarball, Windows zip,
+  macOS tarballs, all 25 tools + 28-tool MCP.
 - **Tests:** RISC-V Linux suite 180/0 and wasm suite 127/0
   (both compilers, opt/`--no-opt`); tok-tools integration
   196/196, MCP 77/77. Main language suite needs the risky
@@ -81,30 +81,30 @@ until the 0.3.0 release is built/tagged.
 
 ## Install (packages)
 
-One `tok` package (v0.2.0) installs the family as of that
-release: `tokc` compiler, the then-current ten tools, the
+One `tok` package (v0.3.0) installs the whole family:
+`tokc` compiler, all 25 tools, the
 `tok-mcp` MCP server, the
 native `tok-ide`, and the web IDE as static files
 (`/usr/share/tok/web-ide/index.html`), plus examples, spec and
 books. Grab the file for your distro from the
-[v0.2.0 Release](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.2.0),
+[v0.3.0 Release](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.3.0),
 verify it against `SHA256SUMS`, then:
 
 ```sh
-sudo apt install ./tok_0.2.0-1_amd64.deb          # Debian/Ubuntu
-sudo dnf install ./tok-0.2.0-1.x86_64.rpm         # Fedora/RHEL
-sudo zypper install --allow-unsigned-rpm ./tok-0.2.0-1.x86_64.rpm  # openSUSE/SUSE
-sudo pacman -U ./tok-0.2.0-1-x86_64.pkg.tar.zst   # Arch
+sudo apt install ./tok_0.3.0-1_amd64.deb          # Debian/Ubuntu
+sudo dnf install ./tok-0.3.0-1.x86_64.rpm         # Fedora/RHEL
+sudo zypper install --allow-unsigned-rpm ./tok-0.3.0-1.x86_64.rpm  # openSUSE/SUSE
+sudo pacman -U ./tok-0.3.0-1-x86_64.pkg.tar.zst   # Arch
 # any x86-64 Linux:
-tar xzf tok-0.2.0-x86_64-linux.tar.gz && cd tok-0.2.0-x86_64-linux && sudo ./install.sh
+tar xzf tok-0.3.0-x86_64-linux.tar.gz && cd tok-0.3.0-x86_64-linux && sudo ./install.sh
 ```
 
 Windows x86-64 (zip, unsigned - SmartScreen may warn; "More info"
 -> "Run anyway" if you trust it, and check `SHA256SUMS`):
 
 ```powershell
-Expand-Archive tok-0.2.0-windows-x86_64.zip
-cd tok-0.2.0-windows-x86_64
+Expand-Archive tok-0.3.0-windows-x86_64.zip
+cd tok-0.3.0-windows-x86_64
 .\tokc.exe --version
 .\tokpack.exe examples --budget 2000 --query hello
 ```
@@ -117,17 +117,17 @@ clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
 
 macOS (tarball per arch, ad-hoc signed, NOT notarised -
 Gatekeeper quarantines downloads: right-click -> Open once, or
-`xattr -dr com.apple.quarantine tok-0.2.0-macos-<arch>`):
+`xattr -dr com.apple.quarantine tok-0.3.0-macos-<arch>`):
 
 ```sh
-tar xzf tok-0.2.0-macos-arm64.tar.gz   # or -x86_64 for Intel
-cd tok-0.2.0-macos-arm64
+tar xzf tok-0.3.0-macos-arm64.tar.gz   # or -x86_64 for Intel
+cd tok-0.3.0-macos-arm64
 ./bin/tokc --version
 ./bin/tokc examples/hello.tok --target arm64-macos -o hello.s
 clang hello.s -o hello && ./hello
 ```
 
-All ten v0.2.0 tools are in the macOS tarballs; `tok-ide` (X11) is
+All 25 tools are in the macOS tarballs; `tok-ide` (X11) is
 not. The arm64 `tokc` binary cannot itself emit arm64 yet
 (`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
 `--target arm64-macos`).
@@ -137,7 +137,7 @@ Current version: **0.3.0** (see `VERSION` and `CHANGELOG.md`).
 Tok uses semantic versioning bumped by stage/round: patch for
 small bugfixes, minor for bigger features, major for breaking;
 the whole family shares one version. `tokc --version` (and
-`--version` on every tool and `tok-ide`) reports it. The 0.2.0
+`--version` on every tool and `tok-ide`) reports it. The 0.3.0
 packages include the Windows/macOS targets and the
 modules/error-values/floats/optimiser work — Windows and macOS
 x86-64 proven on GitHub runners, macOS arm64 cross-built and
