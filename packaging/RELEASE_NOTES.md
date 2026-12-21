@@ -11,7 +11,8 @@
 > Silicon execution proof yet, first run on real hardware is
 > yours to report. The Linux
 > packages below are the full family package; the Windows zip
-> omits tokproof (POSIX process model) and tok-ide (X11), the
+> omits tokproof and tokbench (POSIX process model) and
+> tok-ide (X11), the
 > macOS tarballs omit tok-ide. All binaries unsigned/ad-hoc
 > signed only - SmartScreen/Gatekeeper warnings apply, verify
 > against SHA256SUMS.
@@ -61,18 +62,20 @@ Every package below installs all of it:
   written in Tok (pack a repo under a token budget, blast radius
   of a symbol, digest a log without dropping a distinct error)
 - **`tokpatch` / `tokproof` / `tokbrief` / `tokdiag` /
-  `tokjanitor` / `tokloop` / `tokweb`** — AI work tools written in Tok
-  (anchored all-or-nothing patches that refuse on drift, proof
-  receipts tying a test run to its exact tree, repo briefs inside
-  a token budget, logs to tiny JSON, read-only disk/cache survey,
-  attempt ledger that breaks debugging loops, HTML to
-  markdown; tokpack packs are
-  cached by content hash)
+  `tokjanitor` / `tokloop` / `tokweb` / `tokfmt` / `toklint` /
+  `tokdeps` / `tokbench` / `tokdoc` / `toksemdiff` / `tokjson` /
+  `tokpin` / `tokdedup` / `tokread` / `tokskel` / `tokslice` /
+  `tokgrep` / `tokcount` / `tokstate`** — AI work tools written
+  in Tok (anchored all-or-nothing patches, proof receipts, repo
+  briefs, logs to tiny JSON, disk/cache survey, loop breaker,
+  HTML to markdown, formatting/lint/deps/docs, semantic diff,
+  JSON columnarising, cache-prefix pinning, dedup, re-read
+  guards, skeletons/slices, grep, token counting, handoff
+  state; tokpack packs are cached by content hash). Windows
+  zip carries 23 of the 25 (no tokproof/tokbench); macOS and
+  Linux carry all 25.
 - **`tok-mcp`** — MCP server exposing the tools and compiler to
-  other AIs (13 tools: tokpack, tokindex, tokdigest, tokpatch,
-  tokproof, tokbrief, tokdiag, tokjanitor, tokloop, tokweb,
-  tok_compile,
-  tok_run,
+  other AIs (28 tools: the 25 tools plus tok_compile, tok_run,
   tok_reference)
 - **`tok-ide`** — native IDE written in Tok (X11/XWayland)
 - **Web IDE** — static files at `/usr/share/tok/web-ide/index.html`
@@ -125,10 +128,10 @@ cd tok-0.3.0-windows-x86_64
 .\tokpack.exe examples --budget 2000 --query hello
 ```
 
-The zip has native `tokc.exe` + tokpack/tokindex/tokdigest/
-tokpatch/tokbrief/tokdiag/tokjanitor/tokloop/tokweb `.exe`s, `tokc.py`, web IDE, examples
-and books. Not in it: `tokproof` (POSIX process model; Windows
-port pending) and `tok-ide` (X11). Assembling Tok output needs
+The zip has native `tokc.exe` + 23 of the 25 tools as `.exe`s,
+`tokc.py`, web IDE, examples and books. Not in it: `tokproof`
+and `tokbench` (POSIX process model; Windows port pending)
+and `tok-ide` (X11). Assembling Tok output needs
 clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
 
 macOS (tarball per arch, ad-hoc signed, NOT notarised -
@@ -172,8 +175,8 @@ tok-ide                # native IDE (needs a display)
 
 `sudo apt remove tok` / `sudo dnf remove tok` /
 `sudo zypper remove tok` / `sudo pacman -R tok`.
-Binary tarball: remove `tokc tokc-native tokpack tokindex
-tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tok-ide tok-mcp` from
+Binary tarball: remove `tokc tokc-native tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate
+tok-ide tok-mcp` from
 `$PREFIX/bin` and
 `$PREFIX/share/tok`, `$PREFIX/share/doc/tok`.
 

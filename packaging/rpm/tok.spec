@@ -41,9 +41,8 @@ Tok is a small programming language designed for an AI to write:
 fewest tokens, one way to do each thing, no undefined behaviour,
 effects in the signature, and assembly you can predict and verify.
 This package installs the whole Tok family: the tokc compiler
-(RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest/
-tokpatch/tokproof/tokbrief/tokdiag/tokjanitor/tokloop/tokweb (AI tools in Tok), the
-tok-mcp MCP server (10 tools), the native Tok IDE (X11) and
+(RISC-V and x86-64 assembly), all 25 tok-tools (AI tools in Tok:
+tokpack through tokstate), the tok-mcp MCP server (28 tools), the native Tok IDE (X11) and
 the web IDE as static files, plus
 examples, the language spec and both books (for humans and AI).
 
@@ -51,34 +50,18 @@ examples, the language spec and both books (for humans and AI).
 %autosetup -n tok-%{version}
 
 %build
-python3 tokc.py tok-tools/pack.tok --target x86_64 --elf -o tokpack
-python3 tokc.py tok-tools/index.tok --target x86_64 --elf -o tokindex
-python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o tokdigest
-python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o tokpatch
-python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o tokproof
-python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o tokbrief
-python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o tokdiag
-python3 tokc.py tok-tools/janitor.tok --target x86_64 --elf -o tokjanitor
-python3 tokc.py tok-tools/loop.tok --target x86_64 --elf -o tokloop
-python3 tokc.py tok-tools/web.tok --target x86_64 --elf -o tokweb
+# all 25 tok-tools (keep in sync with packaging/build-packages.sh)
+for pair in pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor loop:tokloop web:tokweb fmt:tokfmt lint:toklint deps:tokdeps bench:tokbench doc:tokdoc semdiff:toksemdiff json:tokjson pin:tokpin dedup:tokdedup read:tokread skel:tokskel slice:tokslice grep:tokgrep count:tokcount state:tokstate; do
+  python3 tokc.py "tok-tools/${pair%%:*}.tok" --target x86_64 --elf -o "${pair##*:}"
+done
 python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
     --link X11 -o tok-ide
 
 %install
 install -D -m 0755 tokc.py %{buildroot}%{_bindir}/tokc
-install -D -m 0755 tokpack.elf %{buildroot}%{_bindir}/tokpack
-install -D -m 0755 tokindex.elf %{buildroot}%{_bindir}/tokindex
-install -D -m 0755 tokdigest.elf %{buildroot}%{_bindir}/tokdigest
-install -D -m 0755 tokpatch.elf %{buildroot}%{_bindir}/tokpatch
-install -D -m 0755 tokproof.elf %{buildroot}%{_bindir}/tokproof
-install -D -m 0755 tokbrief.elf %{buildroot}%{_bindir}/tokbrief
-install -D -m 0755 tokdiag.elf %{buildroot}%{_bindir}/tokdiag
-install -D -m 0755 tokjanitor.elf %{buildroot}%{_bindir}/tokjanitor
-%{_bindir}/tokloop
-%{_bindir}/tokweb
-install -D -m 0755 tokloop.elf %{buildroot}%{_bindir}/tokloop
-%{_bindir}/tokweb
-install -D -m 0755 tokweb.elf %{buildroot}%{_bindir}/tokweb
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate; do
+  install -D -m 0755 $t.elf %{buildroot}%{_bindir}/$t
+done
 install -D -m 0755 tok-ide.elf %{buildroot}%{_bindir}/tok-ide
 install -D -m 0755 packaging/tok-mcp.sh %{buildroot}%{_bindir}/tok-mcp
 install -D -m 0644 VERSION %{buildroot}%{_datadir}/tok/VERSION
@@ -97,30 +80,20 @@ mkdir -p %{buildroot}%{_docdir}/tok/examples \
          %{buildroot}%{_datadir}/tok/tools
 cp examples/*.tok %{buildroot}%{_docdir}/tok/examples/
 cp book/*.md %{buildroot}%{_docdir}/tok/book/
-cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
-    tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
-    tok-tools/diag.tok tok-tools/janitor.tok tok-tools/loop.tok tok-tools/web.tok \
-    %{buildroot}%{_datadir}/tok/tools/
+for pair in pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor loop:tokloop web:tokweb fmt:tokfmt lint:toklint deps:tokdeps bench:tokbench doc:tokdoc semdiff:toksemdiff json:tokjson pin:tokpin dedup:tokdedup read:tokread skel:tokskel slice:tokslice grep:tokgrep count:tokcount state:tokstate; do
+  cp "tok-tools/${pair%%:*}.tok" %{buildroot}%{_datadir}/tok/tools/
+done
 cp tok-native-ide/ide.tok %{buildroot}%{_datadir}/tok/
-cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
-    tok-tools/tokindex.md tok-tools/tokdigest.md \
-    tok-tools/tokpatch.md tok-tools/tokproof.md \
-    tok-tools/tokbrief.md tok-tools/tokdiag.md \
-    tok-tools/tokjanitor.md tok-tools/tokloop.md tok-tools/tokweb.md tok-tools/tokweb.md tok-tools/FOR-AI.md \
+cp README.md SPEC.md CHANGELOG.md tok-tools/FOR-AI.md \
     %{buildroot}%{_docdir}/tok/
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate; do
+  cp "tok-tools/$t.md" %{buildroot}%{_docdir}/tok/
+done
 
 %check
-./tokpack.elf --selftest
-./tokindex.elf --selftest
-./tokdigest.elf --selftest
-./tokpatch.elf --selftest
-./tokproof.elf --selftest
-./tokbrief.elf --selftest
-./tokdiag.elf --selftest
-./tokjanitor.elf --selftest
-./tokloop.elf --selftest
-./tokweb.elf --selftest
-./tok-ide.elf --selftest
+for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate tok-ide; do
+  ./$t.elf --selftest
+done
 
 %files
 %license LICENSE
@@ -136,6 +109,21 @@ cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
 %{_bindir}/tokjanitor
 %{_bindir}/tokloop
 %{_bindir}/tokweb
+%{_bindir}/tokfmt
+%{_bindir}/toklint
+%{_bindir}/tokdeps
+%{_bindir}/tokbench
+%{_bindir}/tokdoc
+%{_bindir}/toksemdiff
+%{_bindir}/tokjson
+%{_bindir}/tokpin
+%{_bindir}/tokdedup
+%{_bindir}/tokread
+%{_bindir}/tokskel
+%{_bindir}/tokslice
+%{_bindir}/tokgrep
+%{_bindir}/tokcount
+%{_bindir}/tokstate
 %{_bindir}/tok-ide
 %{_bindir}/tok-mcp
 %{_datadir}/tok

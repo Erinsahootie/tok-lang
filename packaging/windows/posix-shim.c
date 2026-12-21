@@ -77,6 +77,7 @@ __declspec(dllimport) DWORD GetCurrentDirectoryA(DWORD, char *);
 __declspec(dllimport) DWORD GetEnvironmentVariableA(const char *, char *,
                                                     DWORD);
 __declspec(dllimport) void GetSystemTimeAsFileTime(FILETIME *);
+__declspec(dllimport) DWORD GetCurrentProcessId(void);
 
 /* ---- tiny libc bits the tools import ---- */
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -218,6 +219,7 @@ long long time(long long *t) {
     if (t) *t = secs;
     return secs;
 }
+int getpid(void) { return (int)GetCurrentProcessId(); }
 char *getcwd(char *buf, size_t size) {
     DWORD n = GetCurrentDirectoryA((DWORD)size, buf);
     return (n && n < size) ? buf : NULL;

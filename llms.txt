@@ -70,10 +70,11 @@ Developer ID signing + notarisation or right-click-open /
 
 ## Ecosystem (sibling repos, same owner)
 
-- tok-tools: AI tools written in Tok — tokpack (context packer),
-  tokindex (codebase indexer), tokdigest (log digester), tokpatch
-  (anchored patcher), tokproof (proof receipts), tokbrief (repo
-  briefs), plus an MCP server exposing them (10 tools, with
+- tok-tools: 25 AI tools written in Tok — tokpack (context
+  packer), tokindex (codebase indexer), tokdigest (log digester),
+  tokpatch (anchored patcher), tokproof (proof receipts),
+  tokbrief (repo briefs), tokgrep/tokread/tokstate and more,
+  plus an MCP server exposing them (28 tools, with
   tok_compile/tok_run/tok_reference)
   to any MCP-capable AI: https://github.com/Erinsahootie/tok-tools
 - tok-web-ide: browser IDE, one self-contained HTML file

@@ -8,15 +8,14 @@
 # (the LLVM suite). The CI smoke step then RUNS the .exes on
 # windows-latest - that run is the first real-Windows proof.
 #
-# Contents: native tokc.exe (compiled from tokc.tok) + tokpack,
-# tokindex, tokdigest, tokpatch, tokbrief, tokdiag, tokjanitor,
-# tokloop, tokweb as .exe
-# (compiled from Tok, linked with windows/posix-shim.c because
-# msvcrt.dll does not export opendir/readdir/lstat/...), tokc.py,
-# web IDE files, examples, books, wiki, docs, VERSION.
-# NOT included, honestly: tokproof (fork/execvp process model, no
-# Windows port yet) and tok-ide (X11; no Windows port). The
-# release notes say so.
+# Contents: native tokc.exe (compiled from tokc.tok) + 23 of the
+# 25 tok-tools as .exe (compiled from Tok, linked with
+# windows/posix-shim.c because msvcrt.dll does not export
+# opendir/readdir/lstat/...), tokc.py, web IDE files, examples,
+# books, wiki, docs, VERSION.
+# NOT included, honestly: tokproof and tokbench (fork/execvp
+# process model, no Windows port yet) and tok-ide (X11; no
+# Windows port). The release notes say so.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(tr -d " \t\r\n" < VERSION)
@@ -66,6 +65,7 @@ GetFileSizeEx
 GetProcessHeap
 GetStdHandle
 GetSystemTimeAsFileTime
+GetCurrentProcessId
 HeapAlloc
 HeapFree
 MoveFileExA
@@ -115,16 +115,17 @@ build_exe() { # src.tok name
   echo "built $2.exe"
 }
 build_exe tokc.tok tokc
-build_exe "$tools_src/pack.tok" tokpack
-build_exe "$tools_src/index.tok" tokindex
-build_exe "$tools_src/digest.tok" tokdigest
-build_exe "$tools_src/patch.tok" tokpatch
-build_exe "$tools_src/brief.tok" tokbrief
-build_exe "$tools_src/diag.tok" tokdiag
-build_exe "$tools_src/janitor.tok" tokjanitor
-build_exe "$tools_src/loop.tok" tokloop
-build_exe "$tools_src/web.tok" tokweb
-# tokproof: excluded (fork/execvp - see header). tok-ide: X11.
+for pair in pack:tokpack index:tokindex digest:tokdigest \
+    patch:tokpatch brief:tokbrief diag:tokdiag \
+    janitor:tokjanitor loop:tokloop web:tokweb fmt:tokfmt \
+    lint:toklint deps:tokdeps doc:tokdoc semdiff:toksemdiff \
+    json:tokjson pin:tokpin dedup:tokdedup read:tokread \
+    skel:tokskel slice:tokslice grep:tokgrep count:tokcount \
+    state:tokstate; do
+  build_exe "$tools_src/${pair%%:*}.tok" "${pair##*:}"
+done
+# tokproof + tokbench: excluded (fork/execvp - see header).
+# tok-ide: X11.
 
 cp tokc.py VERSION SPEC.md README.md LICENSE AGENTS.md llms.txt \
    CHANGELOG.md "$stage/"
@@ -143,10 +144,14 @@ and verify the zip against SHA256SUMS from the release page).
    not accept Tok's assembly syntax)
   tokpack.exe . --budget 4000 --query "arena reset"
 
-Included: tokc + tokpack/tokindex/tokdigest/tokpatch/tokbrief/
-tokdiag/tokjanitor/tokloop/tokweb, tokc.py, web IDE (web-ide\\index.html), examples, books.
-Not included: tokproof (POSIX process model, Windows port
-pending) and tok-ide (X11). Python 3 runs tokc.py / tokc.cmd.
+Included: tokc + 23 tools (tokpack tokindex tokdigest tokpatch
+tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint
+tokdeps tokdoc toksemdiff tokjson tokpin tokdedup tokread
+tokskel tokslice tokgrep tokcount tokstate), tokc.py, web IDE
+(web-ide\\index.html), examples, books.
+Not included: tokproof and tokbench (POSIX process model,
+Windows port pending) and tok-ide (X11). Python 3 runs
+tokc.py / tokc.cmd.
 EOF
 zip="$out/tok-$version-windows-x86_64.zip"
 rm -f "$zip"

@@ -66,7 +66,7 @@ release workflow from the v0.3.0 tag.
   arm64), `.rpm` (x86_64/aarch64), Arch, Linux tarball, Windows
   zip, macOS x86_64/arm64 tarballs, `SHA256SUMS`.
   **v0.3.0** — Linux `.deb`/`.rpm`/Arch/tarball, Windows zip,
-  macOS tarballs, all 25 tools + 28-tool MCP.
+  macOS tarballs (all 25 tools; Windows zip 23) + 28-tool MCP.
 - **Tests:** RISC-V Linux suite 180/0 and wasm suite 127/0
   (both compilers, opt/`--no-opt`); tok-tools integration
   196/196, MCP 77/77. Main language suite needs the risky
@@ -109,10 +109,10 @@ cd tok-0.3.0-windows-x86_64
 .\tokpack.exe examples --budget 2000 --query hello
 ```
 
-The zip has native `tokc.exe` + tokpack/tokindex/tokdigest/
-tokpatch/tokbrief/tokdiag/tokjanitor/tokloop/tokweb `.exe`s, `tokc.py`, web IDE, examples
-and books. Not in it: `tokproof` (POSIX process model; Windows
-port pending) and `tok-ide` (X11). Assembling Tok output needs
+The zip has native `tokc.exe` + 23 of the 25 tools as `.exe`s,
+`tokc.py`, web IDE, examples and books. Not in it: `tokproof`
+and `tokbench` (POSIX process model; Windows port pending)
+and `tok-ide` (X11). Assembling Tok output needs
 clang + lld-link (MSVC `ml64` rejects Tok's assembly syntax).
 
 macOS (tarball per arch, ad-hoc signed, NOT notarised -

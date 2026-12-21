@@ -4,8 +4,9 @@
 > with `../build-windows.sh` on windows-latest and smoke-RUNS it
 > there (tokc/tools --version + --selftest, directory walking,
 > compile+run hello.exe) - that runner run is the real-Windows
-> proof. Native `tokc.exe` + seven tools (tokproof excluded:
-> fork/execvp process model; tok-ide excluded: X11), linked
+> proof. Native `tokc.exe` + 23 of the 25 tools (tokproof and
+> tokbench excluded: fork/execvp process model; tok-ide
+> excluded: X11), linked
 > kernel32-only via `posix-shim.c` (msvcrt.dll does not export
 > opendir/readdir/lstat/...). Still draft: winget submission
 > and code signing (unsigned = SmartScreen warnings).
@@ -16,6 +17,7 @@
 
 ```
 tok-0.3.0-windows-x86_64/
+  tokc.exe + 23 tool .exes native compiler + tools (see header)
   tokc.py                  compiler (needs Python 3 on PATH)
   tokc.cmd                 wrapper: python "%~dp0tokc.py" %*
   examples/                hello.tok, fib.tok, ...
@@ -24,10 +26,10 @@ tok-0.3.0-windows-x86_64/
   SPEC.md  README.md  LICENSE  AGENTS.md  llms.txt
 ```
 
-Not in the first Windows zip (until each is built *and run* on
-Windows): the native family tools (`tokpack`, `tokindex`, …),
-`tok-mcp`, and `tok-ide` (X11-based; no Windows port). Saying so
-in the release notes beats shipping untested binaries.
+Not in the Windows zip: `tokproof` and `tokbench` (POSIX
+process model, Windows port pending), `tok-mcp`, and `tok-ide`
+(X11-based; no Windows port). Saying so in the release notes
+beats shipping untested binaries.
 
 Requirements on the Windows machine:
 
@@ -38,10 +40,11 @@ Requirements on the Windows machine:
 - An unsigned `.exe` (Tok's own output, and any future installer)
   may trigger SmartScreen; code signing is an open TODO.
 
-## Build steps (proposed, not yet scripted)
+## Build steps (scripted: `../build-windows.sh`)
 
-Cross-build from Linux; do not add this to
-`packaging/build-packages.sh` until the Windows run is proven:
+The release workflow runs `bash packaging/build-windows.sh dist`
+on windows-latest and smoke-runs the zip there; the same script
+cross-builds from Linux (clang + lld-link + llvm-dlltool):
 
 ```sh
 # 1. sanity: cross-build hello and (once possible) run it on Windows
@@ -62,7 +65,9 @@ sha256sum tok-0.3.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
 `winget/Erinsahootie.Tok.yaml` is a **draft** singleton manifest:
 version `0.3.0` (from `VERSION`), release URL and
 `InstallerSha256` (checked against the release `SHA256SUMS`),
-portable aliases for `tokc.exe` + the nine tools in the zip.
+portable aliases for `tokc.exe` + the tools in the zip
+(23 tools in the current zip; the draft manifest below still
+lists the v0.2.0 asset's nine until the 0.3.0 release exists).
 Before any submission to microsoft/winget-pkgs:
 
 1. Split/convert to the multi-file manifest layout winget-pkgs

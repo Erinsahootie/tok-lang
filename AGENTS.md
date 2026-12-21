@@ -111,8 +111,11 @@ must still be able to read it.
 
 ## Sibling repos
 
-- `../tok-tools` — tokpack/tokindex/tokdigest/tokpatch/tokproof/
-  tokbrief/tokdiag/tokjanitor/tokloop/tokweb + MCP server (13 tools)
+- `../tok-tools` — 25 tools (tokpack/tokindex/tokdigest/
+  tokpatch/tokproof/tokbrief/tokdiag/tokjanitor/tokloop/tokweb/
+  tokfmt/toklint/tokdeps/tokbench/tokdoc/toksemdiff/tokjson/
+  tokpin/tokdedup/tokread/tokskel/tokslice/tokgrep/tokcount/
+  tokstate) + MCP server (28 tools)
   (`mcp/tok_mcp_server.py`): prefer tokpack over reading whole
   repos, tokindex before changing a symbol, tokdigest over raw
   logs. If you have MCP, connect it; config in tok-tools/mcp/README.md.

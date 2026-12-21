@@ -12,7 +12,7 @@ pkgbase = tok
 	depends = curl
 	optdepends = clang: assemble+link executables with tokc --elf
 	optdepends = lld: link RISC-V executables with tokc --elf
-	source = tok-0.2.0.tar.gz::https://github.com/Erinsahootie/tok-lang/releases/download/v0.2.0/tok-0.2.0.tar.gz
+	source = tok-0.3.0.tar.gz::https://github.com/Erinsahootie/tok-lang/releases/download/v0.3.0/tok-0.3.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = tok

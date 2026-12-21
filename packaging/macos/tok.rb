@@ -27,7 +27,7 @@ class Tok < Formula
 
   def install
     # Real tarball layout (packaging/build-macos.sh): bin/tokc +
-    # all ten tools, tokc.py + docs/examples/book/wiki at the root.
+    # all 25 tools, tokc.py + docs/examples/book/wiki at the root.
     bin.install Dir["bin/*"]
     libexec.install "tokc.py"
     (bin/"tokc.py").write <<~EOS

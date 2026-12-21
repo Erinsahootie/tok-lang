@@ -1,8 +1,8 @@
 - semver: "@VERSION@"
-  date: "2026-12-15T03:05:00-07:00"
+  date: "2026-12-21T04:30:00-07:00"
   packager: "Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>"
   changes:
-    - note: "Feature stage: Windows/macOS cross-build targets (not yet run on real hardware), modules, error values, f64 floats, self-hosted optimiser parity, tokdiag (seven tools, MCP 10 tools), native IDE undo/selection/clipboard/F12, family versioning from VERSION."
+    - note: "Family minor bump: riscv64-linux + wasm targets, math builtins, compiler fixes from AI-written corpora, 25 tok-tools / 28-tool MCP."
 - semver: 0.1.0
   date: "2026-12-15T00:58:00-07:00"
   packager: "Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>"

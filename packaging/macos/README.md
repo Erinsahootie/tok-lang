@@ -24,18 +24,16 @@ One tarball per architecture (version from `../../VERSION`):
 
 ```
 tok-0.3.0-macos-<arch>/
-  bin/tokc                 wrapper script (execs python3 tokc.py)
-  lib/tok/tokc.py          compiler (needs Python 3)
-  share/doc/tok/examples/  hello.tok, fib.tok, ...
-  share/doc/tok/book/      Programming-in-Tok.md, Tok-for-AI.md
-  share/doc/tok/           SPEC.md, README.md, LICENSE, AGENTS.md, llms.txt
-  install.sh               copies bin/ + lib/ + share/ under $PREFIX
-                           (default /usr/local; PREFIX=$HOME/.local works)
+  bin/tokc + 25 tools      native compiler + all 25 tok-tools
+  tokc.py                  compiler (needs Python 3)
+  examples/ book/ wiki/    examples, books, short docs
+  SPEC.md README.md LICENSE AGENTS.md llms.txt CHANGELOG.md
+  README-MACOS.txt         Gatekeeper/quarantine notes
+  web-ide/index.html       web IDE
 ```
 
-Not in the first macOS tarball (until each is built *and run* on
-a Mac): the native family tools (`tokpack`, `tokindex`, …),
-`tok-mcp`, and `tok-ide` (X11-based; no macOS port). Note also:
+Not in the macOS tarballs: `tok-mcp` and `tok-ide` (X11-based;
+no macOS port). Note also:
 variadic `extern fn` is not supported on `arm64-macos`
 (non-variadic externs are fine).
 
@@ -51,10 +49,11 @@ Requirements on the Mac:
   `xattr -dr com.apple.quarantine` on them. A tarball of scripts
   mostly sidesteps this; a future native `tokc` binary would not.
 
-## Build steps (proposed, not yet scripted)
+## Build steps (scripted: `../build-macos.sh <arch>`)
 
-Cross-build from Linux; do not add this to
-`packaging/build-packages.sh` until the Mac run is proven:
+The release workflow runs `bash packaging/build-macos.sh <arch> dist`
+on macos-15-intel (x86_64 smoke-run, arm64 cross-built); the
+same script cross-builds from Linux via ld64.lld:
 
 ```sh
 # 1. sanity: cross-build hello for both Mac architectures and

@@ -22,11 +22,12 @@ Description: |-
   Tok is a small systems language designed for an AI author: fewest
   tokens, one way to do each thing, no undefined behaviour, effects
   in signatures, predictable source-annotated assembly. Installs
-  the native tokc compiler plus the tokpack/tokindex/tokdigest/
-  tokpatch/tokbrief/tokdiag/tokjanitor/tokloop/tokweb AI tools,
-  tokc.py (needs Python 3), examples, books and the web IDE.
-  tokproof (POSIX process model) and tok-ide (X11) are not in the
-  Windows zip. Assembling Tok output needs clang + lld-link.
+  the native tokc compiler plus 23 of the 25 tok-tools AI tools
+  as .exes, tokc.py (needs Python 3), examples, books and the
+  web IDE. tokproof/tokbench (POSIX process model) and tok-ide
+  (X11) are not in the Windows zip. (Draft: InstallerUrl/sha256
+  and nested files still describe the v0.2.0 asset until the
+  0.3.0 release exists.) Assembling Tok output needs clang + lld-link.
 Tags:
   - compiler
   - programming-language

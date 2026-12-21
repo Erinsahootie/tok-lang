@@ -18,48 +18,27 @@ sha256sums=('SKIP')
 
 build() {
   cd "$pkgname-$pkgver"
-  python3 tokc.py tok-tools/pack.tok --target x86_64 --elf -o tokpack
-  python3 tokc.py tok-tools/index.tok --target x86_64 --elf -o tokindex
-  python3 tokc.py tok-tools/digest.tok --target x86_64 --elf -o tokdigest
-  python3 tokc.py tok-tools/patch.tok --target x86_64 --elf -o tokpatch
-  python3 tokc.py tok-tools/proof.tok --target x86_64 --elf -o tokproof
-  python3 tokc.py tok-tools/brief.tok --target x86_64 --elf -o tokbrief
-  python3 tokc.py tok-tools/diag.tok --target x86_64 --elf -o tokdiag
-  python3 tokc.py tok-tools/janitor.tok --target x86_64 --elf -o tokjanitor
-  python3 tokc.py tok-tools/loop.tok --target x86_64 --elf -o tokloop
-  python3 tokc.py tok-tools/web.tok --target x86_64 --elf -o tokweb
+  # all 25 tok-tools (keep in sync with packaging/build-packages.sh)
+  for pair in pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor loop:tokloop web:tokweb fmt:tokfmt lint:toklint deps:tokdeps bench:tokbench doc:tokdoc semdiff:toksemdiff json:tokjson pin:tokpin dedup:tokdedup read:tokread skel:tokskel slice:tokslice grep:tokgrep count:tokcount state:tokstate; do
+    python3 tokc.py "tok-tools/${pair%%:*}.tok" --target x86_64 --elf -o "${pair##*:}"
+  done
   python3 tokc.py tok-native-ide/ide.tok --target x86_64 --elf \
     --link X11 -o tok-ide
 }
 
 check() {
   cd "$pkgname-$pkgver"
-  ./tokpack.elf --selftest
-  ./tokindex.elf --selftest
-  ./tokdigest.elf --selftest
-  ./tokpatch.elf --selftest
-  ./tokproof.elf --selftest
-  ./tokbrief.elf --selftest
-  ./tokdiag.elf --selftest
-  ./tokjanitor.elf --selftest
-  ./tokloop.elf --selftest
-  ./tokweb.elf --selftest
-  ./tok-ide.elf --selftest
+  for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate tok-ide; do
+    ./$t.elf --selftest
+  done
 }
 
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 tokc.py "$pkgdir/usr/bin/tokc"
-  install -Dm755 tokpack.elf "$pkgdir/usr/bin/tokpack"
-  install -Dm755 tokindex.elf "$pkgdir/usr/bin/tokindex"
-  install -Dm755 tokdigest.elf "$pkgdir/usr/bin/tokdigest"
-  install -Dm755 tokpatch.elf "$pkgdir/usr/bin/tokpatch"
-  install -Dm755 tokproof.elf "$pkgdir/usr/bin/tokproof"
-  install -Dm755 tokbrief.elf "$pkgdir/usr/bin/tokbrief"
-  install -Dm755 tokdiag.elf "$pkgdir/usr/bin/tokdiag"
-  install -Dm755 tokjanitor.elf "$pkgdir/usr/bin/tokjanitor"
-  install -Dm755 tokloop.elf "$pkgdir/usr/bin/tokloop"
-  install -Dm755 tokweb.elf "$pkgdir/usr/bin/tokweb"
+  for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate; do
+    install -Dm755 $t.elf "$pkgdir/usr/bin/$t"
+  done
   install -Dm755 tok-ide.elf "$pkgdir/usr/bin/tok-ide"
   install -Dm755 packaging/tok-mcp.sh "$pkgdir/usr/bin/tok-mcp"
   install -Dm644 VERSION "$pkgdir/usr/share/tok/VERSION"
@@ -78,15 +57,13 @@ package() {
            "$pkgdir/usr/share/tok/tools"
   cp examples/*.tok "$pkgdir/usr/share/doc/$pkgname/examples/"
   cp book/*.md "$pkgdir/usr/share/doc/$pkgname/book/"
-  cp tok-tools/pack.tok tok-tools/index.tok tok-tools/digest.tok \
-    tok-tools/patch.tok tok-tools/proof.tok tok-tools/brief.tok \
-    tok-tools/diag.tok tok-tools/janitor.tok tok-tools/loop.tok tok-tools/web.tok \
-    "$pkgdir/usr/share/tok/tools/"
+  for pair in pack:tokpack index:tokindex digest:tokdigest patch:tokpatch proof:tokproof brief:tokbrief diag:tokdiag janitor:tokjanitor loop:tokloop web:tokweb fmt:tokfmt lint:toklint deps:tokdeps bench:tokbench doc:tokdoc semdiff:toksemdiff json:tokjson pin:tokpin dedup:tokdedup read:tokread skel:tokskel slice:tokslice grep:tokgrep count:tokcount state:tokstate; do
+    cp "tok-tools/${pair%%:*}.tok" "$pkgdir/usr/share/tok/tools/"
+  done
   cp tok-native-ide/ide.tok "$pkgdir/usr/share/tok/"
-  cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
-    tok-tools/tokindex.md tok-tools/tokdigest.md \
-    tok-tools/tokpatch.md tok-tools/tokproof.md \
-    tok-tools/tokbrief.md \
-    tok-tools/tokdiag.md tok-tools/tokjanitor.md tok-tools/tokloop.md tok-tools/tokweb.md tok-tools/tokweb.md tok-tools/FOR-AI.md \
+  cp README.md SPEC.md CHANGELOG.md tok-tools/FOR-AI.md \
     "$pkgdir/usr/share/doc/$pkgname/"
+  for t in tokpack tokindex tokdigest tokpatch tokproof tokbrief tokdiag tokjanitor tokloop tokweb tokfmt toklint tokdeps tokbench tokdoc toksemdiff tokjson tokpin tokdedup tokread tokskel tokslice tokgrep tokcount tokstate; do
+    cp "tok-tools/$t.md" "$pkgdir/usr/share/doc/$pkgname/"
+  done
 }

@@ -15,7 +15,10 @@
 #   tokjanitor    context janitor (read-only disk/cache survey)
 #   tokloop       attempt ledger / loop breaker (STOP at 3 repeats)
 #   tokweb        webpage HTML -> clean markdown
-#   tok-mcp       MCP server, 13 tools, for other AIs
+#   tokfmt/toklint/tokdeps/tokbench/tokdoc/toksemdiff/
+#   tokjson/tokpin/tokdedup/tokread/tokskel/tokslice/
+#   tokgrep/tokcount/tokstate  (15 more AI tools; 25 total)
+#   tok-mcp       MCP server, 28 tools, for other AIs
 #   tok-ide       native IDE written in Tok (X11/XWayland)
 #   web IDE       static files in /usr/share/tok/web-ide
 #   examples, spec, both books, man page
@@ -34,9 +37,8 @@ description: |
   fewest tokens, one way to do each thing, no undefined behaviour,
   effects in the signature, and assembly you can predict and verify.
   This package installs the whole Tok family: the tokc compiler
-  (RISC-V and x86-64 assembly), tokpack/tokindex/tokdigest/
-  tokpatch/tokproof/tokbrief/tokdiag/tokjanitor/tokloop/tokweb (AI tools in Tok),
-  the tok-mcp MCP server (10 tools), the native Tok IDE (X11) and
+  (RISC-V and x86-64 assembly), all 25 tok-tools (AI tools in Tok:
+  tokpack through tokstate), the tok-mcp MCP server (28 tools), the native Tok IDE (X11) and
   the web IDE as static files, plus
   examples, the language spec and both books (for humans and AI).
 vendor: "Erinsahootie"
