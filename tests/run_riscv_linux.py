@@ -182,6 +182,38 @@ for name, src, want in (
                 check(f"run/{tag}", code == 0 and out == want,
                       f"exit {code} out {out!r} err {err!r}")
 
+# ---- BCE invalidation, both compilers, opt + no-opt (Gemini
+# ---- corpus batch 3, 149/150/160, 2026-12-20: assigning or
+# ---- shadowing the loop variable/slice in the body must keep
+# ---- the bounds check; opt used to read out of bounds where
+# ---- --no-opt trapped)
+for name, src in (
+        ("mutvar", "fn main() !io { xs := [10,20,30]; s := 0;"
+                   " for i in 0..len(xs) { i += 5; s += xs[i] }"
+                   " print(s) }"),
+        ("reslice", "fn main() !io { xs := [10,20,30,40]; s := 0;"
+                    " for i in 0..len(xs) {"
+                    " if i == 2 { xs = [99] } s += xs[i] }"
+                    " print(s) }"),
+        ("shadow", "fn main() !io { xs := [5,10,15]; s := 0;"
+                   " for i in 0..len(xs) {"
+                   " if true { i := 99; s += xs[i] } }"
+                   " print(s) }")):
+    p = os.path.join(TMP, "bce-" + name + ".tok")
+    open(p, "w").write(src)
+    for compiler in ("py", "tok"):
+        for opt in (True, False):
+            tag = (f"bce-{name}-{compiler}-"
+                   f"{'opt' if opt else 'noopt'}")
+            base, r = build(p, tag, compiler, opt)
+            check(f"build/{tag}", base is not None, r.stderr)
+            if base:
+                code, out, err = run_elf(base + ".elf", cwd=TMP)
+                check(f"run/{tag}",
+                      code == 1 and
+                      out == "trap: index out of bounds\n",
+                      f"exit {code} out {out!r} err {err!r}")
+
 # ---- asm shape: extern -> C main, no csrs; lib -> no entry;
 # ---- bare riscv64 unchanged (csrs + UART + ebreak)
 ext = os.path.join(TMP, "ext.tok")

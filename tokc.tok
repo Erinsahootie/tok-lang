@@ -4634,7 +4634,11 @@ fn gen_stmt(st:i64) !io {
     proven := false
     if opt && ntag[lo] == ND_INT && nval[lo] == 0 &&
        ntag[hi] == ND_CALL && src_eq(noff[hi], nnlen[hi], "len") &&
-       arg_count(hi) == 1 && ntag[arg_at(hi, 0)] == ND_VAR {
+       arg_count(hi) == 1 && ntag[arg_at(hi, 0)] == ND_VAR &&
+       find_local(noff[arg_at(hi, 0)], nnlen[arg_at(hi, 0)]) >= 0 &&
+       !bce_body_invalidates(body, noff[arg_at(hi, 0)],
+                             nnlen[arg_at(hi, 0)],
+                             noff[st], nnlen[st]) {
       xs := arg_at(hi, 0)
       prov_soff[prov_top] = noff[xs]
       prov_slen[prov_top] = nnlen[xs]
@@ -5054,6 +5058,54 @@ fn log2_pow2(v:i64) -> i64 {
   k := 0
   for v > 1 { v = v / 2; k += 1 }
   ret k
+}
+// The forrange proof 0<=ivar<len(slice) is taken once at loop
+// entry (hi is a snapshot of len(slice)); only the upper bound
+// is rechecked per iteration. Anything in the body that can
+// change what ivar/slice mean breaks it: assigning either
+// (Gemini corpus batch 3, 149/150: `i += 5` / `xs = [99]`
+// before xs[i] must trap, not read out of bounds), shadowing
+// either with a decl, a nested loop variable or a match
+// binding (the proof is keyed by name). A global slice
+// gets no proof at all (checked by the caller): any call
+// in the body could reassign it. Element mutation
+// (xs[i] = ...) and addr(xs) are safe: neither changes
+// the slice's ptr/len or the loop variable. Conservative
+// whole-loop: one hit, no proof anywhere in the body; the
+// bounds check simply stays.
+// Mirrors Gen.bce_body_invalidates in tokc.py.
+fn bce_name_hit(off:i64, n:i64, soff:i64, slen:i64,
+                ioff:i64, ilen:i64) -> bool {
+  ret name_eq(off, n, soff, slen) || name_eq(off, n, ioff, ilen)
+}
+fn bce_body_invalidates(ndx:i64, soff:i64, slen:i64,
+                        ioff:i64, ilen:i64) -> bool {
+  if ndx < 0 { ret false }
+  tag := ntag[ndx]
+  if tag == ND_ASSIGN {
+    tgt := nchild[ndx]
+    if ntag[tgt] == ND_VAR &&
+       bce_name_hit(noff[tgt], nnlen[tgt], soff, slen, ioff, ilen) {
+      ret true
+    }
+  }
+  if tag == ND_DECL || tag == ND_FORRANGE || tag == ND_FORSLICE {
+    if bce_name_hit(noff[ndx], nnlen[ndx], soff, slen, ioff, ilen) {
+      ret true
+    }
+  }
+  if tag == ND_ARM && nb[ndx] > 0 &&
+     bce_name_hit(na[ndx], nb[ndx], soff, slen, ioff, ilen) {
+    ret true
+  }
+  c := nchild[ndx]
+  for c >= 0 {
+    if bce_body_invalidates(c, soff, slen, ioff, ilen) {
+      ret true
+    }
+    c = nnext[c]
+  }
+  ret false
 }
 fn proven_bounds(base:i64, idx:i64) -> bool {
   if !opt { ret false }

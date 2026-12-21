@@ -660,7 +660,14 @@ in order).
   comment splices the next instruction into the comment under
   Mach-O's assembler). Optimisations that
   remove code say so (`# bounds check proven, omitted`,
-  `# strength: *8 as shift`). Function label = function name, except
+  `# strength: *8 as shift`). The `for i in 0..len(xs)`
+  bounds-check proof is taken at loop entry, so it is only
+  used when neither `i` nor `xs` is assigned or shadowed
+  anywhere in the body and `xs` is a local (a global slice
+  could be reassigned by a call); otherwise the check stays
+  and the program traps exactly as `--no-opt` does. Element
+  mutation (`xs[i] = ...`) and `addr(xs)` do not invalidate
+  the proof. Function label = function name, except
   `main` → `tok_main`; runtime labels start `__` (`__print_i64`,
   `__alloc`, `__trap_bounds`, `__init_globals`, `__g_<global>`,
   `.Lstr<N>`).

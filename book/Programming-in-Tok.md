@@ -1519,7 +1519,10 @@ trap: index out of bounds
 Again, exit code 1. A negative index traps identically. The optimiser
 removes a bounds check only when it can prove the index is in range —
 a literal index into a known-length literal, or `xs[i]` inside
-`for i in 0..len(xs)` — so an optimised program traps in exactly the
+`for i in 0..len(xs)` when neither `i` nor `xs` is assigned or
+shadowed in the body and `xs` is a local (a global slice could be
+reassigned by a call; element mutation and `addr(xs)` are fine) —
+so an optimised program traps in exactly the
 situations an unoptimised one does. The same care applies everywhere
 in the optimiser: a folded constant expression traps exactly when the
 unfolded one would, and an identity rule like `x * 1` never deletes a

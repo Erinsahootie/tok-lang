@@ -706,6 +706,13 @@ All native targets, optimised or not (arm64 via `tokc.py` only):
 - Source lines appear as comments above the code they produced.
   Optimisations that remove code say so in a comment
   (`# bounds check proven, omitted`, `# strength: *8 as shift`).
+- The `for i in 0..len(xs)` bounds-check proof is taken at loop
+  entry, so it is only used when neither `i` nor `xs` is
+  assigned or shadowed anywhere in the body and `xs` is a
+  local (a global slice could be reassigned by a call);
+  otherwise the check stays and the program traps exactly as
+  `--no-opt` does. Element mutation (`xs[i] = ...`) and
+  `addr(xs)` do not invalidate the proof.
 - Scalars live in the primary register (`a0` / `rax`) during
   expression evaluation; a slice is (ptr, len) in (`a0`,`a1`) /
   (`rax`,`rdx`); a struct/enum value is a pointer to its

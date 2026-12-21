@@ -2668,6 +2668,39 @@ class Gen:
         t.e(f"  jmp {lend}")
         t.label(lscalar)
 
+    def bce_body_invalidates(s,body,slice_name,ivar):
+        # The forrange proof 0<=ivar<len(slice) is taken once at
+        # loop entry (hi is a snapshot of len(slice)); only the
+        # upper bound is rechecked per iteration. Anything in the
+        # body that can change what ivar/slice_name mean breaks
+        # it: assigning either (Gemini corpus batch 3, 149/150:
+        # `i += 5` / `xs = [99]` before xs[i] must trap, not
+        # read out of bounds), or shadowing either with a decl, a
+        # nested loop variable or a match binding (the proof is
+        # keyed by name). A global slice gets no proof at all
+        # (checked by the caller): any call in the body could
+        # reassign it. Element mutation (xs[i] = ...) and
+        # addr(xs) are safe: neither changes the slice's
+        # ptr/len or the loop variable. Conservative whole-loop:
+        # one hit, no proof anywhere in the body; the bounds
+        # check simply stays.
+        names={slice_name,ivar}
+        def walk(x):
+            if isinstance(x,list):
+                return any(walk(y) for y in x)
+            if not isinstance(x,tuple) or not x: return False
+            tag=x[0]
+            if tag=="assign" and x[2][0]=="var" and x[2][2] in names:
+                return True
+            if tag=="decl" and x[2] in names: return True
+            if tag in ("forrange","forslice") and x[2] in names:
+                return True
+            if tag=="match" and any(arm[1] in names for arm in x[3]):
+                return True
+            return any(walk(y) for y in x[1:]
+                       if isinstance(y,(tuple,list)))
+        return walk(body)
+
     def stmt(s,st):
         t=s.t; tag,line=st[0],st[1]
         s.src_comment(line)
@@ -2896,7 +2929,9 @@ class Gen:
             s.scopes.append({st[2]:var_off}); saved=dict(s.env); s.env[st[2]]="i64"
             proven=False
             if s.opt and st[3][0]=="int" and st[3][2]==0 and \
-               st[4][0]=="call" and st[4][2]=="len" and st[4][3][0][0]=="var":
+               st[4][0]=="call" and st[4][2]=="len" and st[4][3][0][0]=="var" and \
+               any(st[4][3][0][2] in sc for sc in s.scopes) and \
+               not s.bce_body_invalidates(st[5],st[4][3][0][2],st[2]):
                 s.proven.append((st[4][3][0][2],st[2])); proven=True
                 t.comment(f"bounds check for {st[4][3][0][2]}[{st[2]}] proven, omitted")
             s.loops.append((lend,lcont))

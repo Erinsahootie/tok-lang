@@ -90,6 +90,40 @@ RUN_CASES = [
               " print(\"\\n\") }", "168 25 4\n", 0),
  ("bounds-trap", "fn main() !io { xs := [1,2]; print(xs[5]) }",
   "trap: index out of bounds\n", 1),
+ # BCE invalidation (Gemini corpus batch 3, 149/150/160/161,
+ # 2026-12-20): the `for i in 0..len(xs)` bounds-check proof is
+ # taken at loop entry, so assigning/shadowing i or xs in the
+ # body must keep the check — opt used to read out of bounds
+ # where --no-opt trapped. A global slice gets no proof (a
+ # call can reassign it); element mutation stays proven.
+ ("bce-mutated-loop-var",
+  "fn main() !io { xs := [10,20,30]; s := 0;"
+  " for i in 0..len(xs) { i += 5; s += xs[i] } print(s) }",
+  "trap: index out of bounds\n", 1),
+ ("bce-reassigned-slice",
+  "fn main() !io { xs := [10,20,30,40]; s := 0;"
+  " for i in 0..len(xs) { if i == 2 { xs = [99] }"
+  " s += xs[i] } print(s) }",
+  "trap: index out of bounds\n", 1),
+ ("bce-shadowed-i",
+  "fn main() !io { xs := [5,10,15]; s := 0;"
+  " for i in 0..len(xs) { if true { i := 99; s += xs[i] } }"
+  " print(s) }",
+  "trap: index out of bounds\n", 1),
+ ("bce-shadowed-slice",
+  "fn main() !io { xs := [5,10,15]; s := 0;"
+  " for i in 0..len(xs) { if true { xs := [1]; s += xs[i] } }"
+  " print(s) }",
+  "trap: index out of bounds\n", 1),
+ ("bce-global-slice",
+  "xs := [10,20,30]\nfn shrink() { xs = [99] }\n"
+  "fn main() !io { s := 0;"
+  " for i in 0..len(xs) { shrink(); s += xs[i] } print(s) }",
+  "trap: index out of bounds\n", 1),
+ ("bce-element-mutation-safe",
+  "fn main() !io { xs := [10,20,30]; s := 0;"
+  " for i in 0..len(xs) { xs[i] += 1; s += xs[i] }"
+  ' print(s); print("\\n") }', "63\n", 0),
  ("neg-index-trap", "fn main() !io { xs := [1,2]; i := 0-1;"
                     " print(xs[i]) }", "trap: index out of bounds\n", 1),
  ("div0-trap", "fn main() !io { x := 0; print(1/x) }",

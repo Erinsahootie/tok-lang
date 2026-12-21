@@ -10,6 +10,22 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Fix: unsound bounds-check elimination in
+  `for i in 0..len(xs)` loops — the proof was taken at loop
+  entry and applied to the whole body, so assigning the loop
+  variable (`i += 5`) or reassigning the slice (`xs = [99]`)
+  before `xs[i]` read out of bounds under the optimiser where
+  `--no-opt` trapped. The proof is now invalidated when either
+  name is assigned or shadowed (decl, nested loop variable,
+  match binding) anywhere in the body, and a global slice
+  gets no proof (a call could reassign it); element mutation
+  and `addr(xs)` stay proven. Both compilers. Found by
+  Gemini's corpus batch 3 (149/150, shadow cases 160/161,
+  2026-12-20). Regression cases in `tests/run_tests.py`
+  (x86-64 + bare RISC-V, opt/--no-opt) and
+  `tests/run_riscv_linux.py` (both compilers, opt/--no-opt);
+  SPEC/books state the rule.
+
 - Docs: SPEC §5/§6/§8 (and books) now state as fact the corners
   Claude's corpus batch 2 verified 47/47 (2026-12-20): dead
   code after `ret` / after a statement `match` whose arms all
