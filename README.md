@@ -3,13 +3,14 @@
 A small programming language designed for an AI to write: fewest
 tokens, one way to do each thing, no undefined behaviour, effects
 in the signature, and assembly you can predict and verify. It
-compiles the same source to assembly for five targets: RISC-V
+compiles the same source to assembly for seven targets: RISC-V
 bare-metal (runs in
 [risky](https://github.com/infektedpc/risky-riscv-emulator)),
-x86-64 Linux (runs natively), x86-64 Windows and x86-64 macOS
-(both proven on GitHub's Windows/Intel-macOS runners in the
-v0.2.0 release), and arm64 macOS (cross-built, not yet executed
-on Apple Silicon — see the target matrix below). Full design in
+RISC-V Linux, x86-64 Linux (runs natively), x86-64 Windows and
+x86-64 macOS (both proven on GitHub's Windows/Intel-macOS
+runners in the v0.2.0 release), arm64 macOS (cross-built, not
+yet executed on Apple Silicon), and WebAssembly — see the
+target matrix below. Full design in
 [SPEC.md](SPEC.md).
 
 **Learn Tok:** [Programming in Tok](book/Programming-in-Tok.md)
@@ -21,9 +22,15 @@ GitHub wiki).
 
 ## Where Tok sits now
 
-Family version **0.2.0**, semantic versioning bumped by stage
-(patch = fixes, minor = feature stage, major = breaking); one
-`VERSION` across tok-lang, tok-tools and both IDEs.
+Released family version **0.2.0** (semantic versioning bumped
+by stage: patch = fixes, minor = feature stage, major =
+breaking). Since that release, `main` has gained the
+`riscv64-linux` and `wasm` targets, math builtins, and
+compiler fixes found by other AIs writing Tok corpora
+(bare-`ret` void-main exit code, bounds-check-elimination
+invalidation, RISC-V ≤8-byte struct-by-value) — see
+`CHANGELOG.md` Unreleased; the next family version bump
+lands family-wide.
 
 - **Language:** structs, enums and exhaustive `match`, modules
   (`use "file.tok"`), error values (`!T`, `ok`/`err`, `?`), `f64`
@@ -40,11 +47,14 @@ Family version **0.2.0**, semantic versioning bumped by stage
   verified (file/lipo, ad-hoc signature, version) but **not
   executed** — no Apple Silicon proof yet. `wasm` is proven in the sandbox under Node and the tok-wasm JIT/interpreter (both compilers byte-identical; `docs/WASM.md`). Binaries are unsigned
   (Windows) / ad-hoc signed, not notarised (macOS).
-- **AI tools:** ten tools written in Tok — `tokpack`,
-  `tokindex`, `tokdigest`, `tokpatch`, `tokproof`, `tokbrief`,
-  `tokdiag`, `tokjanitor`, `tokloop`, `tokweb` — plus a 13-tool
-  MCP server so other AIs can call them. Registry listings (official MCP registry, Smithery,
-  Glama) are drafted, not yet submitted.
+- **AI tools:** [tok-tools](https://github.com/Erinsahootie/tok-tools)
+  is now **25 tools written in Tok** (v0.4.0) — context packing,
+  indexing, digesting, patching, proofs, re-read guards,
+  skeletons/slices, grep, token counting, handoff state, JSON
+  columnarising, cache-prefix pinning, dedup, and more — plus a
+  **28-tool MCP server** so other AIs can call them, with short
+  "use when X, not Y" descriptions. Registry listings (official
+  MCP registry, Smithery, Glama) are drafted, not yet submitted.
 - **IDEs:** a web IDE and a native IDE written in Tok itself.
   Both have an AI panel with five providers (Anthropic, OpenAI,
   Google Gemini, DeepSeek, local Ollama) and five model presets
@@ -57,9 +67,10 @@ Family version **0.2.0**, semantic versioning bumped by stage
   zip, macOS x86_64/arm64 tarballs, `SHA256SUMS`.
   **[v0.2.0 is released](https://github.com/Erinsahootie/tok-lang/releases/tag/v0.2.0)**
   (all release jobs green, incl. openSUSE install verify).
-- **Tests:** language 268/0, self-host 71/0, differential 249/0,
-  platform 65/0, tools 103/103, MCP 55/55, web IDE 147 AI + 47
-  engine, native IDE selftest 128 PASS.
+- **Tests:** RISC-V Linux suite 180/0 and wasm suite 127/0
+  (both compilers, opt/`--no-opt`); tok-tools integration
+  196/196, MCP 77/77. Main language suite needs the risky
+  emulator present for its bare-RISC-V cases.
 - **Next:** AVX2 vectorisation behind cpuid (SSE2 2-lane landed;
   Tok writes in fewer tokens than C in our benchmarks and the
   float kernels are now at parity with clang `-O2` within
@@ -70,9 +81,9 @@ Family version **0.2.0**, semantic versioning bumped by stage
 
 ## Install (packages)
 
-One `tok` package installs the whole family: `tokc` compiler,
-`tokpack`/`tokindex`/`tokdigest`/`tokpatch`/`tokproof`/`tokbrief`/`tokdiag`/`tokjanitor`/`tokloop`/`tokweb`,
-the `tok-mcp` MCP server (13 tools), the
+One `tok` package (v0.2.0) installs the family as of that
+release: `tokc` compiler, the then-current ten tools, the
+`tok-mcp` MCP server, the
 native `tok-ide`, and the web IDE as static files
 (`/usr/share/tok/web-ide/index.html`), plus examples, spec and
 books. Grab the file for your distro from the
@@ -116,7 +127,7 @@ cd tok-0.2.0-macos-arm64
 clang hello.s -o hello && ./hello
 ```
 
-All ten tools are in the macOS tarballs; `tok-ide` (X11) is
+All ten v0.2.0 tools are in the macOS tarballs; `tok-ide` (X11) is
 not. The arm64 `tokc` binary cannot itself emit arm64 yet
 (`tokc.tok` codegen is x86-64/RISC-V; use `tokc.py` for
 `--target arm64-macos`).
@@ -320,10 +331,12 @@ so it prints usage and exits 2; self-hosting runs natively.
 ## Tests
 
 ```sh
-python3 tests/run_tests.py      # 272 passed, 0 failed
-python3 tests/run_selfhost.py   # 75 passed, 0 failed
-python3 tests/run_differential.py  # 249 passed, 0 failed
-python3 tests/run_platform.py   # 65 passed, 0 failed
+python3 tests/run_tests.py      # main suite (needs risky rv64-emu)
+python3 tests/run_selfhost.py   # bootstrap fixpoint
+python3 tests/run_riscv_linux.py # 180 passed, 0 failed
+python3 tests/run_wasm.py       # 127 passed, 0 failed
+python3 tests/run_differential.py
+python3 tests/run_platform.py
 python3 bench/run_bench.py      # Tok vs C clang -O2, tokens + seconds
 ```
 
