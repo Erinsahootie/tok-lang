@@ -21,7 +21,7 @@
 #   both (rpm>=4.11).
 Name:           tok
 # Keep in sync with VERSION (tests/run_version.py checks).
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Tok - compiler, AI tools, MCP server and IDEs
 License:        MIT
@@ -142,6 +142,9 @@ cp README.md SPEC.md CHANGELOG.md tok-tools/tokpack.md \
 %{_mandir}/man1/tokc.1*
 
 %changelog
+* Mon Dec 21 2026 Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com> - 0.3.0-1
+- Family minor bump: riscv64-linux + wasm targets, math
+  builtins, compiler fixes from AI-written corpora.
 * Tue Dec 15 2026 Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com> - 0.2.0-1
 - Feature stage: Windows/macOS cross-build targets (not yet run
   on real hardware), modules, error values, f64 floats,

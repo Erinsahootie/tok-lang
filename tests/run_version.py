@@ -33,7 +33,7 @@ version = (ROOT / "VERSION").read_text().strip()
 check("VERSION is semver", bool(re.fullmatch(r"\d+\.\d+\.\d+", version)),
       version)
 
-for sib in ("tok-tools", "tok-native-ide", "tok-web-ide"):
+for sib in ("tok-native-ide", "tok-web-ide"):
     p = WS / sib / "VERSION"
     if p.exists():
         check(f"{sib}/VERSION agrees", p.read_text().strip() == version,
@@ -53,12 +53,6 @@ embedded = [
     (ROOT / "tokc.tok", f'print("tokc {version}\\n")'),
     (WS / "tok-native-ide/ide.tok", f'print("tok-ide {version}\\n")'),
 ]
-for src, name in [("pack", "tokpack"), ("index", "tokindex"),
-                  ("digest", "tokdigest"), ("patch", "tokpatch"),
-                  ("proof", "tokproof"), ("brief", "tokbrief"),
-                  ("diag", "tokdiag")]:
-    embedded.append((WS / f"tok-tools/{src}.tok",
-                     f'print("{name} {version}\\n")'))
 for path, needle in embedded:
     if path.exists():
         check(f"{path.name} embeds --version",
@@ -66,15 +60,34 @@ for path, needle in embedded:
     else:
         print(f"SKIP {path} (not present)")
 
-# MCP server reports the VERSION file, server.json literal agrees
+# tok-tools carries its own stage version (never downgraded to
+# the family number); its embedded/MCP versions must agree with
+# tok-tools/VERSION, and it must not lag the family version.
+tools_version = version
+tp = WS / "tok-tools/VERSION"
+if tp.exists():
+    tools_version = tp.read_text().strip()
+    check("tok-tools/VERSION not behind family",
+          tuple(map(int, tools_version.split(".")))
+          >= tuple(map(int, version.split("."))), tools_version)
+for src, name in [("pack", "tokpack"), ("index", "tokindex"),
+                  ("digest", "tokdigest"), ("patch", "tokpatch"),
+                  ("proof", "tokproof"), ("brief", "tokbrief"),
+                  ("diag", "tokdiag")]:
+    path = WS / f"tok-tools/{src}.tok"
+    if path.exists():
+        check(f"{path.name} embeds --version",
+              f'print("{name} {tools_version}\\n")' in path.read_text())
 mcp = WS / "tok-tools/mcp/tok_mcp_server.py"
 if mcp.exists():
     sys.path.insert(0, str(mcp.parent))
     import tok_mcp_server
-    check("MCP SERVER_VERSION", tok_mcp_server.SERVER_VERSION == version,
+    check("MCP SERVER_VERSION",
+          tok_mcp_server.SERVER_VERSION == tools_version,
           tok_mcp_server.SERVER_VERSION)
     sj = json.loads((mcp.parent / "server.json").read_text())
-    check("mcp/server.json version", sj["version"] == version, sj["version"])
+    check("mcp/server.json version", sj["version"] == tools_version,
+          sj["version"])
 
 # web IDE header carries it (build.py inlines VERSION)
 idx = WS / "tok-web-ide/index.html"

@@ -1,3 +1,11 @@
+tok (0.3.0-1) unstable; urgency=medium
+
+  * Family minor bump: riscv64-linux + wasm targets, math
+    builtins, compiler fixes from AI-written corpora
+    (bare-ret void-main, BCE invalidation, RISC-V agg8).
+
+ -- Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>  Mon, 21 Dec 2026 04:30:00 -0700
+
 tok (0.2.0-1) unstable; urgency=medium
 
   * Feature stage: Windows/macOS cross-build targets (not yet

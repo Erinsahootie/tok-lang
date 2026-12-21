@@ -39,7 +39,7 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.2.0"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.3.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",

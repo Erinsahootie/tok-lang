@@ -11,7 +11,7 @@
 class Tok < Formula
   desc "Small programming language designed for an AI to write"
   homepage "https://github.com/Erinsahootie/tok-lang"
-  version "0.2.0" # keep in sync with ../../VERSION
+  version "0.3.0" # keep in sync with ../../VERSION
   license "MIT"
 
   on_arm do
@@ -52,7 +52,7 @@ class Tok < Formula
 
   test do
     # TODO verify on a real Mac before publishing.
-    assert_match "tokc 0.2.0", shell_output("#{bin}/tokc --version")
+    assert_match "tokc 0.3.0", shell_output("#{bin}/tokc --version")
     (testpath/"hello.tok").write <<~EOS
       fn main() !io {
         print("hello from tok\\n")

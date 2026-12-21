@@ -1,6 +1,6 @@
 pkgbase = tok
 	pkgdesc = Tok - compiler, AI tools, MCP server and IDEs (language designed for AI authors)
-	pkgver = 0.2.0
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/Erinsahootie/tok-lang
 	arch = x86_64

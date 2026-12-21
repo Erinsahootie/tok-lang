@@ -22,15 +22,15 @@ GitHub wiki).
 
 ## Where Tok sits now
 
-Released family version **0.2.0** (semantic versioning bumped
-by stage: patch = fixes, minor = feature stage, major =
-breaking). Since that release, `main` has gained the
-`riscv64-linux` and `wasm` targets, math builtins, and
-compiler fixes found by other AIs writing Tok corpora
-(bare-`ret` void-main exit code, bounds-check-elimination
-invalidation, RISC-V ≤8-byte struct-by-value) — see
-`CHANGELOG.md` Unreleased; the next family version bump
-lands family-wide.
+Family version **0.3.0** (semantic versioning bumped by
+stage: patch = small bugfixes, minor = bigger features,
+major = breaking). Since the v0.2.0 packaged release, `main`
+has gained the `riscv64-linux` and `wasm` targets, math
+builtins, and compiler fixes found by other AIs writing Tok
+corpora (bare-`ret` void-main exit code, bounds-check-
+elimination invalidation, RISC-V ≤8-byte struct-by-value) —
+see `CHANGELOG.md` 0.3.0. Packaged assets are still v0.2.0
+until the 0.3.0 release is built/tagged.
 
 - **Language:** structs, enums and exhaustive `match`, modules
   (`use "file.tok"`), error values (`!T`, `ok`/`err`, `?`), `f64`
@@ -133,9 +133,9 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.2.0** (see `VERSION` and `CHANGELOG.md`).
+Current version: **0.3.0** (see `VERSION` and `CHANGELOG.md`).
 Tok uses semantic versioning bumped by stage/round: patch for
-fixes, minor for a feature stage, major for breaking changes;
+small bugfixes, minor for bigger features, major for breaking;
 the whole family shares one version. `tokc --version` (and
 `--version` on every tool and `tok-ide`) reports it. The 0.2.0
 packages include the Windows/macOS targets and the

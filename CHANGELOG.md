@@ -1,14 +1,21 @@
 # Changelog
 
 Tok uses semantic versioning, bumped by stage/round: **patch**
-(0.2.x) for fixes, **minor** (0.x.0) for a feature stage,
-**major** (x.0.0) for breaking changes. The whole family
-(tok-lang, tok-tools, tok-native-ide, tok-web-ide) shares one
-version, recorded in each repo's `VERSION` file — the single
-source of truth packaging and `--version` output are checked
-against (`tests/run_version.py`).
+(0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
+features, **major** (x.0.0) for breaking changes. The family
+version is **0.3.0** (tok-lang, tok-js, tok-native-ide,
+tok-web-ide), recorded in each repo's `VERSION` file — the
+single source of truth packaging and `--version` output are
+checked against (`tests/run_version.py`). tok-tools (0.4.0)
+and tok-ui (0.3.0) carry their own stage numbers and are
+never downgraded to match the family.
 
-## Unreleased
+## 0.3.0 — 2026-12-21
+
+Family minor bump (bigger features since 0.2.0: riscv64-linux
+and wasm targets, math builtins, optimiser/self-hosting fixes
+below). Packaged release assets are still v0.2.0 until the
+0.3.0 release is built/tagged.
 
 - Fix: passing a struct/enum of ≤8 bytes by value corrupted
   caller locals on RISC-V — a ≤16B aggregate travels in two
