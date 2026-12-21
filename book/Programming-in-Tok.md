@@ -1429,7 +1429,11 @@ processes them first.
 ### exit
 
 `exit(code)` ends the program immediately with the given exit code
-and never returns. It requires `!io`. Use it for the "print usage and
+(its low byte) and never returns, so a `void` function or `void`
+main needs no trailing `ret` after it. It requires `!io`. (A
+non-void function still needs an explicit `ret` after `exit(...)`
+to compile — the return-checker does not treat `exit` as
+returning.) Use it for the "print usage and
 give up" path, where threading a return value back up through every
 caller would be pure ceremony. For normal completion, returning from
 `main` (optionally with a code) is cleaner.

@@ -10,6 +10,16 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Docs: SPEC §5/§6/§8 (and books) now state as fact the corners
+  Claude's corpus batch 2 verified 47/47 (2026-12-20): dead
+  code after `ret` / after a statement `match` whose arms all
+  `ret` is accepted; `expr?` is valid as a bare statement;
+  `exit(code)` needs no trailing `ret` in a void function/main
+  (a non-void function still needs one — the return-checker
+  does not treat `exit` as returning); main's exit code is the
+  low byte of its return value (`ret 300` → 44, `ret -1` →
+  255); a bare `ret` in void main exits 0.
+
 - Fix: bare `ret` in a `void` function (notably `void` main)
   returned whatever stale value sat in the return register —
   as main's exit code that meant garbage instead of 0. The

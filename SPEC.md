@@ -222,6 +222,10 @@ says exactly when the increment happens.
 Shadowing: an inner block may redeclare a name; the same scope may
 not. Assignment to an undeclared name is a compile error.
 
+Dead code is accepted, never an error: statements after a `ret`,
+and after a statement `match` whose arms all `ret` (§8), compile
+fine and simply never execute.
+
 ## 6. Functions, globals and effects **[subset]**
 
 Mutable globals are declared at top level with the same `:=` as
@@ -250,7 +254,12 @@ arg(n:i64) -> []u8                 // empty slice out of range
 exit(code:i64)                     // never returns
 ```
 
-All require `!io`. On x86-64 Linux they are direct syscalls
+All require `!io`. `exit(code)` needs no trailing `ret` after it
+in a `void` function (including `void` main): it terminates the
+process with `code`'s low byte as the exit code. The
+return-checker does not treat `exit` as returning, though, so a
+non-void function ending in `exit(...)` still needs an explicit
+`ret` after it to compile. On x86-64 Linux they are direct syscalls
 (openat/read/write/close, argv from the initial stack). On
 Windows they are Win32 console/file I/O (`GetStdHandle`/
 `WriteFile`/`CreateFileA`, …) with simple command-line parsing
@@ -315,9 +324,10 @@ fn name(a:i64, xs:[]u8) -> i64 !io {
   only — rather than spilling silently; `extern fn` (§9)
   follows the C ABI and spills extra arguments to the stack,
   up to 16 argument slots.
-- `main` takes no arguments, returns `void`/`i64`/`i32`; the value
-  is the process exit code (low byte). A `void` main exits 0 —
-  whether it falls off the end or returns early with a bare
+- `main` takes no arguments, returns `void`/`i64`/`i32`; the
+  process exit code is the low byte of the returned value
+  (`ret 300` exits 44, `ret -1` exits 255). A `void` main exits
+  0 — whether it falls off the end or returns early with a bare
   `ret`.
 
 ## 7. Memory: arenas **[subset, simplified]**
@@ -435,7 +445,8 @@ fn main() !io {
   expression, arms are expressions of one type (integer
   literals adapt, range-checked) and the match yields that
   value; as a statement, arms are blocks. The binding is scoped
-  to its arm; a block arm may shadow it.
+  to its arm; a block arm may shadow it. Code after a statement
+  `match` whose arms all `ret` is dead but accepted (§5).
 - **Value semantics.** Structs/enums copy on declaration,
   assignment, argument passing, return, slice-element store,
   `for x in xs` and match binding. There is no aliasing except
@@ -460,7 +471,9 @@ fn main() !io {
   `x := ok(1)` is an error because no `!T` context exists, and
   match-arm `ok(...)` has no context either. Postfix `expr?`
   unwraps `!T` to `T` and propagates the `Err` code; the
-  enclosing function must return `!U` for some U. Handling is
+  enclosing function must return `!U` for some U. `expr?` is
+  also valid as a bare statement (`chk(n)?`): the unwrapped
+  value is discarded, an `Err` still propagates. Handling is
   exhaustive `match r { Ok(v) => ..., Err(e) => ... }`.
   `!!T`, `!void`, slices/arrays of `!T`, and `extern fn`
   taking/returning `!T` by value are rejected. Host builtins

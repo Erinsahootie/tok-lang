@@ -85,7 +85,8 @@ string building via arena buffer (§13).
 > cycles are compile errors, paths relative to the importing
 > file. Error values: `!T` = Ok(T)/Err(i64); `ok(v)`/`err(code)`
 > are context-typed (bare `x := ok(1)` errors); `expr?`
-> propagates, enclosing fn must return `!U`; exhaustive
+> propagates, enclosing fn must return `!U`, and is valid as a
+> bare statement (`chk(n)?`, value discarded); exhaustive
 > `match r { Ok(v) => ..., Err(e) => ... }`;
 > `tryreadfile(p) -> ![]u8`, `trywritefile(p, d) -> !bool`
 > (empty file = `err(1)`). Floats: `f64` literals `1.5`,
@@ -249,7 +250,9 @@ offset 0 in declaration order, payload at offset 8, size
 `Shape.Empty`. `match` exhaustive or trailing `_`:
 `match s { Circle(r) => r*r, Rect(p) => p.x*p.y, Empty => 0 }`
 expression (arms one type), or block arms as statement.
-Missing/duplicate/unknown variant = compile error. Aggregates copy
+Missing/duplicate/unknown variant = compile error. Dead code
+after `ret`, or after a statement match whose arms all `ret`,
+is accepted (never executes). Aggregates copy
 on decl/assign/arg/ret/element-store/for-in/match-binding; no
 aggregate print/equality. Calling convention: ≤16 bytes = 2
 registers; >16 = hidden pointer in, hidden sret pointer first out;
