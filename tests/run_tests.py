@@ -65,6 +65,23 @@ RUN_CASES = [
                 " if i%2==0 { continue } if i>9 { break } s+=i }"
                 ' print(s); print("\\n") }', "25\n", 0),
  ("exitcode", "fn main() -> i64 { ret 7 }", "", 7),
+ # bare `ret` in void main must exit 0 (Claude corpus find
+ # 2026-12-20: the void zeroing sat before the return label, so
+ # bare ret skipped it and a stale register became the exit
+ # code). R4 leaves a nonzero value in the return register.
+ ("ret-void-main-r1", 'fn main() !io { print("ok\\n"); ret }',
+  "ok\n", 0),
+ ("ret-void-main-r2",
+  'fn main() !io { x := 3; if x > 2 { print("early\\n"); ret }'
+  ' print("late\\n") }', "early\n", 0),
+ ("ret-void-main-r3",
+  'fn main() !io { for i in 0..10 {'
+  ' if i == 4 { print(i); print("\\n"); ret } }'
+  ' print("none\\n") }', "4\n", 0),
+ ("ret-void-main-r4",
+  "fn f() -> i64 { ret 42 }"
+  ' fn main() !io { x := f(); print("ok\\n"); ret }',
+  "ok\n", 0),
  ("nested-loop", "fn main() !io { s:=0; for a in [1,2] {"
                  " for b in [10,20] { s += a*b } }"
                  ' print(s); print("\\n") }', "90\n", 0),

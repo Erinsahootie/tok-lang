@@ -6487,8 +6487,10 @@ fn gen_fn(f:i64) !io {
   ret_label = new_label()
   gen_block(fbody[f])
   pop_scope()
-  if fret[f] == TY_VOID { const_p(0) }
+  // label BEFORE the void zeroing: a bare `ret` jumps here and
+  // must not skip it (stale rax/a0 became void main's exit code)
   emit_label(ret_label)
+  if fret[f] == TY_VOID { const_p(0) }
   gen_epilogue()
   o("  ret\n")
 }

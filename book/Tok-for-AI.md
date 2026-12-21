@@ -475,7 +475,8 @@ number).
   slice/≤16B aggregate (`a0`,`a1`)/(`rax`,`rdx`), larger via sret.
 - `main` takes no arguments (`main takes no arguments`), returns void
   (omit), `i64`, or `i32` (`main must return void, i64 or i32`); the
-  value's low byte is the process exit code; void main exits 0. Exactly
+  value's low byte is the process exit code; void main exits 0
+  (falling off the end or bare `ret` alike). Exactly
   one `main` (`no main function`, `duplicate function main`). `main` may
   omit `!io` if it does no I/O. Command-line access is via `nargs`/`arg`,
   never parameters.

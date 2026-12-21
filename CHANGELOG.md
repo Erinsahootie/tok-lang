@@ -10,6 +10,19 @@ against (`tests/run_version.py`).
 
 ## Unreleased
 
+- Fix: bare `ret` in a `void` function (notably `void` main)
+  returned whatever stale value sat in the return register —
+  as main's exit code that meant garbage instead of 0. The
+  void zeroing was emitted before the return label, so the
+  jump from a bare `ret` skipped it; the label now comes
+  first, in both compilers (all native targets; wasm was
+  already correct). Found by Claude's corpus batch 1
+  (`two_pointer`, 2026-12-20). SPEC/books now state plainly:
+  void main exits 0, fall-off or bare `ret` alike. Regression
+  cases R1–R4 in `tests/run_tests.py` (x86-64 + bare RISC-V,
+  opt/--no-opt) and `tests/run_riscv_linux.py` (both
+  compilers, opt/--no-opt).
+
 - Math builtins (both compilers, SPEC §8): stage-1
   `sqrt fabs floor ceil round trunc fmin fmax` lower to hardware
   instructions on every target (x86-64 SSE2 sequences — no

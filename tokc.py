@@ -2197,8 +2197,11 @@ class Gen:
             s.lea_slot(off); s.copy_mem(s.esize(pty))
         s.ret_label=s.new_label("ret")
         s.block(body)
-        if ret=="void": t.const(0)
+        # label BEFORE the void zeroing: a bare `ret` jumps here
+        # and must not skip it (stale rax/a0/x0 became the exit
+        # code of a void main — Claude corpus find, 2026-12-20)
         t.label(s.ret_label)
+        if ret=="void": t.const(0)
         s.teardown(frame)
         t.e("  ret")
 

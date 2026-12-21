@@ -664,7 +664,9 @@ variable. Chapter 7 explores what this means in practice.
 
 `main` is special only in that the runtime calls it: it takes no
 arguments and returns `void`, `i64`, or `i32`. If it returns a number,
-that number (its low byte) is the process exit code.
+that number (its low byte) is the process exit code. A `void` main
+exits 0, whether it falls off the end or returns early with a bare
+`ret`.
 
 ```tok
 fn square(n:i64) -> i64 {

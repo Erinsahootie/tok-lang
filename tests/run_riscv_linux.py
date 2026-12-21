@@ -154,6 +154,34 @@ for name, src, msg in (
         check(f"trap/{name}", code == 1 and out == msg,
               f"exit {code} out {out!r}")
 
+# ---- bare `ret` in void main exits 0, both compilers,
+# ---- opt + no-opt (Claude corpus find 2026-12-20: void
+# ---- zeroing sat before the return label, bare ret skipped
+# ---- it, stale a0 became the exit code). R4 poisons a0 first.
+for name, src, want in (
+        ("r1", 'fn main() !io { print("ok\\n"); ret }', "ok\n"),
+        ("r2", 'fn main() !io { x := 3;'
+               ' if x > 2 { print("early\\n"); ret }'
+               ' print("late\\n") }', "early\n"),
+        ("r3", 'fn main() !io { for i in 0..10 {'
+               ' if i == 4 { print(i); print("\\n"); ret } }'
+               ' print("none\\n") }', "4\n"),
+        ("r4", "fn f() -> i64 { ret 42 }"
+               ' fn main() !io { x := f(); print("ok\\n"); ret }',
+         "ok\n")):
+    p = os.path.join(TMP, "retvoid-" + name + ".tok")
+    open(p, "w").write(src)
+    for compiler in ("py", "tok"):
+        for opt in (True, False):
+            tag = (f"retvoid-{name}-{compiler}-"
+                   f"{'opt' if opt else 'noopt'}")
+            base, r = build(p, tag, compiler, opt)
+            check(f"build/{tag}", base is not None, r.stderr)
+            if base:
+                code, out, err = run_elf(base + ".elf", cwd=TMP)
+                check(f"run/{tag}", code == 0 and out == want,
+                      f"exit {code} out {out!r} err {err!r}")
+
 # ---- asm shape: extern -> C main, no csrs; lib -> no entry;
 # ---- bare riscv64 unchanged (csrs + UART + ebreak)
 ext = os.path.join(TMP, "ext.tok")

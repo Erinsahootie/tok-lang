@@ -316,7 +316,9 @@ fn name(a:i64, xs:[]u8) -> i64 !io {
   follows the C ABI and spills extra arguments to the stack,
   up to 16 argument slots.
 - `main` takes no arguments, returns `void`/`i64`/`i32`; the value
-  is the process exit code (low byte).
+  is the process exit code (low byte). A `void` main exits 0 —
+  whether it falls off the end or returns early with a bare
+  `ret`.
 
 ## 7. Memory: arenas **[subset, simplified]**
 
