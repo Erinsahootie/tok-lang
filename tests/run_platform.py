@@ -61,7 +61,7 @@ def has_codesig(path):
 
 TARGETS = ["x86_64-windows", "x86_64-macos", "arm64-macos"]
 EXAMPLES = ["hello", "fib", "fizzbuzz", "primes", "strings",
-            "structs", "bench"]
+            "structs", "bench", "closures"]
 
 def cross_build(src_text, target, tag, opt=True):
     asm = tokc.compile_source(src_text, target, opt=opt)

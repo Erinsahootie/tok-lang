@@ -64,6 +64,7 @@ accepts the same target flags except `--exe`/`--elf`,
 | `[]T` | slice: pointer + length |
 | `Point`/`Shape` | declared struct/enum: C layout, value copy, exhaustive `match` |
 | `void` | no value; return type only, may be omitted |
+| `fn(i64) -> i64` | fn value/closure: (code, env) fat pointer; capture by value, read-only captures, invariant effects (SPEC §6.3) |
 
 Conversions are explicit: `i64(x)`, `i32(x)`, `u8(x)`.
 

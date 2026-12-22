@@ -57,7 +57,9 @@ nested slices, slices/arrays of `!T`, and named arenas with free.
 These are designed in `SPEC.md` and flagged **[spec]** there.
 The implemented subset is multi-file (`use "file.tok"`),
 integer/bool/f64/slice plus structs/enums/`match`, error values
-(`!T`/`ok`/`err`/`?`, `tryreadfile`/`trywritefile`), arena
+(`!T`/`ok`/`err`/`?`, `tryreadfile`/`trywritefile`), closures/fn
+values (`fn(i64) -> i64`, capture by value, invariant effects),
+arena
 mark/reset, and `extern fn` — enough
 for real programs and a self-hosting compiler, not yet enough
 for a kernel.

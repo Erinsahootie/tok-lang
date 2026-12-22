@@ -12,6 +12,37 @@ never downgraded to match the family.
 
 ## Unreleased
 
+- Closures / fn values (both compilers, all targets incl.
+  wasm): `cb: fn(i64,i64) -> i64`, `on_click: fn(i64) !io` —
+  fat pointer (code, env) 16 bytes / two registers like a
+  slice, stored in locals, globals, parameters, returns,
+  struct fields, enum/`!T` payloads and slice elements
+  (`alloc(fn(i64) -> i64, n)` included). Inline
+  `fn(x:i64) -> i64 { ret x + k }` captures enclosing locals
+  by value into an arena env struct (read-only captures;
+  shared mutable state via captured slice/global;
+  non-capturing closures allocate nothing, env = 0);
+  top-level fns pass by name through a wrapper thunk (direct
+  calls unchanged); context-typed shorthand `fn(x) { ... }`
+  where a fn type is expected. Effects strictly invariant
+  (no widening either way; calling an `!io` fn value needs
+  `!io` caller). No fn equality, no self-recursive closure
+  in v1, fn values banned in `extern fn`/`export fn`
+  signatures (i64 handle + dispatch fn pattern). Hidden env
+  register counted in the argument-register budget. Wasm:
+  code word is the function index, one funcref table +
+  `call_indirect`, byte-identical modules from both
+  compilers. Devirtualisation and indirect tail calls
+  deferred. Design: docs/CLOSURES-DESIGN.md; SPEC §6.3;
+  `examples/closures.tok`.
+
+- Compound `/=` and `%=` (both compilers, all targets):
+  `n /= 7`, `xs[i] %= 5`, `p.x /= 4`, `f /= 2.0` now parse and
+  lower like `+= -= *=` (found by DeepSeek's 300-program
+  corpus, 2026-12-21: four programs used `n /= 10`).
+  Integer forms trap on zero divisor and wrap i64-min / -1,
+  exactly as `/` and `%`.
+
 - `arm64-macos` codegen in the self-hosted compiler: `tokc.tok`
   gains `--target arm64-macos` (target 6) matching `tokc.py`'s
   Arm64 backend — AAPCS64 x0/x1, args x0-x7, x29 frame,

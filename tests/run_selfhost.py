@@ -176,6 +176,7 @@ EXPECTED = {
     "primes": "2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 \ncount=15\n",
     "strings": "assembly len=8 vowels=2\nreversed=ylbmessa\n",
     "bench": "838041600000\n",
+    "closures": "clicks=1\nclicks=3\n16 6\n115\n",
 }
 for name, want in EXPECTED.items():
     src = os.path.join(ROOT, "examples", name + ".tok")
@@ -239,6 +240,27 @@ ERR_CASES = [
     ("export-duplicate",
      "export fn f() -> i64 { ret 1 } export fn f() -> i64 { ret 2 }"
      " fn main() !io { print(1) }", "duplicate"),
+    ("closure-readonly-capture",
+     "fn main() !io { k := 1;"
+     " f := fn() -> i64 { k = 2; ret k }; print(f()) }",
+     "read-only"),
+    ("closure-effect-invariant",
+     "fn handler(x:i64) { }"
+     " fn each(cb: fn(i64) !io) !io { cb(1) }"
+     " fn main() !io { each(handler) }", "invariant"),
+    ("closure-extern-ban",
+     "extern fn reg(cb: fn(i64) -> i64) -> i64"
+     " fn main() !io { print(1) }", "extern fn cannot"),
+    ("closure-equality",
+     "fn main() !io { f := fn(x:i64) -> i64 { ret x };"
+     " print(f == f) }", "no equality"),
+    ("closure-self-recursion",
+     "fn main() !io { f := fn(x:i64) -> i64 { ret f(x) };"
+     " print(f(1)) }", "self-recursive"),
+    ("closure-budget-x86",
+     "fn f(cb: fn(i64,i64,i64,i64,i64,i64) -> i64) -> i64"
+     " { ret cb(1,2,3,4,5,6) } fn main() !io { print(1) }",
+     "argument registers"),
     ("quirk-params7-x86",
      "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) -> i64"
      " { ret a } fn main() !io { print(1) }",
@@ -298,6 +320,17 @@ QUIRK_CASES = [
      " print(\" \"); print(fmin(-0.0, 0.0)); print(\" \");"
      " print(1.0 / fmax(-0.0, 0.0)); print(\"\\n\") }",
      "1.414214 1.414214 -2.0 -0.0 inf\n"),
+    ("closures",
+     "struct Button { on_click: fn(i64) !io }\n"
+     "fn make_adder(k:i64) -> fn(i64) -> i64 {"
+     " ret fn(x:i64) -> i64 { ret x + k } }\n"
+     "fn main() !io { state := alloc(i64, 1); state[0] = 100;"
+     " btn := Button{on_click: fn(n:i64) !io {"
+     "  state[0] += n; print(state[0]); print(\" \") }};"
+     " btn.on_click(5); hs := [make_adder(3),"
+     "  fn(x:i64) -> i64 { ret x * 10 }];"
+     " print(hs[0](10) + hs[1](4)); print(\"\\n\") }",
+     "105 53\n"),
     ("alloc-not-inlined",
      "g := alloc(u8, 16)\n"
      "fn a(c:u8) -> bool { ret c >= 'a' }\n"

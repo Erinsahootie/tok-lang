@@ -125,6 +125,7 @@ ABI (§9), not via growing the language.
 | `u8` | unsigned byte (also char/string element) |
 | `bool` | `true` / `false`, stored 0/1 |
 | `[]T` | slice: pointer + length, always together |
+| `fn(T,…) -> R` / `fn(T) !io` | fn value (closure): code + env fat pointer, §6.3 |
 | `void` | no value (return type only; may be omitted) |
 | `f32` `f64` | **[spec]** IEEE floats |
 | `ptr T` | **[spec]** raw pointer, for C interop and MMIO |
@@ -141,6 +142,10 @@ Rules:
   in safe Tok; that is what `ptr T` [spec] is for, and it is visibly
   unsafe to use.
 - `len(xs)` returns `i64`. Indexing requires an `i64` index.
+- Fn types are **strictly invariant**: parameter types, return
+  type and effect must match exactly. A pure fn value cannot go
+  where `fn(…) !io` is expected and vice versa — no implicit
+  effect widening in either direction (§6.3).
 
 ## 4. Expressions **[subset]**
 
@@ -330,6 +335,85 @@ fn name(a:i64, xs:[]u8) -> i64 !io {
   (`ret 300` exits 44, `ret -1` exits 255). A `void` main exits
   0 — whether it falls off the end or returns early with a bare
   `ret`.
+
+### 6.3 Closures / fn values **[subset]**
+
+A fn value is a fat pointer `(code, env)`, 16 bytes like a
+slice, two argument registers wherever it travels (parameter,
+return, struct field, enum/`!T` payload, slice element —
+`alloc(fn(i64) -> i64, n)` included — global, local):
+
+```
+struct Button { label: []u8, on_click: fn(i64) !io }
+fn apply(xs: []i64, cb: fn(i64) -> i64) -> i64 { … }
+apply(xs, twice)                 // top-level fn by name
+apply(xs, fn(x) { ret x * x })   // shorthand, context-typed
+f := fn(x: i64) -> i64 { ret x + k }
+btn.on_click(5)                  // field call
+handlers[i](x)                   // index/return-value call
+```
+
+- **Inline closures** `fn(params) -> R !io { body }` capture
+  enclosing locals/parameters **by value** into an arena env
+  struct (natural alignment, struct layout §8, first-reference
+  order). Non-capturing closures allocate nothing: env is 0.
+  A top-level fn used as a value goes through a generated
+  wrapper thunk with env 0; direct calls are unchanged.
+  Builtins and `extern fn`s cannot be fn values — wrap them in
+  a Tok fn.
+- **Captures are read-only** inside the closure: assignment,
+  compound assignment, or redeclaring a captured name (decl,
+  loop variable, match binding) is a compile error. Shared
+  mutable state goes through a captured slice (the slice header
+  is copied, the elements are shared) or a global. Globals are
+  never captured; they are read/written directly at call time.
+  Capture types may be any value type: scalars, `f64`, slices,
+  structs, enums, `!T`, other fn values. Nested closures capture
+  from the enclosing closure the same way.
+- **Context-typed shorthand** (v1): where an expected `fn(…)`
+  type is known — argument, assignment, return, struct field,
+  enum/`!T` payload, array element after the first, match arm
+  after an earlier arm — parameter types, return type and
+  effect may be omitted and are taken from the context:
+  `fn(x) { ret x * x }`. An explicitly written signature that
+  disagrees with the context is an invariant-type error.
+  Without a context, untyped parameters are a compile error;
+  omitted return/effect default to `void`/pure.
+- **Effects are invariant** (§3): calling an `!io` fn value
+  requires the caller to declare `!io`; a closure body's effect
+  is its own and does not inherit the enclosing function's.
+- **No fn equality**: `==`/`!=` (and every other operator,
+  `match`, `print`, indexing, `len`, `sub`, for-in) on a fn
+  value is a compile error. Compare a tag or handle instead.
+- **No self-recursion in v1**: `f := fn(…) { … f(…) … }` where
+  `f` is not already an outer variable/function is a compile
+  error. Use a top-level fn, or pass the fn value to itself as
+  an argument. Assigning a closure to an existing variable
+  captures that variable's *previous* value.
+- **Lifetime is the arena's**: the env struct lives in the
+  arena like slice storage; `arena_reset` past its creation
+  dangles it exactly like a slice (§7). There is no GC and no
+  per-closure free.
+- **Register budget**: an indirect call reserves one register
+  for the hidden env pointer (first argument word, after any
+  sret pointer), so `fn(i64,i64,i64,i64,i64,i64) -> i64` needs
+  7 argument registers and is a compile error on x86-64
+  (6-register subset), legal on RISC-V/arm64 (8). The check
+  runs before optimisation in both modes.
+- **C boundary**: fn values are banned from `extern fn` and
+  `export fn` signatures, nested or not — there is no C ABI for
+  a closure (§9). The handle pattern: pass an `i64` index into
+  a table (slice) of fn values and `extern`/`export` a dispatch
+  function that looks the index up and calls it.
+- **Optimiser**: devirtualisation of a provably-known fn value
+  and indirect tail calls are deferred; a known fn value still
+  calls through its wrapper/indirect path. Opt and `--no-opt`
+  agree (differential suite). The vectoriser is untouched.
+- **Wasm**: the code word is the wasm function index; one
+  funcref table + element segment put function *i* at index
+  *i*, and indirect calls are `call_indirect` with signature
+  `(sret?, env, args…)`. Both compilers emit byte-identical
+  modules, closures included (`docs/WASM.md`).
 
 ## 7. Memory: arenas **[subset, simplified]**
 
@@ -607,6 +691,10 @@ Rules of the subset:
   the effect to callers like any `!io` function; a pure
   declaration (e.g. `abs`) may be called from pure code. The
   compiler trusts the declaration.
+- Fn values cannot appear in an `extern fn` or `export fn`
+  signature (no C ABI for a closure, §6.3); use the handle
+  pattern there. An `extern fn` also cannot be used as a fn
+  value — wrap it in a Tok fn.
 - `main` cannot be `extern`.
 
 Linking: on x86-64 Linux, a program using `extern fn` gets a C
@@ -716,8 +804,12 @@ All native targets, optimised or not (both compilers):
   `--no-opt` does. Element mutation (`xs[i] = ...`) and
   `addr(xs)` do not invalidate the proof.
 - Scalars live in the primary register (`a0` / `rax`) during
-  expression evaluation; a slice is (ptr, len) in (`a0`,`a1`) /
-  (`rax`,`rdx`); a struct/enum value is a pointer to its
+  expression evaluation; a slice is (ptr, len) and a fn value
+  is (code, env), both in (`a0`,`a1`) / (`rax`,`rdx`) /
+  (`x0`,`x1`); an indirect call passes env as the first
+  argument word (after any sret pointer) and branches through
+  a scratch register (`call r10` / `jalr ra, 0(t0)` /
+  `blr x16`); a struct/enum value is a pointer to its
   storage in the primary register (copied at every value
   boundary, §8). `i32` is sign-extended, `u8` zero-extended,
   `bool` is 0/1 — one representation, no surprises.
@@ -833,7 +925,7 @@ the stack, §9), variadic `extern fn` on
 `arm64-macos`, a run of the Windows/macOS targets on real
 hardware (cross-built only so far), string interpolation,
 C callbacks into Tok, WASI for the `wasm` target (hosts implement the `env` import contract in `docs/WASM.md` for now), a `.wat` dump, optimiser/dead-code elimination/tail calls on `wasm`. The subset is multi-file (`use`, §6.2),
-integer/bool/f64/slice/struct/enum/error-value — enough to
+integer/bool/f64/slice/struct/enum/error-value/closure — enough to
 write real programs and a compiler for itself (see
 `examples/` and `tokc.tok`), not yet enough to write a kernel.
 

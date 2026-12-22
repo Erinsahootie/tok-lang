@@ -764,6 +764,64 @@ the same. If you find yourself wanting more, the usual Tok answer is
 to group related values into a struct parameter (Chapter 8) or
 shared state.
 
+### Closures: functions as values
+
+A function can be a value. The type `fn(i64) -> i64` is a
+*fn value*: a fat pointer `(code, env)`, 16 bytes and two
+registers, exactly like a slice. It can live in a local, a
+global, a parameter, a return value, a struct field, an enum
+payload, or a slice element:
+
+```tok
+struct Button { label: []u8, on_click: fn(i64) !io }
+fn apply(xs: []i64, cb: fn(i64) -> i64) -> i64 {
+  s := 0
+  for x in xs { s += cb(x) }
+  ret s
+}
+fn twice(x: i64) -> i64 { ret x * 2 }
+fn main() !io {
+  print(apply([1, 2, 3], twice))          // top-level fn by name
+  print(apply([1, 2, 3], fn(x) { ret x * x }))
+  k := 10
+  addk := fn(x: i64) -> i64 { ret x + k }  // captures k by value
+  print(addk(5))
+  print("\n")
+}
+```
+
+Passing a top-level function by name wraps it in a generated
+thunk; direct calls are unchanged. An inline `fn(...) { ... }`
+is a closure: it **captures** enclosing locals by value into a
+small env struct in the arena (a non-capturing closure
+allocates nothing). Captures are **read-only** inside the
+closure — assigning to one is a compile error. For shared
+mutable state, capture a slice (the header is copied, the
+elements are shared) or use a global; globals are never
+captured and are read at call time. Because the env lives in
+the arena, `arena_reset` past its creation dangles it exactly
+like slice storage — the same lifetime rule as everything
+else in Tok.
+
+Where the expected fn type is known — an argument, an
+assignment, a return, a struct field — the shorthand
+`fn(x) { ret x * x }` takes its parameter, return and effect
+types from that context. Effects are **strictly invariant**:
+a pure fn value cannot go where `fn(i64) !io` is expected, an
+`!io` one cannot go where pure is expected, and calling an
+`!io` fn value requires the caller to declare `!io`. There is
+no fn equality (`==` on fn values is a compile error — compare
+a tag or handle), and a closure cannot refer to itself in
+this version: use a top-level function, or pass the fn value
+to itself as an argument. Fn values also cannot cross the C
+boundary in `extern fn`/`export fn` signatures; pass an `i64`
+handle (an index into a table of fn values) and a dispatch
+function instead. An indirect call reserves one argument
+register for the hidden env pointer, so a six-`i64`-parameter
+fn type needs seven registers — a compile error on x86-64,
+fine on RISC-V. `examples/closures.tok` shows a click handler
+with captured slice state and a callback-style `map`.
+
 ## Chapter 6: Control flow
 
 Tok's control flow is intentionally tiny: `if`/`else`, one `for` loop
@@ -2228,7 +2286,7 @@ and code fragments showing it will not compile today.
   **user-defined effects** beyond `!io` (such as `!alloc`), using the
   same signature syntax.
 
-Modules, error values and floats have landed. (Structs/`match` and
+Modules, error values, floats and closures/fn values have landed (Chapter 5). (Structs/`match` and
 `extern fn` C interop have since landed — Chapter 8 and SPEC §9.) And some things are absent
 forever, not merely pending: garbage collection, a borrow checker,
 exceptions, classes and inheritance, macros, operator overloading,

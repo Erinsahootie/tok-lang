@@ -70,7 +70,7 @@ named arenas/`defer`/free,
 string interpolation, user effects other than `!io`. Also absent by
 design, forever: `++`/`--`, ternary, comma operator, macros, headers,
 classes, exceptions, GC, borrow checker, `goto`, format strings, implicit
-conversions, operator overloading, function values/closures, stdin builtin,
+conversions, operator overloading, stdin builtin,
 methods, type annotations on declarations, `const`.
 Bitwise/shift `& | ^ ~ << >>` (+ compound) are implemented,
 i64-only: Rust-like precedence (shift > `&` > `^` > `|`, above
@@ -214,8 +214,8 @@ Arm      ::= ( IDENT [ "(" ( IDENT | "_" ) ")" ] | "_" ) "=>"
 ```
 
 
-Consequences: trailing commas only in type declarations/match arms; calls only on bare names (no
-function values); `else if` is sugar for a nested `if` in the else branch;
+Consequences: trailing commas only in type declarations/match arms; calls on bare names, fn-typed
+variables/fields/index results (§6.1); `else if` is sugar for a nested `if` in the else branch;
 `if`/`for` bodies always require braces; comparison does not chain
 (`1<2<3` parses as `(1<2)<3`, a type error); there is no `void` type name
 — omit `-> Type` for void (`-> void` gives
@@ -232,6 +232,7 @@ a slice; `!io` comes after the return type: `fn f() -> i64 !io { }`.
 | `bool` | `true`/`false` | stored 0/1 |
 | `[]T` | slice, T scalar or declared struct/enum | (ptr,len) pair |
 | `Point` | declared struct | C layout, value copy |
+| `fn(i64) -> i64` | fn value / closure | (code, env) fat pointer, 16B, §6.1 |
 | `Shape` | declared enum | i64 tag + payload, value copy |
 | void | no value | return position only, written by omission |
 
@@ -500,6 +501,51 @@ fn main() !io {
 
 Output: `12 5000050000` then newline. `down` is a tail call, so 100 000
 deep is fine optimised; `--no-opt` has no tail calls.
+
+### 6.1 Closures / fn values
+
+```
+struct Button { on_click: fn(i64) !io }
+fn apply(xs: []i64, cb: fn(i64) -> i64) -> i64 { … }
+apply(xs, twice)                 // top-level fn by name (wrapper thunk)
+apply(xs, fn(x) { ret x * x })   // shorthand: types from context
+f := fn(x: i64) -> i64 { ret x + k }
+btn.on_click(5); handlers[i](x); make()(x)
+```
+
+- Fat pointer `(code, env)`, 16B / 2 registers like a slice;
+  local/global/param/return/struct field/enum/`!T` payload/
+  slice element (`alloc(fn(i64) -> i64, n)` too).
+- Capture by value into an arena env struct; non-capturing
+  env = 0, zero allocation. **Captures are read-only** —
+  assign/compound-assign/redeclare a captured name is a
+  compile error; shared mutable state = captured slice
+  (elements shared) or global (globals are never captured,
+  read/written directly at call time). `arena_reset` dangles
+  env exactly like slice storage.
+- Shorthand `fn(x) { ... }` only where an expected fn type is
+  known (argument, assignment, return, field, payload, array
+  element after the first, match arm after an earlier arm);
+  explicit signature disagreeing with context errors. No
+  context + untyped params errors; omitted return/effect
+  default void/pure.
+- **Effects strictly invariant**: pure fn value never fits
+  `fn(…) !io` and vice versa; calling an `!io` fn value
+  requires `!io` caller; closure body effect is its own.
+- No fn equality/operators/`match`/`print`/index/`len`/`sub`/
+  for-in. No self-recursive closure in v1 (top-level fn, or
+  pass the fn value to itself); assigning to an existing
+  variable captures its previous value.
+- Builtins/`extern fn` cannot be fn values — wrap in a Tok
+  fn. Fn values banned in `extern fn`/`export fn` signatures
+  (nested too): pass an `i64` handle/index + dispatch fn.
+- Indirect call reserves 1 register for hidden env (first
+  argument word, after sret): `fn(i64×6) -> i64` needs 7
+  registers = error on x86-64, fine on RISC-V/arm64.
+- Optimiser: no devirtualisation, no indirect tail calls
+  (deferred); opt/no-opt agree. Wasm: table index +
+  `call_indirect`, byte-identical modules. SPEC §6.3,
+  `examples/closures.tok`.
 
 ## 7. Globals
 

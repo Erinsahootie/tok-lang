@@ -48,7 +48,7 @@ VERSION = "0.3.0"  # keep in sync with VERSION (tests/run_version.py)
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
             "true","false","extern","export","struct","enum","match"}
 THREE = ["<<=",">>="]
-TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","&=","|=","^=","<<",">>","=>"]
+TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","/=","%=","&=","|=","^=","<<",">>","=>"]
 ONE = set("(){}[],:;+-*/%<>=!.?&|^~")
 ESC = {"n":"\n","t":"\t","r":"\r","0":"\0","\\":"\\",'"':'"',"'":"'"}
 
@@ -140,7 +140,8 @@ def lex(src):
 
 class Parser:
     def __init__(s,toks,src_lines):
-        s.toks=toks; s.i=0; s.lines=src_lines
+        s.toks=toks; s.i=0; s.lines=src_lines; s.closure_n=0
+        s.fn_sig_order=[]  # fn types in intern order (wasm parity)
     def peek(s,k=0): return s.toks[min(s.i+k,len(s.toks)-1)]
     def peek_is(s,*vals):
         t=s.peek(); return t.kind in ("sym","kw") and t.val in vals
@@ -209,6 +210,27 @@ class Parser:
             if et.startswith("!"):
                 raise Err("slice of !T is not in the subset",s.peek().line)
             return "[]"+et
+        if s.peek_is("fn"):
+            # fn value type: fn(i64,i64) -> i64 / fn(i64) !io
+            s.next(); s.expect("("); pts=[]
+            if not s.accept(")"):
+                while True:
+                    pts.append(s.parse_type())
+                    if s.accept(")"): break
+                    s.expect(",")
+            ret="void"
+            if s.accept("->"):
+                ret="void" if s.peek().val=="void" and \
+                    s.peek().kind=="id" and s.next() else s.parse_type()
+            io=False
+            if s.accept("!"):
+                t=s.expect_id()
+                if t.val!="io":
+                    raise Err(f"unknown effect !{t.val} (only !io)",t.line)
+                io=True
+            ty=fn_type(pts,ret,io)
+            if ty not in s.fn_sig_order: s.fn_sig_order.append(ty)
+            return ty
         t=s.expect_id()
         return t.val  # scalar or declared struct/enum; checker validates
 
@@ -278,11 +300,11 @@ class Parser:
         if t.kind=="id" and s.peek(1).val==":=":
             s.next(); s.next()
             return ("decl",t.line,t.val,s.parse_expr())
-        if t.kind=="id" and s.peek(1).val in ("=","+=","-=","*=","&=","|=","^=","<<=",">>="):
+        if t.kind=="id" and s.peek(1).val in ("=","+=","-=","*=","/=","%=","&=","|=","^=","<<=",">>="):
             s.next(); op=s.next().val
             return ("assign",t.line,("var",t.line,t.val),op,s.parse_expr())
         e=s.parse_expr()
-        if s.peek_is("=","+=","-=","*=","&=","|=","^=","<<=",">>="):
+        if s.peek_is("=","+=","-=","*=","/=","%=","&=","|=","^=","<<=",">>="):
             op=s.next().val
             if e[0] not in ("index","field"):
                 raise Err("can only assign to a variable, xs[i] or p.field",t.line)
@@ -360,6 +382,16 @@ class Parser:
                 else:
                     e=("field",e[1],e,f.val)
                 continue
+            if s.accept("("):
+                # indirect call: handlers[i](x), make()(x), (cb)(x)
+                args=[]
+                if not s.accept(")"):
+                    while True:
+                        args.append(s.parse_expr())
+                        if s.accept(")"): break
+                        s.expect(",")
+                e=("icall",e[1],e,args)
+                continue
             break
         return e
 
@@ -391,6 +423,32 @@ class Parser:
         if t.kind=="kw" and t.val=="true": return ("bool",t.line,True)
         if t.kind=="kw" and t.val=="false": return ("bool",t.line,False)
         if t.kind=="kw" and t.val=="match": return s.parse_match(t)
+        if t.kind=="kw" and t.val=="fn":
+            # inline closure: fn(x: i64) -> i64 { ... } or, in a
+            # fn(...) context, shorthand fn(x) { ... } (param/ret/
+            # effect filled from the context by the checker)
+            s.expect("("); params=[]
+            if not s.accept(")"):
+                while True:
+                    pn=s.expect_id().val
+                    pt=s.parse_type() if s.accept(":") else None
+                    params.append((pn,pt))
+                    if s.accept(")"): break
+                    s.expect(",")
+            ret=None
+            if s.accept("->"):
+                ret="void" if s.peek().val=="void" and \
+                    s.peek().kind=="id" and s.next() else s.parse_type()
+            io=None
+            if s.accept("!"):
+                et=s.expect_id()
+                if et.val!="io":
+                    raise Err(f"unknown effect !{et.val} (only !io)",
+                              et.line)
+                io=True
+            body=s.parse_block()
+            s.closure_n+=1
+            return ("closure",t.line,s.closure_n,params,ret,io,body)
         if t.kind=="sym" and t.val=="(":
             e=s.parse_expr(); s.expect(")"); return e
         if t.kind=="sym" and t.val=="[":
@@ -415,6 +473,12 @@ class Parser:
                     if s.accept("}"): break
                 return ("structlit",t.line,t.val,fields)
             if s.accept("("):
+                if t.val=="alloc" and s.peek_is("fn"):
+                    # alloc(fn(i64) -> i64, n): slice of fn values
+                    fty=s.parse_type(); s.expect(",")
+                    cnt=s.parse_expr(); s.expect(")")
+                    return ("call",t.line,t.val,
+                            [("typename",t.line,fty),cnt])
                 args=[]
                 if not s.accept(")"):
                     while True:
@@ -474,6 +538,55 @@ def result_inner(t): return t[1:]
 def is_slice(t): return t.startswith("[]")
 def elem(t): return t[2:]
 
+# fn value type, canonical string: "fn(i64,i64) -> i64" or
+# "fn(i64) -> void !io". A fat pointer (code_ptr, env_ptr),
+# 16 bytes / 2 registers like a slice; the code pointer takes a
+# hidden __tok_env first argument. Effects are strictly
+# invariant: the whole string must match, !io included.
+def is_fn(t): return t.startswith("fn(")
+def is_fat(t): return is_slice(t) or is_fn(t)
+def fn_type(pts,ret,io):
+    return f"fn({','.join(pts)}) -> {ret}" + (" !io" if io else "")
+def fn_sig(t):
+    # -> (param types, return type, io)
+    depth=0; i=2
+    while True:
+        if t[i]=="(": depth+=1
+        elif t[i]==")":
+            depth-=1
+            if depth==0: break
+        i+=1
+    inner=t[3:i]; rest=t[i+1:].strip()
+    pts=[]
+    if inner:
+        depth=0; start=0
+        for j,c in enumerate(inner):
+            if c=="(": depth+=1
+            elif c==")": depth-=1
+            elif c=="," and depth==0:
+                pts.append(inner[start:j]); start=j+1
+        pts.append(inner[start:])
+    io=rest.endswith("!io")
+    if io: rest=rest[:-3].strip()
+    ret=rest[2:].strip() if rest.startswith("->") else "void"
+    return pts,ret,io
+def contains_fn(t):
+    if is_fn(t): return True
+    if is_slice(t): return contains_fn(elem(t))
+    if is_result(t): return contains_fn(result_inner(t))
+    return False
+def fn_types_in(t):
+    """Every fn type nested in t (itself included)."""
+    if is_fn(t):
+        pts,ret,_=fn_sig(t)
+        out=[t]
+        for pt in pts: out+=fn_types_in(pt)
+        if ret!="void": out+=fn_types_in(ret)
+        return out
+    if is_slice(t): return fn_types_in(elem(t))
+    if is_result(t): return fn_types_in(result_inner(t))
+    return []
+
 SCALARS={"i64","i32","u8","bool","f64"}
 def build_types(fns):
     """Declared struct/enum types with C-compatible layout:
@@ -507,6 +620,10 @@ def build_types(fns):
             collect_result(result_inner(t))
         elif is_slice(t):
             collect_result(elem(t))
+        elif is_fn(t):
+            pts,ret,_=fn_sig(t)
+            for pt in pts: collect_result(pt)
+            if ret!="void": collect_result(ret)
     collect_result("![]u8"); collect_result("!bool")
     for f in fns:
         if f[0]=="fn":
@@ -525,6 +642,11 @@ def build_types(fns):
             if is_slice(elem(t)):
                 raise Err("nested slices are not in the subset",line)
             known(elem(t),line); return
+        if is_fn(t):
+            pts,ret,_=fn_sig(t)
+            for pt in pts: known(pt,line)
+            if ret!="void": known(ret,line)
+            return
         if t not in types:
             raise Err(f"unknown type {t!r} (i64 i32 u8 bool []T "
                       f"or a declared struct/enum)",line)
@@ -535,7 +657,7 @@ def build_types(fns):
         if t in ("i64","f64"): return 8,8
         if t=="i32": return 4,4
         if t in ("u8","bool"): return 1,1
-        if is_slice(t): return 16,8
+        if is_fat(t): return 16,8
         info=types[t]
         if info["size"] is not None:
             return info["size"],info["align"]
@@ -567,20 +689,27 @@ def build_types(fns):
 def is_agg(t,types): return t in types
 def type_size(t,types):
     if t in types: return types[t]["size"]
-    return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,16 if is_slice(t) else 8)
+    return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,16 if is_fat(t) else 8)
 def type_align(t,types):
     if t in types: return types[t]["align"]
     return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,8)
 def reg_slots(t,types):
     """Argument registers for a value: scalar 1, slice 2,
     aggregate <=16 bytes 2 (like a slice), >16 one hidden pointer."""
-    if is_slice(t): return 2
+    if is_fat(t): return 2
     if is_agg(t,types): return 2 if types[t]["size"]<=16 else 1
     return 1
 
 class Checker:
-    def __init__(s,fns,lib=False):
+    def __init__(s,fns,lib=False,fn_sig_order=None):
         s.lib=lib
+        s.fn_sig_order=list(fn_sig_order or [])
+        s.all_fns=fns
+        s.closures={}      # closure id -> dict(synth,captures,env,ty)
+        s.wrappers={}      # top-level fn name -> wrapper synth name
+        s.indirect_ids=set()  # named indirect call node ids (optimiser)
+        s.readonly=set()   # capture names in the closure being checked
+        s.synth_n=0
         s.types=build_types(fns)
         s.fns={}; s.globals=[]; s.global_types={}
         for f in fns:
@@ -614,6 +743,15 @@ class Checker:
             for pn,pt in f[3]: s._known(pt,f[1])
             if f[4]!="void": s._known(f[4],f[1])
         for f in s.fns.values():
+            if f[6] is None or (len(f)>7 and f[7]):
+                kind="extern" if f[6] is None else "export"
+                if contains_fn(f[4]) or \
+                   any(contains_fn(pt) for _,pt in f[3]):
+                    raise Err(f"{kind} fn cannot take or return a "
+                              f"fn value (no C ABI for a closure); "
+                              f"pass an i64 handle (index into a "
+                              f"table of fn values) and {kind} a "
+                              f"dispatch function instead",f[1])
             if f[6] is None:  # extern fn
                 if f[2]=="main":
                     raise Err("main cannot be extern",f[1])
@@ -656,11 +794,18 @@ class Checker:
         for g in s.globals:
             s.fn=("fn",g[1],"<global>",[],"void",True,[])
             s.scopes=[s.global_types]; s.loop=0
+            if g[3][0]=="closure" and \
+               g[2] in s._free_vars(g[3][6],[p for p,_ in g[3][3]]) and \
+               g[2] not in s.global_types and g[2] not in s.fns:
+                raise Err(f"closure cannot refer to itself "
+                          f"({g[2]}) in v1; use a top-level fn, or "
+                          f"pass the fn value to itself as an "
+                          f"argument",g[1])
             ty=s.expr(g[3])
             if ty=="int": ty="i64"
             if ty=="void": raise Err("cannot store void",g[1])
             s.global_types[g[2]]=ty
-        for f in s.fns.values():
+        for f in list(s.fns.values()):
             if f[6] is None: continue  # extern fn: no body to check
             s.fn=f; s.scopes=[dict(s.global_types),{}]
             for name,ty in f[3]:
@@ -690,6 +835,10 @@ class Checker:
 
     def fits(s,ty,expr,line,what):
         """expr type must equal ty; untyped int literal may adapt if in range."""
+        if expr[0]=="closure":
+            if not is_fn(ty):
+                raise Err(f"{what}: closure is not {ty}",line)
+            return s._check_closure(expr,ty)
         if expr[0]=="call" and expr[2] in ("ok","err"):
             if not is_result(ty):
                 raise Err(f"{expr[2]}(x) needs a !T context, "
@@ -713,6 +862,12 @@ class Checker:
                     raise Err(f"{what}: {v} does not fit in {ty}",line)
             return ty
         if t!=ty:
+            if is_fn(ty) or is_fn(t):
+                raise Err(f"{what}: expected {ty}, got {t} "
+                          f"(fn types are invariant: parameters, "
+                          f"return and the !io effect must match "
+                          f"exactly; no implicit effect widening)",
+                          line)
             raise Err(f"{what}: expected {ty}, got {t} "
                       f"(no implicit conversion; write {ty}(x))",line)
         return ty
@@ -736,12 +891,30 @@ class Checker:
             if is_slice(elem(t)):
                 raise Err("nested slices are not in the subset",line)
             s._known(elem(t),line); return
+        if is_fn(t):
+            pts,ret,_=fn_sig(t)
+            for pt in pts: s._known(pt,line)
+            if ret!="void": s._known(ret,line)
+            return
         if t not in s.types:
             raise Err(f"unknown type {t!r}",line)
 
     def stmt(s,st):
         tag,line=st[0],st[1]
         if tag=="decl":
+            if st[2] in s.readonly:
+                raise Err(f"cannot redeclare captured variable "
+                          f"{st[2]} inside its closure (captures "
+                          f"are read-only)",line)
+            if st[3][0]=="closure" and \
+               st[2] in s._free_vars(st[3][6],
+                                     [p for p,_ in st[3][3]]) and \
+               not any(st[2] in sc for sc in s.scopes) and \
+               st[2] not in s.fns:
+                raise Err(f"closure cannot refer to itself "
+                          f"({st[2]}) in v1; use a top-level fn, or "
+                          f"pass the fn value to itself as an "
+                          f"argument",line)
             ty=s.expr(st[3])
             if ty=="int": ty="i64"
             if ty=="void": raise Err("cannot store void",line)
@@ -752,6 +925,11 @@ class Checker:
         if tag=="assign":
             target,op,val=st[2],st[3],st[4]
             if target[0]=="var":
+                if target[2] in s.readonly:
+                    raise Err(f"captured variable {target[2]} is "
+                              f"read-only inside its closure "
+                              f"(capture a slice or use a global "
+                              f"for shared mutable state)",line)
                 ty=s.lookup(target[2],line)
             else:
                 ty=s.expr(target)
@@ -777,12 +955,18 @@ class Checker:
             if s.expr(st[2])!="bool": raise Err("if condition must be bool",line)
             s.block(st[3]); s.block(st[4]); return
         if tag=="forrange":
+            if st[2] in s.readonly:
+                raise Err(f"cannot redeclare captured variable "
+                          f"{st[2]} inside its closure",line)
             s.fits("i64",st[3],line,"range start")
             s.fits("i64",st[4],line,"range end")
             s.scopes.append({st[2]:"i64"}); s.loop+=1
             for x in st[5]: s.stmt(x)
             s.loop-=1; s.scopes.pop(); return
         if tag=="forslice":
+            if st[2] in s.readonly:
+                raise Err(f"cannot redeclare captured variable "
+                          f"{st[2]} inside its closure",line)
             t=s.expr(st[3])
             if not is_slice(t): raise Err(f"for-in needs a slice, got {t}",line)
             s.scopes.append({st[2]:elem(t)}); s.loop+=1
@@ -804,7 +988,9 @@ class Checker:
         line,scrut,arms=e[1],e[2],e[3]
         st=s.expr(scrut)
         if st not in s.types or s.types[st]["kind"]!="enum":
-            raise Err(f"match needs an enum value, got {st}",line)
+            raise Err(f"match needs an enum value, got {st}"
+                      + (" (fn values cannot be matched on)"
+                         if is_fn(st) else ""),line)
         info=s.types[st]; variants=dict(info["members"])
         seen=set(); wildcard=False; result=None
         for ai,(variant,binding,body,is_block) in enumerate(arms):
@@ -821,6 +1007,9 @@ class Checker:
                 if binding is not None and payload is None:
                     raise Err(f"variant {variant} has no payload "
                               f"to bind",line)
+            if binding is not None and binding in s.readonly:
+                raise Err(f"cannot redeclare captured variable "
+                          f"{binding} inside its closure",line)
             s.scopes.append({})
             if binding is not None:
                 s.scopes[-1][binding]=payload
@@ -835,6 +1024,9 @@ class Checker:
             else:
                 if statement:
                     bt=s.expr(body)
+                elif body[0]=="closure" and result is not None \
+                        and is_fn(result):
+                    bt=s.fits(result,body,line,"match arm")
                 else:
                     bt=s.expr(body)
                     if result is None:
@@ -856,6 +1048,230 @@ class Checker:
                       f"(or add a _ arm)",line)
         return result if result is not None else "void"
 
+
+    # ---- closures / fn values
+    def _note_fn_ty(s,ty):
+        if ty not in s.fn_sig_order: s.fn_sig_order.append(ty)
+    def _fn_value_type(s,f):
+        return fn_type([pt for _,pt in f[3]],f[4],f[5])
+    def _wrapper(s,name,line):
+        """Wrapper thunk for a top-level fn used as a value:
+        __tok_wrap_<name>(__tok_env, args...) calls name(args...).
+        Direct calls are unchanged."""
+        if name in s.wrappers: return s.wrappers[name]
+        f=s.fns[name]
+        wname="__tok_wrap_"+name
+        args=[("var",line,pn) for pn,_ in f[3]]
+        call=("call",line,name,args)
+        body=[("ret",line,call)] if f[4]!="void" else \
+             [("expr",line,call)]
+        w=("fn",line,wname,[("__tok_env","i64")]+list(f[3]),
+           f[4],f[5],body,False,[],None)
+        s._note_fn_ty(s._fn_value_type(f))
+        s.wrappers[name]=wname
+        s.fns[wname]=w; s.all_fns.append(w)
+        return wname
+    def _free_vars(s,stmts,params):
+        """Free variable names referenced by a closure body, in
+        first-reference order. Bound: params, decls, loop vars,
+        match bindings. Call names count only when they are not
+        a top-level fn / builtin / conversion (a captured fn
+        value being called). Nested closures contribute their
+        own free vars."""
+        free=[]
+        def ref(name,bound):
+            if name not in bound and name not in free:
+                free.append(name)
+        def expr(e,bound):
+            if not isinstance(e,tuple) or not e: return
+            tag=e[0]
+            if tag=="var":
+                ref(e[2],bound); return
+            if tag=="closure":
+                for nm in s._free_vars(e[6],[pn for pn,_ in e[3]]):
+                    ref(nm,bound)
+                return
+            if tag=="call":
+                name=e[2]
+                if name not in BUILTINS and name not in MATH1 and \
+                   name not in LIBM and name not in INTS and \
+                   name!="f64" and name not in s.fns:
+                    ref(name,bound)
+                for a in e[3]:
+                    if a[0]!="typename": expr(a,bound)
+                return
+            if tag=="field":
+                base=e[2]
+                if base[0]=="var" and base[2] in s.types and \
+                   base[2] not in bound:
+                    return  # Enum.Variant
+                expr(base,bound); return
+            if tag=="dotcall":
+                base=e[2]
+                if not (base[0]=="var" and base[2] in s.types and
+                        base[2] not in bound):
+                    expr(base,bound)
+                for a in e[4]: expr(a,bound)
+                return
+            if tag=="structlit":
+                for _,fe in e[3]: expr(fe,bound)
+                return
+            if tag=="match":
+                expr(e[2],bound)
+                for variant,binding,body,is_block in e[3]:
+                    b2=set(bound)
+                    if binding is not None: b2.add(binding)
+                    if is_block: block(body,b2)
+                    else: expr(body,b2)
+                return
+            for x in e[2:]:
+                if isinstance(x,tuple): expr(x,bound)
+                elif isinstance(x,list):
+                    for y in x:
+                        if isinstance(y,tuple): expr(y,bound)
+        def block(stmts,bound):
+            bound=set(bound)
+            for st in stmts:
+                tag=st[0]
+                if tag=="decl":
+                    expr(st[3],bound); bound.add(st[2])
+                elif tag=="assign":
+                    tgt=st[2]
+                    if tgt[0]=="var": ref(tgt[2],bound)
+                    else: expr(tgt,bound)
+                    expr(st[4],bound)
+                elif tag=="ret":
+                    if st[2] is not None: expr(st[2],bound)
+                elif tag=="expr":
+                    expr(st[2],bound)
+                elif tag=="if":
+                    expr(st[2],bound)
+                    block(st[3],bound); block(st[4],bound)
+                elif tag=="forrange":
+                    expr(st[3],bound); expr(st[4],bound)
+                    block(st[5],bound|{st[2]})
+                elif tag=="forslice":
+                    expr(st[3],bound)
+                    block(st[4],bound|{st[2]})
+                elif tag=="forcond":
+                    expr(st[2],bound); block(st[3],bound)
+        block(stmts,set(params))
+        return free
+    def _check_closure(s,e,expected=None):
+        """Check an inline closure; lower it to a synthetic
+        top-level fn __tok_closure_N(__tok_env, params...) plus,
+        when it captures, an arena env struct __tok_env_N.
+        Captures are by value, read-only inside."""
+        _,line,cid,params,ret,io,body=e
+        if cid in s.closures:
+            return s.closures[cid]["ty"]
+        exp_pts=exp_ret=exp_io=None
+        if expected is not None:
+            exp_pts,exp_ret,exp_io=fn_sig(expected)
+            if len(params)!=len(exp_pts):
+                raise Err(f"closure takes {len(params)} parameters, "
+                          f"expected {expected}",line)
+        pts=[]
+        seen=set()
+        for i,(pn,pt) in enumerate(params):
+            if pn in seen:
+                raise Err(f"duplicate parameter {pn}",line)
+            seen.add(pn)
+            if pn=="__tok_env":
+                raise Err("__tok_env is reserved (hidden closure "
+                          "environment parameter)",line)
+            if pt is None:
+                if exp_pts is None:
+                    raise Err(f"closure parameter {pn} needs a "
+                              f"type: fn({pn}: i64) {{ ... }}, or a "
+                              f"fn(...) context to infer it from",
+                              line)
+                pt=exp_pts[i]
+            elif exp_pts is not None and pt!=exp_pts[i]:
+                raise Err(f"closure parameter {pn}: expected "
+                          f"{exp_pts[i]}, got {pt} (fn types are "
+                          f"invariant)",line)
+            s._known(pt,line); pts.append(pt)
+        if ret is None:
+            ret=exp_ret if exp_ret is not None else "void"
+        elif exp_ret is not None and ret!=exp_ret:
+            raise Err(f"closure returns {ret}, expected "
+                      f"{expected} (fn types are invariant)",line)
+        if ret!="void": s._known(ret,line)
+        if io is None:
+            io=exp_io if exp_io is not None else False
+        elif exp_io is not None and io!=exp_io:
+            raise Err(f"closure effect does not match {expected} "
+                      f"(fn types are invariant: no implicit "
+                      f"effect widening)",line)
+        ty=fn_type(pts,ret,io)
+        s._note_fn_ty(ty)
+        # captures: free vars resolving to enclosing locals/params
+        # (globals are referenced directly, never captured)
+        captures=[]
+        for name in s._free_vars(body,[pn for pn,_ in params]):
+            for sc in reversed(s.scopes[1:]):
+                if name in sc:
+                    if name=="__tok_env":
+                        raise Err("__tok_env is reserved (hidden "
+                                  "closure environment parameter)",
+                                  line)
+                    captures.append((name,sc[name])); break
+        s.synth_n+=1; n=s.synth_n
+        env_name=None
+        if captures:
+            env_name=f"__tok_env_{n}"
+            members=list(captures)
+            # layout exactly like a declared struct
+            off=0; align=1; offsets={}
+            for m,mt in members:
+                if is_result(mt) and mt not in s.types:
+                    s.types[mt]=build_types(
+                        [("fn",1,"_x",[],mt,False,[])])[mt]
+                ms,ma=type_size(mt,s.types),type_align(mt,s.types)
+                off=(off+ma-1)//ma*ma; offsets[m]=off
+                off+=ms; align=max(align,ma)
+            size=(off+align-1)//align*align
+            s.types[env_name]={"kind":"struct","line":line,
+                               "members":members,"size":size,
+                               "align":align,"offsets":offsets,
+                               "tags":{}}
+            s.all_fns.append(("struct",line,env_name,members))
+        synth=f"__tok_closure_{n}"
+        full_params=[("__tok_env","i64")]+list(zip(
+            [pn for pn,_ in params],pts))
+        fn_tuple=("fn",line,synth,full_params,ret,io,body,False,
+                  list(captures),env_name)
+        s.fns[synth]=fn_tuple; s.all_fns.append(fn_tuple)
+        s.closures[cid]={"synth":synth,"captures":list(captures),
+                         "env":env_name,"ty":ty}
+        # check the body now, in its own scope/effect/ret context
+        saved=(s.fn,s.scopes,s.loop,s.readonly)
+        s.fn=fn_tuple
+        scope=dict(zip([pn for pn,_ in params],pts))
+        for cn,ct in captures: scope[cn]=ct
+        s.scopes=[dict(s.global_types),scope]
+        s.loop=0; s.readonly={cn for cn,_ in captures}
+        try:
+            s.block(body)
+            if ret!="void" and not s.always_returns(body):
+                raise Err("closure may reach its end without ret",
+                          line)
+        finally:
+            s.fn,s.scopes,s.loop,s.readonly=saved
+        return ty
+    def _check_indirect(s,sig,args,line,what="fn value"):
+        pts,ret,io=fn_sig(sig)
+        if io and not s.fn[5]:
+            raise Err(f"calling this {what} has !io; caller "
+                      f"{s.fn[2]} must declare !io",line)
+        if len(args)!=len(pts):
+            raise Err(f"{what} of type {sig} takes {len(pts)} "
+                      f"arguments, got {len(args)}",line)
+        for a,pt in zip(args,pts):
+            s.fits(pt,a,line,"argument")
+        return ret
+
     def expr(s,e):
         tag,line=e[0],e[1]
         if tag=="int": return "int"
@@ -863,7 +1279,28 @@ class Checker:
         if tag=="char": return "u8"
         if tag=="str": return "[]u8"
         if tag=="bool": return "bool"
-        if tag=="var": return s.lookup(e[2],line)
+        if tag=="var":
+            for sc in reversed(s.scopes):
+                if e[2] in sc: return sc[e[2]]
+            if e[2] in s.fns:
+                f=s.fns[e[2]]
+                if f[6] is None:
+                    raise Err(f"extern fn {e[2]} cannot be used as "
+                              f"a fn value (no C ABI for a closure); "
+                              f"wrap it in a Tok fn",line)
+                s._wrapper(e[2],line)
+                return s._fn_value_type(f)
+            if e[2] in BUILTINS or e[2] in MATH1 or e[2] in LIBM:
+                raise Err(f"builtin {e[2]} cannot be used as a fn "
+                          f"value; wrap it in a fn",line)
+            return s.lookup(e[2],line)
+        if tag=="closure":
+            return s._check_closure(e)
+        if tag=="icall":
+            ct=s.expr(e[2])
+            if not is_fn(ct):
+                raise Err(f"calling a {ct}, not a fn value",line)
+            return s._check_indirect(ct,e[3],line)
         if tag=="array":
             if not e[2]: raise Err("empty array literal has no element type",line)
             t=s.expr(e[2][0])
@@ -898,10 +1335,22 @@ class Checker:
             return fields[name]
         if tag=="dotcall":
             base,name,args=e[2],e[3],e[4]
+            if base[0]=="var" and base[2] in s.types and \
+               s.types[base[2]]["kind"]!="enum" and \
+               not any(base[2] in sc for sc in s.scopes):
+                raise Err(f"{base[2]} is a struct; write "
+                          f"{base[2]}{{...}} to construct it",line)
             if base[0]!="var" or base[2] not in s.types or \
-               s.types[base[2]]["kind"]!="enum":
-                raise Err("only Enum.Variant(value) construction "
-                          "uses this form",line)
+               s.types[base[2]]["kind"]!="enum" or \
+               any(base[2] in sc for sc in s.scopes):
+                # btn.on_click(x): field holding a fn value
+                ft=s.expr(("field",line,base,name))
+                if not is_fn(ft):
+                    raise Err(f"calling field {name} of type {ft}, "
+                              f"not a fn value",line)
+                return s._check_indirect(ft,args,line,
+                                         f"field {name}")
+            
             variants=dict(s.types[base[2]]["members"])
             if name not in variants:
                 raise Err(f"{base[2]} has no variant {name}",line)
@@ -966,6 +1415,14 @@ class Checker:
                     raise Err(f"{op} needs bool operands",line)
                 return "bool"
             lt,rt=s.expr(e[3]),s.expr(e[4])
+            if is_fn(lt) or is_fn(rt):
+                if op in ("==","!="):
+                    raise Err("fn values cannot be compared with "
+                              f"{op} (equality is not defined for "
+                              "closures; compare a tag/handle "
+                              "instead)",line)
+                raise Err(f"{op} cannot be applied to a fn value",
+                          line)
             if op in ("&","|","^","<<",">>"):
                 # i64-only (SWAR width); literals adapt, every
                 # other type converts explicitly: i64(x) & mask
@@ -1023,12 +1480,18 @@ class Checker:
                 s.fits("i64",args[2],line,"sub end")
                 return t
             if name=="alloc":
-                # alloc(u8, n): first argument names the element type
+                # alloc(u8, n): first argument names the element
+                # type; alloc(fn(i64) -> i64, n) for fn values
+                if len(args)==2 and args[0][0]=="typename":
+                    s._known(args[0][2],line)
+                    s.fits("i64",args[1],line,"alloc count")
+                    return "[]"+args[0][2]
                 if len(args)!=2 or args[0][0]!="var" or \
                    (args[0][2] not in INTS|{"bool","f64"} and
                     args[0][2] not in s.types):
                     raise Err("alloc is written alloc(T, n), T = "
-                              "i64/i32/u8/bool/f64 or a struct/enum",line)
+                              "i64/i32/u8/bool/f64, a struct/enum, "
+                              "or fn(...) for fn values",line)
                 s.fits("i64",args[1],line,"alloc count")
                 return "[]"+args[0][2]
             if name=="arena_mark":
@@ -1092,6 +1555,15 @@ class Checker:
                 s.fits("[]u8",args[0],line,"writefile path")
                 s.fits("[]u8",args[1],line,"writefile data")
                 return "bool"
+            # local/global fn value called by name: cb(a, b).
+            # A fn-typed local shadows a top-level fn of the same
+            # name; a non-fn local does not (existing behaviour).
+            local_ty=None
+            for sc in reversed(s.scopes):
+                if name in sc: local_ty=sc[name]; break
+            if local_ty is not None and is_fn(local_ty):
+                s.indirect_ids.add(id(e))
+                return s._check_indirect(local_ty,args,line,name)
             if name not in s.fns and name in MATH1:
                 if len(args)!=MATH1[name]:
                     raise Err(f"{name} takes {MATH1[name]} f64 "
@@ -1099,7 +1571,11 @@ class Checker:
                 for a in args:
                     s.fits("f64",a,line,f"{name} argument")
                 return "f64"
-            if name not in s.fns: raise Err(f"unknown function {name}",line)
+            if name not in s.fns:
+                if local_ty is not None:
+                    raise Err(f"{name} is a {local_ty}, not callable",
+                              line)
+                raise Err(f"unknown function {name}",line)
             f=s.fns[name]
             if f[5] and not s.fn[5]:
                 raise Err(f"{name} has !io; caller {s.fn[2]} must declare !io",line)
@@ -1353,7 +1829,9 @@ def make_target(name):
 
 class Gen:
     def __init__(s,fns,target,src_lines,opt=True,lib=False,
-                 arena_mib=64,avx2=True):
+                 arena_mib=64,avx2=True,closures=None,wrappers=None):
+        s.closures=closures or {}
+        s.wrappers=wrappers or {}
         s.lib=lib; s.arena_mib=arena_mib; s.avx2=avx2
         s.exports=[f for f in fns if f[0]=="fn" and len(f)>7 and f[7]]
         s.opt=opt; s.proven=[]
@@ -1758,7 +2236,7 @@ class Gen:
             elif t.arch=="arm64": t.e("  add sp, sp, #16")
             else: t.e("  add rsp, 8")  # drop pushed dst
             return
-        if is_slice(ty):
+        if is_fat(ty):
             if t.arch=="riscv":
                 t.pop("t0"); t.e("  sd a0, 0(t0)"); t.e("  sd a1, 8(t0)")
             elif t.arch=="arm64":
@@ -1785,7 +2263,7 @@ class Gen:
         """primary=dst addr, stack=value (push, plus push2 if
         slice). Stores value at dst."""
         t=s.t
-        if is_slice(ty):
+        if is_fat(ty):
             if t.arch=="riscv":
                 t.e("  ld t0, 16(sp)"); t.e("  ld t1, 0(sp)")
                 t.e("  sd a0, 16(sp)"); t.e("  mv a1, t1")
@@ -1812,7 +2290,7 @@ class Gen:
         """primary = address; load scalar/slice, agg stays ptr"""
         t=s.t
         if is_agg(ty,s.types): return
-        if is_slice(ty):
+        if is_fat(ty):
             if t.arch=="riscv":
                 t.e("  ld a1, 8(a0)"); t.e("  ld a0, 0(a0)")
             elif t.arch=="arm64":
@@ -1886,7 +2364,7 @@ class Gen:
         def alloc_slot(nbytes=8):
             s.next_off+=nbytes; return -s.next_off
         def slot_for(ty):
-            if is_slice(ty): return alloc_slot(16)
+            if is_fat(ty): return alloc_slot(16)
             if is_agg(ty,s.types):
                 # 16-byte minimum: a <=16B aggregate travels in
                 # two registers and the callee spills both words
@@ -1903,8 +2381,13 @@ class Gen:
             return scalar_slot()
         def walk_expr(e,env):
             if not isinstance(e,tuple): return
-            if e[0] in ("structlit","variant","dotcall","match"):
+            if e[0] in ("structlit","variant","dotcall","match",
+                        "closure"):
                 s.temp_slots[id(e)]=alloc_slot()
+            if e[0]=="icall":
+                ct=s.type_of(e[2],env)
+                if is_fn(ct) and is_agg(fn_sig(ct)[1],s.types):
+                    s.temp_slots[id(e)]=alloc_slot()
             if e[0]=="try":
                 s.temp_slots[id(e)]=(alloc_slot(),alloc_slot())
             if e[0]=="call" and e[2] in ("ok","err"):
@@ -1912,6 +2395,20 @@ class Gen:
             if e[0]=="call" and e[2] in s.fns and \
                is_agg(s.fns[e[2]][4],s.types):
                 s.temp_slots[id(e)]=alloc_slot()
+            if e[0]=="call" and e[2] in env and is_fn(env[e[2]]) and \
+               is_agg(fn_sig(env[e[2]])[1],s.types):
+                s.temp_slots[id(e)]=alloc_slot()
+            if e[0]=="dotcall" and not \
+               (e[2][0]=="var" and e[2][2] in s.types and
+                e[2][2] not in env):
+                # field fn-value call returning an aggregate
+                try:
+                    ft=s.type_of(("field",e[1],e[2],e[3]),env)
+                except Exception:
+                    ft=None
+                if ft and is_fn(ft) and \
+                   is_agg(fn_sig(ft)[1],s.types):
+                    s.temp_slots[id(e)]=alloc_slot()
             if e[0]=="match":
                 walk_expr(e[2],env)
                 scrut_ty=s.type_of(e[2],env)
@@ -1963,14 +2460,20 @@ class Gen:
             s.esize(fn[4])>16 else None
         s.param_slots={}
         for name,ty in fn[3]:
-            if is_slice(ty): s.param_slots[name]=alloc_slot(16)
+            if is_fat(ty): s.param_slots[name]=alloc_slot(16)
             elif is_agg(ty,s.types):
                 # 16-byte minimum, as in slot_for: both register
                 # words are spilled here (see slot_for)
                 s.param_slots[name]=alloc_slot(
                     max(16,(s.esize(ty)+7)//8*8))
             else: s.param_slots[name]=slot_for(ty)
-        walk(fn[6],{**s.global_types,**dict(fn[3])})
+        # closure captures materialise as locals at entry
+        s.capture_slots={}
+        captures=fn[8] if len(fn)>8 and fn[8] else []
+        for cn,ct in captures:
+            s.capture_slots[cn]=slot_for(ct)
+        walk(fn[6],{**s.global_types,**dict(fn[3]),
+                    **dict(captures)})
         # hidden temps for array literals / index stores: 4 spare slots
         s.temps=[alloc_slot() for _ in range(4)]
         s.save_slots={r:alloc_slot() for r in s.used_regs}
@@ -1989,7 +2492,14 @@ class Gen:
         if tag=="char": return "u8"
         if tag=="str": return "[]u8"
         if tag=="bool": return "bool"
-        if tag=="var": return env[e[2]]
+        if tag=="var":
+            if e[2] in env: return env[e[2]]
+            # top-level fn as value (the fn itself may have been
+            # inlined away; its wrapper thunk carries the type)
+            f=s.fns[s.wrappers[e[2]]]
+            return fn_type([pt for _,pt in f[3][1:]],f[4],f[5])
+        if tag=="closure": return s.closures[e[2]]["ty"]
+        if tag=="icall": return fn_sig(s.type_of(e[2],env))[1]
         if tag=="array":
             t=s.type_of(e[2][0],env); return "[]"+("i64" if t=="int" else t)
         if tag=="index": return elem(s.type_of(e[2],env))
@@ -1998,7 +2508,12 @@ class Gen:
                 return e[2][2]
             bt=s.type_of(e[2],env)
             return dict(s.types[bt]["members"])[e[3]]
-        if tag=="dotcall": return e[2][2]
+        if tag=="dotcall":
+            if e[2][0]=="var" and e[2][2] in s.types and \
+               e[2][2] not in env:
+                return e[2][2]
+            ft=s.type_of(("field",e[1],e[2],e[3]),env)
+            return fn_sig(ft)[1]
         if tag=="structlit": return e[2]
         if tag=="try":
             return result_inner(s.type_of(e[2],env))
@@ -2030,6 +2545,8 @@ class Gen:
             if e[2]=="writefile": return "bool"
             if e[2]=="nargs": return "i64"
             if e[2]=="sub": return s.type_of(e[3][0],env)
+            if e[2] in env and is_fn(env[e[2]]):
+                return fn_sig(env[e[2]])[1]
             return s.fns[e[2]][4]
         return "i64"
 
@@ -2163,7 +2680,9 @@ class Gen:
     def gen_fn(s,fn):
         t=s.t; _,line,name,params,ret,io,body=fn[:7]
         frame=s.layout(fn); s._ret=ret; s._frame=frame
-        s.env={**s.global_types,**dict(params)}; s.scopes=[dict(s.param_slots)]
+        captures=fn[8] if len(fn)>8 and fn[8] else []
+        s.env={**s.global_types,**dict(params),**dict(captures)}
+        s.scopes=[{**s.param_slots,**s.capture_slots}]
         s.src_comment(line)
         t.label(s.fn_label(name))
         if t.arch=="riscv":
@@ -2217,7 +2736,7 @@ class Gen:
                 t._store_slot(off,src)
             else:
                 t.e(f"  mov [rbp{off:+d}], {src}")
-            if is_slice(pty) or (is_agg(pty,s.types)
+            if is_fat(pty) or (is_agg(pty,s.types)
                                  and s.esize(pty)<=16):
                 src2=f"a{reg_i}" if t.arch=="riscv" else t.argregs[reg_i]
                 reg_i+=1
@@ -2230,6 +2749,29 @@ class Gen:
         for off,pty in big_params:
             t.load_local(off); t.push()
             s.lea_slot(off); s.copy_mem(s.esize(pty))
+        # materialise captures from the env struct (__tok_env)
+        if captures:
+            env_ty=fn[9]
+            offsets=s.types[env_ty]["offsets"]
+            for cn,ct in captures:
+                off=s.capture_slots[cn]
+                t.load_local(s.param_slots["__tok_env"])
+                fo=offsets[cn]
+                if fo:
+                    if t.arch=="riscv": t.addi_big("a0","a0",fo)
+                    elif t.arch=="arm64":
+                        if fo<=4095: t.e(f"  add x0, x0, #{fo}")
+                        else:
+                            t.const_reg("x16",fo)
+                            t.e("  add x0, x0, x16")
+                    else: t.e(f"  add rax, {fo}")
+                s.load_at(ct)
+                if is_agg(ct,s.types):
+                    t.push(); s.lea_slot(off)
+                    s.copy_mem(s.esize(ct))
+                else:
+                    t.store_local(off)
+                    if is_fat(ct): t.store_local2(off)
         s.ret_label=s.new_label("ret")
         s.block(body)
         # label BEFORE the void zeroing: a bare `ret` jumps here
@@ -2837,7 +3379,7 @@ class Gen:
                 t.push(); s.lea_slot(off); s.copy_mem(s.esize(ty))
             else:
                 t.store_local(off)
-                if is_slice(ty): t.store_local2(off)
+                if is_fat(ty): t.store_local2(off)
             s.scopes[-1][st[2]]=off; s.env[st[2]]=ty
             return
         if tag=="assign":
@@ -2853,13 +3395,13 @@ class Gen:
                         s.copy_mem(s.esize(ty))
                     else:
                         t.store_local(off)
-                        if is_slice(ty): t.store_local2(off)
+                        if is_fat(ty): t.store_local2(off)
                 else:
                     def has_call(x):
                         return isinstance(x,tuple) and (
                             x[0]=="call" or
                             any(has_call(y) for y in x[2:] if isinstance(y,tuple)))
-                    if s.opt and ty=="f64" and isinstance(off,tuple) \
+                    if s.opt and ty=="f64" and op[0] in "+-*/" and isinstance(off,tuple) \
                        and off[0] in ("f","r"):
                         # Direct FP compound assign: the value
                         # stays in its float register (or, when
@@ -2876,7 +3418,7 @@ class Gen:
                             s.eval_f(val,1)  # xmm0 / fa0
                             if t.arch=="x86":
                                 m={"+":"addsd","-":"subsd",
-                                   "*":"mulsd"}[op[0]]
+                                   "*":"mulsd","/":"divsd"}[op[0]]
                                 if off[0]=="f":
                                     t.e(f"  {m} {off[1]}, xmm0")
                                 else:
@@ -2885,7 +3427,7 @@ class Gen:
                                     t.e(f"  movq {off[1]}, xmm1")
                             else:
                                 m={"+":"fadd","-":"fsub",
-                                   "*":"fmul"}[op[0]]
+                                   "*":"fmul","/":"fdiv"}[op[0]]
                                 if off[0]=="f":
                                     t.e(f"  {m}.d {off[1]}, "
                                         f"{off[1]}, fa0")
@@ -2895,7 +3437,7 @@ class Gen:
                                     t.e(f"  fmv.x.d {off[1]}, fa1")
                         elif t.arch=="x86":
                             m={"+":"addsd","-":"subsd",
-                               "*":"mulsd"}[op[0]]
+                               "*":"mulsd","/":"divsd"}[op[0]]
                             if off[0]=="f" and bits is not None:
                                 t.e(f"  {m} {off[1]}, "
                                     f"[rip+.Lf{s.fconst(bits)}]")
@@ -2917,7 +3459,7 @@ class Gen:
                                 t.e(f"  movq {off[1]}, xmm1")
                         elif t.arch=="riscv":
                             m={"+":"fadd","-":"fsub",
-                               "*":"fmul"}[op[0]]
+                               "*":"fmul","/":"fdiv"}[op[0]]
                             if bits is not None:
                                 t.e(f"  la t0, .Lf{s.fconst(bits)}")
                                 t.e("  fld fa0, 0(t0)")
@@ -2933,12 +3475,12 @@ class Gen:
                         else:  # arm64: f64 in a GPR as bits
                             s.expr(val,ty)
                             m={"+":"fadd","-":"fsub",
-                               "*":"fmul"}[op[0]]
+                               "*":"fmul","/":"fdiv"}[op[0]]
                             t.e("  fmov d0, x0")
                             t.e(f"  fmov d1, {off[1]}")
                             t.e(f"  {m} d1, d1, d0")
                             t.e(f"  fmov {off[1]}, d1")
-                    elif s.opt and ty!="f64" and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
+                    elif s.opt and ty!="f64" and op not in ("/=","%=") and isinstance(off,tuple) and off[0]=="r" and not has_call(val):
                         s.expr(val,ty)
                         if t.arch=="riscv":
                             m={"+":"add","-":"sub","*":"mul","&":"and",
@@ -2988,8 +3530,8 @@ class Gen:
                 f=s.fns[e[2]]
                 for a,(pn,pt) in zip(e[3],f[3]):
                     s.expr(a,pt); t.push()
-                    if is_slice(pt): t.push2()
-                regs=[pt for pn,pt in f[3] for _ in ([1,2] if is_slice(pt) else [1])]
+                    if is_fat(pt): t.push2()
+                regs=[pt for pn,pt in f[3] for _ in ([1,2] if is_fat(pt) else [1])]
                 for i in range(len(regs)-1,-1,-1):
                     t.pop(t.argregs[i])
                 s.teardown(s._frame)
@@ -3091,7 +3633,7 @@ class Gen:
             if is_agg(et,s.types):
                 t.push(); s.lea_slot(elem_off)
                 s.copy_mem(s.esize(et))
-            elif is_slice(et):
+            elif is_fat(et):
                 t.store_local(elem_off); t.store_local2(elem_off)
             else:
                 t.store_local(elem_off)
@@ -3204,7 +3746,7 @@ class Gen:
         t=s.t
         et=s.index_addr(target)      # addr pushed
         s.expr(val,et)               # value in primary
-        if op=="=" and (is_agg(et,s.types) or is_slice(et)):
+        if op=="=" and (is_agg(et,s.types) or is_fat(et)):
             s.store_at(et); return
         if op!="=":
             t.push()                 # value
@@ -3311,7 +3853,7 @@ class Gen:
                 if is_agg(pty,s.types):
                     t.push(); s.lea_slot(off)
                     s.copy_mem(s.esize(pty))
-                elif is_slice(pty):
+                elif is_fat(pty):
                     t.store_local(off); t.store_local2(off)
                 else:
                     t.store_local(off)
@@ -3490,6 +4032,109 @@ class Gen:
                 t.e(f"  {cc} al"); t.e("  movzx rax, al")
         if op in ("+","-","*","/","%"): s.wrap(ty)
 
+
+    def load_code_ptr(s,label):
+        """primary = address of label (fn value code word)"""
+        t=s.t
+        if t.arch=="riscv": t.e(f"  la a0, {label}")
+        elif t.arch=="arm64":
+            t.e(f"  adrp x0, {label}@PAGE")
+            t.e(f"  add x0, x0, {label}@PAGEOFF")
+        else: t.e(f"  lea rax, [rip+{label}]")
+    def const_secondary(s,v):
+        t=s.t
+        if t.arch=="riscv": t.e(f"  li a1, {v}")
+        elif t.arch=="arm64": t.const_reg("x1",v)
+        else: t.e(f"  mov rdx, {v}")
+    def gen_closure(s,e):
+        info=s.closures[e[2]]; t=s.t
+        if not info["captures"]:
+            s.load_code_ptr(info["synth"]); s.const_secondary(0)
+            return
+        tmp=s.temp_slots[id(e)]
+        t.const(s.types[info["env"]]["size"]); s.call("__alloc")
+        t.store_local(tmp)
+        offsets=s.types[info["env"]]["offsets"]
+        for cn,ct in info["captures"]:
+            s.expr(("var",e[1],cn),ct); t.push()
+            if is_fat(ct): t.push2()
+            t.load_local(tmp)
+            fo=offsets[cn]
+            if fo:
+                if t.arch=="riscv": t.addi_big("a0","a0",fo)
+                elif t.arch=="arm64":
+                    if fo<=4095: t.e(f"  add x0, x0, #{fo}")
+                    else:
+                        t.const_reg("x16",fo)
+                        t.e("  add x0, x0, x16")
+                else: t.e(f"  add rax, {fo}")
+            s.rotate_store(ct)
+        t.load_local(tmp)                 # env ptr in primary
+        if t.arch=="riscv": t.e("  mv a1, a0")
+        elif t.arch=="arm64": t.e("  mov x1, x0")
+        else: t.e("  mov rdx, rax")
+        s.load_code_ptr(info["synth"])
+    def gen_indirect(s,callee,sig,args,node):
+        """Call a fn value: callee evaluates to (code, env);
+        hidden env is the first argument register (after the
+        sret pointer for a >16-byte aggregate return)."""
+        t=s.t; pts,ret,io=fn_sig(sig)
+        sret_tmp=None
+        if is_agg(ret,s.types) and s.esize(ret)>16:
+            t.const(s.esize(ret)); s.call("__alloc")
+            sret_tmp=s.temp_slots[id(node)]; t.store_local(sret_tmp)
+            t.push()                      # sret (bottom)
+        s.expr(callee)                    # code, env
+        t.push(); t.push2()               # code, then env
+        nregs=1                           # env
+        if sret_tmp is not None: nregs+=1
+        for a,pt in zip(args,pts):
+            s.expr(a,pt)
+            if is_agg(pt,s.types):
+                if s.esize(pt)<=16:
+                    s.load_agg_pair(pt)
+                    t.push(); t.push2(); nregs+=2
+                else:
+                    t.push()
+                    t.const(s.esize(pt)); s.call("__alloc")
+                    s.copy_mem(s.esize(pt))
+                    t.push(); nregs+=1
+            else:
+                t.push(); nregs+=1
+                if is_fat(pt): t.push2(); nregs+=1
+        # pop arg words + env into arg regs, then code into a
+        # scratch register, then sret into argreg 0
+        env_reg=1 if sret_tmp is not None else 0
+        for i in range(nregs-1,env_reg-1,-1):
+            t.pop(t.argregs[i])
+        scratch={"riscv":"t0","arm64":"x16","x86":"r10"}[t.arch]
+        t.pop(scratch)
+        if sret_tmp is not None:
+            t.pop(t.argregs[0])
+        s.spill_fregs()
+        if t.arch=="riscv": t.e("  jalr ra, 0(t0)")
+        elif t.arch=="arm64": t.e("  blr x16")
+        else: t.e("  call r10")
+        s.reload_fregs()
+        if is_agg(ret,s.types):
+            if s.esize(ret)<=16:
+                t.push(); t.push2()
+                t.const(16); s.call("__alloc")
+                if t.arch=="riscv":
+                    t.e("  ld t1, 16(sp)"); t.e("  sd t1, 0(a0)")
+                    t.e("  ld t1, 0(sp)"); t.e("  sd t1, 8(a0)")
+                    t.e("  addi sp, sp, 32")
+                elif t.arch=="arm64":
+                    t.e("  ldr x2, [sp, #16]"); t.e("  str x2, [x0]")
+                    t.e("  ldr x2, [sp]"); t.e("  str x2, [x0, #8]")
+                    t.e("  add sp, sp, #32")
+                else:
+                    t.e("  mov rcx, [rsp+8]"); t.e("  mov [rax], rcx")
+                    t.e("  mov rcx, [rsp]"); t.e("  mov [rax+8], rcx")
+                    t.e("  add rsp, 16")
+            else:
+                t.load_local(sret_tmp)
+
     def expr(s,e,want=None):
         t=s.t; tag,line=e[0],e[1]
         if tag=="int":
@@ -3518,11 +4163,21 @@ class Gen:
                 t.e(f"  mov rdx, {len(e[2].encode())}")
             return
         if tag=="var":
+            if e[2] not in s.env and e[2] in s.wrappers:
+                # top-level fn as a value: (wrapper thunk, 0)
+                s.load_code_ptr(s.wrappers[e[2]])
+                s.const_secondary(0)
+                return
             off=s.lookup_slot(e[2]); ty=s.env[e[2]]
             if is_agg(ty,s.types):
                 s.lea_slot(off); return
             t.load_local(off)
-            if is_slice(ty): t.load_local2(off)
+            if is_fat(ty): t.load_local2(off)
+            return
+        if tag=="closure":
+            s.gen_closure(e); return
+        if tag=="icall":
+            s.gen_indirect(e[2],s.type_of(e[2],s.env),e[3],e)
             return
         if tag=="field":
             if e[2][0]=="var" and e[2][2] in s.types:
@@ -3540,6 +4195,12 @@ class Gen:
                 return
             ft=s.field_addr(e); s.load_at(ft); return
         if tag=="dotcall":
+            if not (e[2][0]=="var" and e[2][2] in s.types and
+                    e[2][2] not in s.env):
+                callee=("field",line,e[2],e[3])
+                s.gen_indirect(callee,s.type_of(callee,s.env),
+                               e[4],e)
+                return
             info=s.types[e[2][2]]; variant=e[3]
             pty=dict(info["members"])[variant]
             t.const(info["size"]); s.call("__alloc")
@@ -3553,7 +4214,7 @@ class Gen:
             else:
                 t.e(f"  mov qword ptr [rax], {info['tags'][variant]}")
             s.expr(e[4][0],pty); t.push()
-            if is_slice(pty): t.push2()
+            if is_fat(pty): t.push2()
             t.load_local(tmp)
             if t.arch=="riscv": t.e("  addi a0, a0, 8")
             elif t.arch=="arm64": t.e("  add x0, x0, #8")
@@ -3567,7 +4228,7 @@ class Gen:
             fields=dict(info["members"])
             for fname,fexpr in e[3]:
                 s.expr(fexpr,fields[fname]); t.push()
-                if is_slice(fields[fname]): t.push2()
+                if is_fat(fields[fname]): t.push2()
                 t.load_local(tmp)
                 off=info["offsets"][fname]
                 if off:
@@ -3588,10 +4249,10 @@ class Gen:
             t.push()                        # ptr on stack (nesting-safe)
             for i,x in enumerate(e[2]):
                 s.expr(x,et)
-                if is_agg(et,s.types) or is_slice(et):
+                if is_agg(et,s.types) or is_fat(et):
                     t.push()
-                    if is_slice(et): t.push2()
-                    depth=16 if is_slice(et) else 0
+                    if is_fat(et): t.push2()
+                    depth=16 if is_fat(et) else 0
                     if t.arch=="riscv":
                         # array ptr is below pushed value(s):
                         # stack: arrptr, val[, len]
@@ -3599,7 +4260,7 @@ class Gen:
                     elif t.arch=="arm64":
                         t.e(f"  ldr x0, [sp, #{depth+16}]")
                     else:
-                        t.e(f"  mov rax, [rsp+{(8 if is_slice(et) else 0)+8}]")
+                        t.e(f"  mov rax, [rsp+{(8 if is_fat(et) else 0)+8}]")
                     if i*s.esize(et):
                         if t.arch=="riscv":
                             t.addi_big("a0","a0",i*s.esize(et))
@@ -3893,7 +4554,7 @@ class Gen:
                 else:
                     t.e(f"  mov qword ptr [rax], {tagv}")
                 s.expr(args[0],pty); t.push()
-                if is_slice(pty): t.push2()
+                if is_fat(pty): t.push2()
                 t.load_local(tmp)
                 if t.arch=="riscv": t.e("  addi a0, a0, 8")
                 elif t.arch=="arm64": t.e("  add x0, x0, #8")
@@ -4050,6 +4711,10 @@ class Gen:
                 else:
                     t.pop("rcx"); t.pop("rdx"); t.pop("rsi"); t.pop("rdi")
                 s.call("__trywritefile"); return
+            if name in s.env and is_fn(s.env[name]):
+                s.gen_indirect(("var",line,name),s.env[name],
+                               args,e)
+                return
             if name in MATH1 and name not in s.fns:
                 s.gen_math1(name,args); return
             f=s.fns[name]
@@ -4256,7 +4921,7 @@ class Gen:
                         t.push(); nregs+=1
                 else:
                     t.push(); nregs+=1
-                    if is_slice(pt): t.push2(); nregs+=1
+                    if is_fat(pt): t.push2(); nregs+=1
             for i in range(nregs-1,-1,-1):
                 t.pop(t.argregs[i])
             s.call(s.fn_label(name))
@@ -5472,7 +6137,12 @@ class WasmTarget(Target):
     argregs=[None]*64
 
 class WasmGen:
-    def __init__(s,fns,lib=False,arena_mib=64):
+    def __init__(s,fns,lib=False,arena_mib=64,closures=None,
+                 wrappers=None,fn_sig_order=None):
+        s.fn_sig_order=list(fn_sig_order or [])
+        s.closures=closures or {}
+        s.wrappers=wrappers or {}
+        s.all_fns=fns
         s.lib=lib; s.arena_mib=arena_mib
         s.types=build_types(fns)
         s.fn_list=[f for f in fns if f[0]=="fn"]
@@ -5495,7 +6165,7 @@ class WasmGen:
     def words(s,params):
         out=[]
         for _,pt in params:
-            if is_slice(pt): out+=["i64","i64"]
+            if is_fat(pt): out+=["i64","i64"]
             elif pt=="f64": out.append("f64")
             else: out.append("i64")
         return out
@@ -5503,7 +6173,7 @@ class WasmGen:
         params=s.words(f[3])
         if is_agg(f[4],s.types):
             return (["i64"]+params,[])
-        if is_slice(f[4]): return (params,["i64","i64"])
+        if is_fat(f[4]): return (params,["i64","i64"])
         if f[4]=="void": return (params,[])
         if f[4]=="f64": return (params,["f64"])
         return (params,["i64"])
@@ -5567,6 +6237,39 @@ class WasmGen:
                        ("__readfile",(["i64","i64"],["i64","i64"]))):
             s.helper_index[nm]=len(s.imports)+len(s.defined)
             s.defined.append(("helper",None,nm,sig))
+        # fn values: code word is a table index (the wasm
+        # function index); call_indirect needs the indirect
+        # signature (sret?, env, args...) in the type section
+        s.indirect_sigs={}
+        def note_ty(ft):
+            if True:
+                if ft in s.indirect_sigs: return
+                pts,ret,_=fn_sig(ft)
+                params=s.words([(None,pt) for pt in pts])
+                if is_agg(ret,s.types):
+                    sig=(["i64","i64"]+params,[])
+                elif is_fat(ret):
+                    sig=(["i64"]+params,["i64","i64"])
+                elif ret=="void":
+                    sig=(["i64"]+params,[])
+                elif ret=="f64":
+                    sig=(["i64"]+params,["f64"])
+                else:
+                    sig=(["i64"]+params,["i64"])
+                s.indirect_sigs[ft]=sig
+        # intern order, matching tokc.tok's signature table:
+        # parsed fn types first (nested before outer), then
+        # closure/wrapper signatures in checking order
+        for ft in s.fn_sig_order: note_ty(ft)
+        s.needs_table=bool(s.indirect_sigs)
+        # type section order: imports, defined, indirect (dedup)
+        s.sigs=[]
+        for _,pp,rr in s.imports:
+            if (pp,rr) not in s.sigs: s.sigs.append((pp,rr))
+        for _,_,_,sig in s.defined:
+            if sig not in s.sigs: s.sigs.append(sig)
+        for sig in s.indirect_sigs.values():
+            if sig not in s.sigs: s.sigs.append(sig)
 
     def esize(s,ty): return type_size(ty,s.types)
     def lookup_ty(s,name):
@@ -5580,7 +6283,12 @@ class WasmGen:
         if tag=="char": return "u8"
         if tag=="str": return "[]u8"
         if tag=="bool": return "bool"
-        if tag=="var": return s.lookup_ty(e[2])
+        if tag=="var":
+            if s._is_var(e[2]): return s.lookup_ty(e[2])
+            f=s.fns[s.wrappers[e[2]]]
+            return fn_type([pt for _,pt in f[3][1:]],f[4],f[5])
+        if tag=="closure": return s.closures[e[2]]["ty"]
+        if tag=="icall": return fn_sig(s.type_of(e[2]))[1]
         if tag=="array":
             t=s.type_of(e[2][0])
             return "[]"+("i64" if t=="int" else t)
@@ -5591,7 +6299,12 @@ class WasmGen:
                 return e[2][2]
             bt=s.type_of(e[2])
             return dict(s.types[bt]["members"])[e[3]]
-        if tag=="dotcall": return e[2][2]
+        if tag=="dotcall":
+            if e[2][0]=="var" and e[2][2] in s.types and \
+               not s._is_var(e[2][2]):
+                return e[2][2]
+            return fn_sig(s.type_of(
+                ("field",e[1],e[2],e[3])))[1]
         if tag=="structlit": return e[2]
         if tag=="try": return result_inner(s.type_of(e[2]))
         if tag=="match":
@@ -5636,6 +6349,9 @@ class WasmGen:
             if name=="trywritefile": return "!bool"
             if name=="writefile": return "bool"
             if name=="sub": return s.type_of(e[3][0])
+            if s._is_var(name):
+                ty=s.lookup_ty(name)
+                if is_fn(ty): return fn_sig(ty)[1]
             return s.fns[name][4]
         return "i64"
     def _is_var(s,name):
@@ -5664,10 +6380,10 @@ class WasmGen:
         s._layout()
         s.emit_on=True
         bodies=s._gen_all()
-        # type section: sigs in first-use (index) order, deduped
-        sigs=[]
+        # type section: sigs precomputed in _index_functions
+        # (imports, defined, indirect; deduped)
+        sigs=s.sigs
         def sig_idx(sig):
-            if sig not in sigs: sigs.append(sig)
             return sigs.index(sig)
         import_types=[sig_idx((p,r)) for _,p,r in s.imports]
         defined_types=[sig_idx(sig) for _,_,_,sig in s.defined]
@@ -5719,10 +6435,23 @@ class WasmGen:
             +_wvec([_uleb(i)+_wname(nm)
                     for i,nm in enumerate(names)])
         name_sec=_wname("name")+name_sub
+        table_sec=elem_sec=b""
+        if s.needs_table:
+            total=len(s.imports)+len(s.defined)
+            # one funcref table; element segment puts function i
+            # at index i, so a fn value's code word is simply
+            # its wasm function index
+            table_sec=_wsection(4,_wvec(
+                [b"\x70\x00"+_uleb(total)]))
+            elem_sec=_wsection(9,_wvec(
+                [b"\x00\x41"+_sleb(0)+b"\x0b"
+                 +_wvec([_uleb(i) for i in range(total)])]))
         return (b"\x00asm\x01\x00\x00\x00"
                 +_wsection(1,type_sec)+_wsection(2,import_sec)
-                +_wsection(3,func_sec)+_wsection(5,mem_sec)
+                +_wsection(3,func_sec)+table_sec
+                +_wsection(5,mem_sec)
                 +_wsection(6,glob_sec)+_wsection(7,export_sec)
+                +elem_sec
                 +_wsection(10,code_sec)+_wsection(11,data_sec)
                 +_wsection(0,name_sec))
 
@@ -5837,7 +6566,7 @@ class WasmGen:
     def release_f(s,n=1): s.scratch_f_n-=n
     def alloc_local(s,ty):
         i=s.local_base+len(s.decl_locals)
-        if is_slice(ty): s.decl_locals+=["i64","i64"]
+        if is_fat(ty): s.decl_locals+=["i64","i64"]
         elif ty=="f64": s.decl_locals.append("f64")
         else: s.decl_locals.append("i64")
         return i
@@ -5856,7 +6585,7 @@ class WasmGen:
         if is_agg(ty,s.types):
             if off: s.const_i64(off); s.e(0x7c)
             return
-        if is_slice(ty):
+        if is_fat(ty):
             a=s.scratch_i(); s.set_local(a)
             s.get_local(a)
             if off: s.const_i64(off); s.e(0x7c)
@@ -5886,7 +6615,7 @@ class WasmGen:
             src=s.scratch_i(); s.set_local(src)
             s.copy_mem(addr_local,src,s.esize(ty))
             s.release_i(); return
-        if is_slice(ty):
+        if is_fat(ty):
             ln=s.scratch_i(); pt=s.scratch_i()
             s.set_local(ln); s.set_local(pt)
             s.get_local(addr_local); s.wrap_i32()
@@ -5912,11 +6641,11 @@ class WasmGen:
             src=s.scratch_i(); s.set_local(src)
             s.copy_mem(idx,src,s.esize(ty))
             s.release_i(); return
-        if is_slice(ty):
+        if is_fat(ty):
             s.set_local(idx+1); s.set_local(idx); return
         s.set_local(idx)
     def load_local_value(s,idx,ty):
-        if is_slice(ty):
+        if is_fat(ty):
             s.get_local(idx); s.get_local(idx+1)
         else:
             s.get_local(idx)
@@ -5927,7 +6656,7 @@ class WasmGen:
             a=s.scratch_i(); s.const_i64(addr); s.set_local(a)
             s.copy_mem(a,src,s.esize(ty))
             s.release_i(2); return
-        if is_slice(ty):
+        if is_fat(ty):
             ln=s.scratch_i(); pt=s.scratch_i()
             s.set_local(ln); s.set_local(pt)
             s.const_i32(addr); s.get_local(pt)
@@ -5950,7 +6679,7 @@ class WasmGen:
         addr=s.global_addr.get(name,0)
         if is_agg(ty,s.types):
             s.const_i64(addr); return
-        if is_slice(ty):
+        if is_fat(ty):
             s.const_i32(addr); s.e(0x29); s.memarg(3,0)
             s.const_i32(addr+8); s.e(0x29); s.memarg(3,0)
             return
@@ -6005,9 +6734,9 @@ class WasmGen:
     def drop_value(s,ty):
         if ty=="void": return
         s.drop()
-        if is_slice(ty): s.drop()
+        if is_fat(ty): s.drop()
     def compound_op(s,op):
-        return {"+=":"+","-=":"-","*=":"*","&=":"&","|=":"|",
+        return {"+=":"+","-=":"-","*=":"*","/=":"/","%=":"%","&=":"&","|=":"|",
                 "^=":"^","<<=":"<<",">>=":">>"}[op]
     def stmt(s,st):
         tag=st[0]
@@ -6296,8 +7025,39 @@ class WasmGen:
         if tag=="var":
             loc=s.lookup_local(e[2])
             if loc: s.load_local_value(loc[0],loc[1])
-            else: s.load_global_value(e[2],
-                                      s.global_types[e[2]])
+            elif e[2] in s.global_types:
+                s.load_global_value(e[2],s.global_types[e[2]])
+            else:
+                # top-level fn as a value: (table index, 0)
+                s.const_i64(s.fn_index[s.wrappers[e[2]]])
+                s.const_i64(0)
+            return
+        if tag=="closure":
+            info=s.closures[e[2]]
+            if not info["captures"]:
+                s.const_i64(s.fn_index[info["synth"]])
+                s.const_i64(0)
+                return
+            env=s.scratch_i()
+            s.const_i64(s.types[info["env"]]["size"])
+            s.call_idx(s.helper_index["__alloc"])
+            s.set_local(env)
+            offsets=s.types[info["env"]]["offsets"]
+            for cn,ct in info["captures"]:
+                addr=s.scratch_i()
+                s.get_local(env)
+                if offsets[cn]:
+                    s.const_i64(offsets[cn]); s.e(0x7c)
+                s.set_local(addr)
+                s.expr(("var",e[1],cn),ct)
+                s.store_at_addr(addr,ct)
+                s.release_i()
+            s.const_i64(s.fn_index[info["synth"]])
+            s.get_local(env)
+            s.release_i()
+            return
+        if tag=="icall":
+            s.indirect_call(e[2],s.type_of(e[2]),e[3])
             return
         if tag=="array":
             et=elem(s.type_of(e)); n=len(e[2])
@@ -6330,6 +7090,11 @@ class WasmGen:
             s.field_addr(e); s.load_at(ft)
             return
         if tag=="dotcall":
+            if not (e[2][0]=="var" and e[2][2] in s.types and
+                    not s._is_var(e[2][2])):
+                callee=("field",e[1],e[2],e[3])
+                s.indirect_call(callee,s.type_of(callee),e[4])
+                return
             info=s.types[e[2][2]]
             pty=dict(info["members"])[e[3]]
             off=s.shadow_alloc(info["size"])
@@ -6425,6 +7190,34 @@ class WasmGen:
             s.call_expr(e,want)
             return
         raise Err(f"internal: bad expr {tag}",e[1])
+    def indirect_call(s,callee,sig,args):
+        # callee -> (code=table index, env); stack for
+        # call_indirect: sret?, env, args..., table index (i32)
+        pts,ret,io=fn_sig(sig)
+        code=s.scratch_i(); env=s.scratch_i()
+        s.expr(callee)
+        s.set_local(env); s.set_local(code)
+        sret_off=None
+        if is_agg(ret,s.types):
+            sret_off=s.shadow_alloc(s.esize(ret))
+            s.push_temp(sret_off)
+        s.get_local(env)
+        for a,pt in zip(args,pts):
+            s.expr(a,pt)
+            if is_agg(pt,s.types):
+                src=s.scratch_i(); s.set_local(src)
+                off=s.shadow_alloc(s.esize(pt))
+                a2=s.scratch_i()
+                s.push_temp(off); s.set_local(a2)
+                s.copy_mem(a2,src,s.esize(pt))
+                s.release_i(2)
+                s.push_temp(off)
+        s.get_local(code); s.wrap_i32()
+        s.e(0x11)                              # call_indirect
+        s.eu(s.sigs.index(s.indirect_sigs[sig]))
+        s.eu(0)                                # table 0
+        s.release_i(2)
+        if sret_off is not None: s.push_temp(sret_off)
     def call_expr(s,e,want):
         name,args=e[2],e[3]
         if name in ("ok","err"):
@@ -6465,7 +7258,7 @@ class WasmGen:
             elif a[0]=="index": s.index_addr(a)
             else:
                 s.expr(a)
-                if is_slice(s.type_of(a)): s.drop()
+                if is_fat(s.type_of(a)): s.drop()
             return
         if name=="sub":
             et=elem(s.type_of(args[0]))
@@ -6593,6 +7386,10 @@ class WasmGen:
             s.push_temp(off)
             s.release_i()
             return
+        if s._is_var(name) and is_fn(s.lookup_ty(name)):
+            s.indirect_call(("var",e[1],name),
+                            s.lookup_ty(name),args)
+            return
         if name in MATH1 and name not in s.fns:
             for a in args: s.expr(a,"f64")
             s.e({"fabs":0x99,"ceil":0x9b,"floor":0x9c,
@@ -6647,7 +7444,24 @@ class WasmGen:
         idx=1 if is_agg(f[4],s.types) else 0
         for pn,pt in f[3]:
             s.scopes[0][pn]=(idx,pt)
-            idx+=2 if is_slice(pt) else 1
+            idx+=2 if is_fat(pt) else 1
+        captures=f[8] if len(f)>8 and f[8] else []
+        if captures:
+            env_idx=s.scopes[0]["__tok_env"][0]
+            offsets=s.types[f[9]]["offsets"]
+            for cn,ct in captures:
+                cidx=s.alloc_local(ct)
+                if is_agg(ct,s.types):
+                    off=s.shadow_alloc(s.esize(ct))
+                    s.get_local(env_idx); s.load_at(ct,offsets[cn])
+                    src=s.scratch_i(); s.set_local(src)
+                    s.push_temp(off); s.set_local(cidx)
+                    s.copy_mem(cidx,src,s.esize(ct))
+                    s.release_i()
+                else:
+                    s.get_local(env_idx); s.load_at(ct,offsets[cn])
+                    s.store_local_value(cidx,ct)
+                s.scopes[0][cn]=(cidx,ct)
         s.block(f[6])
         return s.finish_fn()
     def _manual(s,index,nparams):
@@ -6663,7 +7477,7 @@ class WasmGen:
         s.call_idx(s.tok_init_index); s.drop()
         idx=0
         for pn,pt in f[3]:
-            if is_slice(pt):
+            if is_fat(pt):
                 s.get_local(idx); s.get_local(idx+1); idx+=2
             else:
                 s.get_local(idx); idx+=1
@@ -6982,13 +7796,43 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
     if _needs_float_prelude(src):
         src=src.rstrip()+"\n"+FLOAT_PRELUDE
     lines=src.splitlines()
-    fns=Parser(lex(src),lines).parse_program()
+    parser=Parser(lex(src),lines)
+    fns=parser.parse_program()
     fns=_inject_libm(fns,target_name,lib)
-    Checker(fns,lib=lib).run()
+    checker=Checker(fns,lib=lib,
+                    fn_sig_order=parser.fn_sig_order)
+    checker.run()
     # argument-register budget differs per target; check BEFORE
     # optimisation so inlining/dead-function elimination cannot
     # make an over-budget function compile in one mode only
     tgt=make_target(target_name)
+    # fn-value register budget: hidden env register + argument
+    # words (+ sret for a >16-byte aggregate return)
+    types=build_types(fns)
+    seen_fn=set()
+    def check_fn_ty(ty,line):
+        for ft in fn_types_in(ty):
+            if ft in seen_fn: continue
+            seen_fn.add(ft)
+            pts,ret,_=fn_sig(ft)
+            n=1+sum(reg_slots(pt,types) for pt in pts)
+            if ret!="void" and is_agg(ret,types) and \
+               types[ret]["size"]>16:
+                n+=1
+            if n>len(tgt.argregs):
+                raise Err(f"{ft} needs {n} argument registers "
+                          f"(hidden env + arguments); "
+                          f"{target_name} subset allows "
+                          f"{len(tgt.argregs)}",line)
+    for f in fns:
+        if f[0]=="fn":
+            for _,pt in f[3]: check_fn_ty(pt,f[1])
+            if f[4]!="void": check_fn_ty(f[4],f[1])
+        elif f[0] in ("struct","enum"):
+            for _,mt in f[3]:
+                if mt: check_fn_ty(mt,f[1])
+    for ft in checker.fn_sig_order:
+        check_fn_ty(ft,1)
     for f in fns:
         if f[0]!="fn": continue
         types=build_types(fns)
@@ -7005,10 +7849,17 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
     if target_name=="wasm":
         # wasm: no optimiser in either compiler (host optimises);
         # returns .wasm bytes, not assembly text
-        return WasmGen(fns,lib=lib,arena_mib=arena_mib).generate()
-    if opt: fns=optimise(fns)
+        return WasmGen(fns,lib=lib,arena_mib=arena_mib,
+                       closures=checker.closures,
+                       wrappers=checker.wrappers,
+                       fn_sig_order=checker.fn_sig_order).generate()
+    if opt:
+        fns=optimise(fns,checker.closures,checker.wrappers,
+                     checker.indirect_ids)
     return Gen(fns,tgt,lines,opt=opt,lib=lib,
-               arena_mib=arena_mib,avx2=avx2).generate()
+               arena_mib=arena_mib,avx2=avx2,
+               closures=checker.closures,
+               wrappers=checker.wrappers).generate()
 
 def _tool(name):
     import shutil, glob
@@ -7258,7 +8109,9 @@ def _uses(e,name):
     return (1 if e[0]=="var" and e[2]==name else 0)+\
            sum(_uses(x,name) for x in e[2:])
 
-def optimise(fns):
+def optimise(fns,closures=None,wrappers=None,indirect_ids=None):
+    closures=closures or {}; wrappers=wrappers or {}
+    indirect_ids=indirect_ids or set()
     by_name={f[2]:f for f in fns if f[0]=="fn"}
     global_names={f[2] for f in fns if f[0]=="global"}
     # inline candidates: pure, one ret expression, small, no calls
@@ -7272,6 +8125,7 @@ def optimise(fns):
         def has_call(e):
             if isinstance(e,list): return any(has_call(x) for x in e)
             return isinstance(e,tuple) and (
+                e[0] in ("closure","icall") or
                 (e[0]=="call" and e[2] not in INTS and e[2]!="len"
                  and not (e[2] in MATH1 and e[2] not in by_name)) or
                 any(has_call(x) for x in e[2:]))
@@ -7293,12 +8147,17 @@ def optimise(fns):
         types=build_types(fns)
         if not has_call(body) and not reads_global(body) and \
            not has_agg(body) and not is_agg(f[4],types) and \
-           not any(is_agg(pt,types) for _,pt in f[3]):
+           not contains_fn(f[4]) and \
+           not any(is_agg(pt,types) or contains_fn(pt)
+                   for _,pt in f[3]):
             inline[f[2]]=f
 
     def expr(e):
         tag=e[0]
-        if tag=="call" and e[2] in inline:
+        if tag=="icall":
+            return (e[0],e[1],expr(e[2]),[expr(a) for a in e[3]])
+        if tag=="call" and e[2] in inline and \
+           id(e) not in indirect_ids:
             f=inline[e[2]]; args=[expr(a) for a in e[3]]
             body=f[6][0][2]
             ok=all(_uses(body,p)<=1 or a[0] in ("var","int","char","bool","float")
@@ -7449,7 +8308,8 @@ def optimise(fns):
     fns=[(f[0],f[1],f[2],expr(f[3])) if f[0]=="global" else
          f if f[0] in ("struct","enum") or f[6] is None else
          (f[0],f[1],f[2],f[3],f[4],f[5],stmts(f[6]),
-          len(f)>7 and f[7]) for f in fns]
+          len(f)>7 and f[7])+(f[8:] if len(f)>8 else ())
+         for f in fns]
     # dead-function elimination: keep only what main and the
     # export wrappers reach (exports are roots: the host calls
     # them, no Tok call site needs to exist)
@@ -7460,6 +8320,10 @@ def optimise(fns):
     def calls_in(x,acc):
         if isinstance(x,tuple):
             if x and x[0]=="call" and x[2] in by: acc.add(x[2])
+            if x and x[0]=="closure" and x[2] in closures:
+                acc.add(closures[x[2]]["synth"])
+            if x and x[0]=="var" and x[2] in wrappers:
+                acc.add(wrappers[x[2]])
             if x and x[0]=="call" and x[2] in ("print","eprint"):
                 # may be print(f64): keep the prelude if present
                 for nm in ("__tok_print_f64","__tok_eprint_f64"):

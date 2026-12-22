@@ -203,6 +203,29 @@ CASES = [
                ' print(" "); print(get(Opt.None)); print("\\n") }'),
 ]
 
+CASES += [
+    ("closure-capture",
+     "fn main() !io { k := 10;"
+     " f := fn(x:i64) -> i64 { ret x + k };"
+     ' print(f(5)); print("\\n") }'),
+    ("closure-handler",
+     "struct Button { on_click: fn(i64) !io }"
+     " fn make_adder(k:i64) -> fn(i64) -> i64 {"
+     "  ret fn(x:i64) -> i64 { ret x + k } }"
+     " fn main() !io { state := alloc(i64, 1); state[0] = 100;"
+     "  btn := Button{on_click: fn(n:i64) !io {"
+     "   state[0] += n; print(state[0]); print(\" \") }};"
+     "  btn.on_click(5); hs := [make_adder(3), make_adder(100)];"
+     '  print(hs[1](1)); print("\\n") }'),
+    ("closure-nested-shorthand",
+     "fn apply(xs:[]i64, cb: fn(i64) -> i64) -> i64 {"
+     "  t := 0; for x in xs { t += cb(x) } ret t }"
+     " fn main() !io {"
+     "  nested := fn(a:i64) -> fn(i64) -> i64 {"
+     "   ret fn(b:i64) -> i64 { ret a + b } };"
+     '  print(apply([1,2,3], fn(x) { ret x * x })); print(" ");'
+     '  print(nested(20)(22)); print("\\n") }'),
+]
 TRAP_CASES = [
     ("trap-bounds", 'fn main() !io { xs := [1,2,3];'
                     ' print(xs[5]); print("\\n") }',

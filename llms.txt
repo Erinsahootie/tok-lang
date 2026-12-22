@@ -15,7 +15,14 @@ If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is
 smaller than the spec — its DO NOT EMIT list is load-bearing:
 no nested slices,
-imports, closures, or implicit conversions. Bitwise/shift
+imports, or implicit conversions. Closures/fn values exist:
+`cb: fn(i64) -> i64`, `on_click: fn(i64) !io`, fat pointer
+(code, env) like a slice; inline `fn(x:i64) -> i64 { ret x + k }`
+captures by value into an arena env (read-only captures, shared
+mutable via captured slice/global), top-level fn by name via
+wrapper thunk, context-typed shorthand `fn(x) { ... }`, effects
+strictly invariant, no fn equality, no self-recursive closure,
+fn values banned in extern/export signatures (SPEC §6.3). Bitwise/shift
 (`& | ^ ~ << >>`, compound forms too) are i64-only, Rust-like
 precedence (bitwise above comparison), `>>` arithmetic, shift
 count masked & 63. Types i64/i32/u8/bool/
@@ -68,7 +75,7 @@ Developer ID signing + notarisation or right-click-open /
 
 - [tokc.py](tokc.py): Python compiler, no dependencies
 - [tokc.tok](tokc.tok): the same compiler written in Tok
-- [examples/](examples/): hello, fib, fizzbuzz, primes, strings, structs, bench
+- [examples/](examples/): hello, fib, fizzbuzz, primes, strings, structs, closures, bench
 - Compile: `python3 tokc.py prog.tok --target x86_64 --exe -o prog.elf` (Linux, proven), `--target x86_64-windows --exe -o prog` (→ `prog.exe`, cross-built only), `--target x86_64-macos`/`arm64-macos --exe -o prog` (cross-built only), or omit --target/--exe for RISC-V assembly
 
 ## Ecosystem (sibling repos, same owner)

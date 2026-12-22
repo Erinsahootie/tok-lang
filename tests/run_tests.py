@@ -473,6 +473,15 @@ fn main() !io {
   " print(\" \"); p := P{x: 240}; p.x &= 0x0f; p.x <<= 4;"
   " print(p.x); print(\"\\n\") }",
   "53 37 0\n", 0),
+ ("divmod-compound",
+  "struct P { x:i64 } fn main() !io { n := 100; n /= 7; print(n);"
+  " print(\" \"); n %= 5; print(n); print(\" \");"
+  " xs := [50, 60]; xs[0] /= 5; xs[1] %= 7;"
+  " print(xs[0]); print(\" \"); print(xs[1]); print(\" \");"
+  " p := P{x: 84}; p.x /= 4; print(p.x); print(\" \");"
+  " f := 9.0; f /= 2.0; print(f); print(\" \");"
+  " u := u8(100); u /= 3; print(u); print(\"\\n\") }",
+  "14 4 10 4 21 4.5 33\n", 0),
  ("bitwise-swar-pack",
   "fn pack(r:i64, g:i64, b:i64, a:i64) -> i64 {"
   " ret (r << 24) | (g << 16) | (b << 8) | a }"
@@ -488,6 +497,103 @@ fn main() !io {
   " s := 0; for i in 0..len(b) { s += b[i] + a[i] }"
   " print(s); print(\"\\n\") }",
   "1065\n", 0),
+
+ # ---- closures / fn values (fat pointer code+env, hidden __env)
+ ("closure-capture",
+  "fn main() !io { k := 10; f := fn(x:i64) -> i64 { ret x + k };"
+  ' print(f(5)); print("\\n") }', "15\n", 0),
+ ("closure-capture-by-value",
+  "fn main() !io { k := 10; f := fn(x:i64) -> i64 { ret x + k };"
+  " k = 99; print(f(5)); print(\"\\n\") }", "15\n", 0),
+ ("closure-noncapturing",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret x * 3 };"
+  ' print(f(4)); print("\\n") }', "12\n", 0),
+ ("closure-top-fn-value",
+  "fn twice(x:i64) -> i64 { ret x * 2 }"
+  " fn apply(xs:[]i64, cb: fn(i64) -> i64) -> i64 {"
+  "  t := 0; for x in xs { t += cb(x) } ret t }"
+  ' fn main() !io { print(apply([1,2,3], twice)); print(" ");'
+  ' print(apply([1,2,3], fn(x) { ret x * x })); print("\\n") }',
+  "12 14\n", 0),
+ ("closure-handler-struct",
+  "struct Button { label: []u8, on_click: fn(i64) !io }"
+  " fn main() !io { state := alloc(i64, 1); state[0] = 100;"
+  "  btn := Button{label: \"go\", on_click: fn(n:i64) !io {"
+  "   state[0] += n; print(state[0]); print(\"\\n\") }};"
+  "  btn.on_click(5); btn.on_click(2) }", "105\n107\n", 0),
+ ("closure-factory-return",
+  "fn make_adder(k:i64) -> fn(i64) -> i64 {"
+  "  ret fn(x:i64) -> i64 { ret x + k } }"
+  ' fn main() !io { add3 := make_adder(3); print(add3(10));'
+  ' print(" "); print(make_adder(100)(1)); print("\\n") }',
+  "13 101\n", 0),
+ ("closure-slice-of-fn",
+  "fn make_adder(k:i64) -> fn(i64) -> i64 {"
+  "  ret fn(x:i64) -> i64 { ret x + k } }"
+  " fn main() !io { hs := [make_adder(3), make_adder(100),"
+  "  fn(x:i64) -> i64 { ret x * 10 }];"
+  ' print(hs[1](1)); print(" "); print(hs[2](4)); print(" ");'
+  " t := 0; for h in hs { t += h(1) } print(t); print(\"\\n\") }",
+  "101 40 115\n", 0),
+ ("closure-alloc-slice-of-fn",
+  "fn main() !io { hs := alloc(fn(i64) -> i64, 2);"
+  " hs[0] = fn(x:i64) -> i64 { ret x + 1 };"
+  " hs[1] = fn(x) { ret x + 2 };"
+  ' print(hs[0](10) + hs[1](10)); print("\\n") }', "23\n", 0),
+ ("closure-nested",
+  "fn main() !io { nested := fn(a:i64) -> fn(i64) -> i64 {"
+  "  ret fn(b:i64) -> i64 { ret a + b } };"
+  ' print(nested(20)(22)); print("\\n") }', "42\n", 0),
+ ("closure-capture-types",
+  "struct P { x:i64, y:i64 } enum Sh { C(i64), S }"
+  " fn main() !io { p := P{x:3, y:4}; sc := 2.5; flag := true;"
+  "  small := u8(7); mid := i32(9); sh := Sh.C(6); nm := \"tok\";"
+  "  base := fn(v:i64) -> i64 { ret v * 2 };"
+  "  f := fn() -> i64 { r := match sh { C(v) => v, S => 0 };"
+  "   if flag { ret base(p.x) + i64(sc) + i64(small) +"
+  "    i64(mid) + r + len(nm) } ret 0 };"
+  ' print(f()); print("\\n") }', "33\n", 0),
+ ("closure-global",
+  "g := fn(x:i64) -> i64 { ret x + 1 }"
+  " fn twice(x:i64) -> i64 { ret x * 2 }"
+  " cb := twice"
+  ' fn main() !io { print(g(1)); print(" "); print(cb(21));'
+  ' print("\\n") }', "2 42\n", 0),
+ ("closure-enum-result-payload",
+  "enum E { F(fn(i64) -> i64), N }"
+  " fn get() -> !fn(i64) -> i64 { ret ok(fn(x) { ret x + 5 }) }"
+  " fn main() !io { e := E.F(fn(x) { ret x * 2 });"
+  "  print(match e { F(f) => f(10), N => 0 }); print(\" \");"
+  "  print(match get() { Ok(f) => f(1), Err(c) => c });"
+  ' print("\\n") }', "20 6\n", 0),
+ ("closure-aggregate-param-ret",
+  "struct Big { a:i64, b:i64, c:i64 }"
+  " fn call_it(cb: fn(Big) -> Big, v:Big) -> Big { ret cb(v) }"
+  " fn main() !io { k := 1;"
+  "  r := call_it(fn(v:Big) -> Big {"
+  "   ret Big{a: v.a + k, b: v.b + k, c: v.c + k} },"
+  "   Big{a:1, b:2, c:3});"
+  ' print(r.a + r.b + r.c); print("\\n") }', "9\n", 0),
+ ("closure-io-callback",
+  "fn each(xs:[]i64, cb: fn(i64) !io) !io {"
+  "  for x in xs { cb(x) } }"
+  " fn main() !io { each([1,2], fn(x) { print(x);"
+  ' print("\\n") }) }', "1\n2\n", 0),
+ ("closure-arena-env",
+  "fn main() !io { mark := arena_mark(); k := 7;"
+  "  f := fn(x:i64) -> i64 { ret x + k }; print(f(1));"
+  ' print(" "); arena_reset(mark); print("done\\n") }',
+  "8 done\n", 0),
+ ("closure-map-filter",
+  "fn map(xs:[]i64, cb: fn(i64) -> i64) -> []i64 {"
+  "  out := alloc(i64, len(xs));"
+  "  for i in 0..len(xs) { out[i] = cb(xs[i]) } ret out }"
+  " fn keep(xs:[]i64, pred: fn(i64) -> bool) -> i64 {"
+  "  n := 0; for x in xs { if pred(x) { n += 1 } } ret n }"
+  " fn main() !io { ys := map([1,2,3,4], fn(x) { ret x * x });"
+  ' print(ys[3]); print(" ");'
+  " print(keep(ys, fn(x) { ret x > 5 })); print(\"\\n\") }",
+  "16 2\n", 0),
 
 ]
 
@@ -592,6 +698,66 @@ ERR_CASES = [
  ("float-mod", "fn main() !io { print(1.5 % 1.0) }", "% needs integers"),
  ("float-int-mix", "fn main() !io { x := 1; print(x + 1.5) }", "differ"),
  ("err-match-not-exhaustive", "fn f() -> !i64 { ret ok(1) } fn main() !io { print(match f() { Ok(v) => v }) }", "not exhaustive"),
+
+ ("closure-effect-pure-where-io",
+  "fn handler(x:i64) { }"
+  " fn each(cb: fn(i64) !io) !io { cb(1) }"
+  " fn main() !io { each(handler) }", "invariant"),
+ ("closure-effect-io-where-pure",
+  "fn apply(cb: fn(i64) -> i64) -> i64 { ret cb(1) }"
+  " fn main() !io { print(apply(fn(x:i64) -> i64 !io {"
+  "  print(x); ret x })) }", "invariant"),
+ ("closure-call-io-from-pure",
+  "fn f(cb: fn(i64) !io) { cb(1) } fn main() !io { print(1) }",
+  "must declare !io"),
+ ("closure-extern-ban",
+  "extern fn reg(cb: fn(i64) -> i64) -> i64"
+  " fn main() !io { print(1) }", "extern fn cannot"),
+ ("closure-export-ban",
+  "export fn get() -> fn(i64) -> i64 {"
+  "  ret fn(x:i64) -> i64 { ret x } }"
+  " fn main() !io { print(1) }", "export fn cannot"),
+ ("closure-equality",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret x };"
+  " print(f == f) }", "equality is not defined"),
+ ("closure-readonly-capture",
+  "fn main() !io { k := 1; f := fn() -> i64 { k = 2; ret k };"
+  " print(f()) }", "read-only"),
+ ("closure-readonly-compound",
+  "fn main() !io { k := 1; f := fn() -> i64 { k += 2; ret k };"
+  " print(f()) }", "read-only"),
+ ("closure-self-recursion",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret f(x) };"
+  " print(f(1)) }", "cannot refer to itself"),
+ ("closure-shorthand-no-context",
+  "fn main() !io { f := fn(x) { ret x }; print(f(1)) }",
+  "needs a type"),
+ ("closure-extern-as-value",
+  "extern fn abs(x:i32) -> i32"
+  " fn main() !io { f := abs; print(1) }", "extern fn abs cannot"),
+ ("closure-builtin-as-value",
+  "fn main() !io { f := len; print(1) }", "builtin len cannot"),
+ ("closure-print-fn",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret x }; print(f) }",
+  "cannot print"),
+ ("closure-match-fn",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret x };"
+  " print(match f { _ => 1 }) }", "match needs an enum"),
+ ("closure-redeclare-capture",
+  "fn main() !io { k := 1;"
+  " f := fn() -> i64 { a := k; k := 2; ret a + k };"
+  " print(f()) }", "read-only"),
+ ("closure-unknown-var",
+  "fn main() !io { f := fn() -> i64 { ret nope }; print(f()) }",
+  "unknown variable"),
+ ("closure-not-callable",
+  "fn main() !io { x := 1; print(x(2)) }", "not callable"),
+ ("closure-index-fn",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret x };"
+  " print(f[0]) }", "not a slice"),
+ ("closure-len-fn",
+  "fn main() !io { f := fn(x:i64) -> i64 { ret x };"
+  " print(len(f)) }", "one slice"),
 
 ]
 
@@ -726,6 +892,20 @@ for opt in (True, False):
     except tokc.Err as ex:
         check(f"err/quirk-dead-params7-x86/{opt}",
               "argument registers" in str(ex), str(ex))
+
+
+for opt in (True, False):
+    try:
+        tokc.compile_source(
+            "fn f(cb: fn(i64,i64,i64,i64,i64,i64) -> i64)"
+            " -> i64 { ret cb(1,2,3,4,5,6) }"
+            " fn main() !io { print(1) }",
+            "x86_64", opt=opt)
+        check(f"err/closure-budget-x86/{opt}", False, "compiled")
+    except tokc.Err as ex:
+        check(f"err/closure-budget-x86/{opt}",
+              "argument registers" in str(ex)
+              and "hidden env" in str(ex), str(ex))
 
 # modules: use "file.tok" leading-block inclusion, diamond
 # include-once, cycle + missing-file errors (both compilers are

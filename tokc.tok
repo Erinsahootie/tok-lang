@@ -79,6 +79,8 @@ TK_OREQ := 46
 TK_XOREQ := 47
 TK_SHLEQ := 48
 TK_SHREQ := 49
+TK_DIVEQ := 50
+TK_MODEQ := 51
 
 tkind := alloc(i64, 131072)
 tval := alloc(i64, 131072)
@@ -117,6 +119,9 @@ ND_MATCH := 33
 ND_ARM := 34
 ND_TRY := 35
 ND_FLOAT := 36
+ND_CLOSURE := 37
+ND_ICALL := 38
+ND_TYPE := 39
 
 ntag := alloc(i64, 131072)
 nline := alloc(i64, 131072)
@@ -211,6 +216,45 @@ ltop := 0
 scope_starts := alloc(i64, 1024)
 scope_depth := 0
 
+// closure params live in the shared param pool; cl_p0/cl_np
+// index it per closure node. Captures per synthetic fn live in
+// the cap pool (fcap0/fncap), env struct type index in fenvty,
+// wrapper thunk per top-level fn in fwrap (0 = none, else +1).
+cl_p0 := alloc(i64, 131072)
+cl_np := alloc(i64, 131072)
+fcap0 := alloc(i64, 1024)
+fncap := alloc(i64, 1024)
+fenvty := alloc(i64, 1024)
+fwrap := alloc(i64, 1024)
+cap_off := alloc(i64, 8192)
+cap_len := alloc(i64, 8192)
+cap_ty := alloc(i64, 8192)
+cap_slot := alloc(i64, 8192)
+ncap := 0
+synth_n := 0
+synth_off := 0
+synth_len := 0
+env_param_off := 0
+env_param_len := 0
+fv_off := alloc(i64, 1024)
+fv_len := alloc(i64, 1024)
+fv_n := 0
+fr_off := alloc(i64, 256)
+fr_len := alloc(i64, 256)
+fr_n := 0
+ro_off := alloc(i64, 256)
+ro_len := alloc(i64, 256)
+ro_n := 0
+// fn value type signatures, interned: type code 10000 + index.
+// Slice of fn is 20000 + index, result !fn is 11000 + index,
+// result of slice-of-fn is 21000 + index (see predicates).
+sig_p0 := alloc(i64, 1024)
+sig_np := alloc(i64, 1024)
+sig_ret := alloc(i64, 1024)
+sig_io := alloc(i64, 1024)
+sig_pty := alloc(i64, 8192)
+nsigs := 0
+nsigparams := 0
 cur_fn := 0 - 1
 cur_ret := 0
 cur_io := false
@@ -638,35 +682,98 @@ fn inject_libm() !io {
   }
 }
 fn is_int_ty(ty:i64) -> bool { ret ty >= 1 && ty <= 3 }
-fn is_result_ty(ty:i64) -> bool { ret ty >= 500 && ty < 1000 }
+fn is_fn_ty(ty:i64) -> bool { ret ty >= 10000 && ty < 11000 }
+fn is_result_ty(ty:i64) -> bool {
+  ret (ty >= 500 && ty < 1000) || (ty >= 11000 && ty < 12000) ||
+      (ty >= 21000 && ty < 22000)
+}
 fn is_agg_ty(ty:i64) -> bool {
   ret (ty >= 200 && ty < 300) || is_result_ty(ty)
 }
 fn is_slice_ty(ty:i64) -> bool {
-  ret (ty >= 100 && ty < 200) || (ty >= 300 && ty < 400)
+  ret (ty >= 100 && ty < 200) || (ty >= 300 && ty < 400) ||
+      (ty >= 20000 && ty < 21000)
+}
+fn is_fat_ty(ty:i64) -> bool {
+  ret is_slice_ty(ty) || is_fn_ty(ty)
+}
+fn slice_ty(et:i64) -> i64 {
+  if is_fn_ty(et) { ret 20000 + (et - 10000) }
+  ret 100 + et
+}
+fn elem_ty(ty:i64) -> i64 {
+  if ty >= 20000 && ty < 21000 { ret 10000 + (ty - 20000) }
+  ret ty - 100
+}
+fn result_ty(inner:i64) -> i64 {
+  if inner >= 20000 && inner < 21000 {
+    ret 21000 + (inner - 20000)
+  }
+  if is_fn_ty(inner) { ret 11000 + (inner - 10000) }
+  ret 500 + inner
+}
+fn inner_ty(ty:i64) -> i64 {
+  if ty >= 21000 && ty < 22000 { ret 20000 + (ty - 21000) }
+  if ty >= 11000 && ty < 12000 { ret 10000 + (ty - 11000) }
+  ret ty - 500
+}
+fn contains_fn_ty(ty:i64) -> bool {
+  if is_fn_ty(ty) { ret true }
+  if is_slice_ty(ty) { ret contains_fn_ty(elem_ty(ty)) }
+  if is_result_ty(ty) { ret contains_fn_ty(inner_ty(ty)) }
+  ret false
+}
+fn intern_fn_ty(pts:[]i64, np:i64, ret_ty:i64, io:i64) -> i64 !io {
+  for i in 0..nsigs {
+    if sig_np[i] == np && sig_ret[i] == ret_ty &&
+       sig_io[i] == io {
+      same := true
+      for j in 0..np {
+        if sig_pty[sig_p0[i] + j] != pts[j] { same = false }
+      }
+      if same { ret 10000 + i }
+    }
+  }
+  if nsigs >= 1024 { die(0, "too many fn types") }
+  i := nsigs
+  nsigs += 1
+  sig_p0[i] = nsigparams
+  sig_np[i] = np
+  sig_ret[i] = ret_ty
+  sig_io[i] = io
+  for j in 0..np {
+    sig_pty[nsigparams] = pts[j]
+    nsigparams += 1
+  }
+  ret 10000 + i
+}
+fn fn_ty_of_fn(f:i64) -> i64 !io {
+  pts := alloc(i64, 64)
+  for i in 0..fnparams[f] { pts[i] = pty[fparam0[f] + i] }
+  ret intern_fn_ty(pts, fnparams[f], fret[f], fio[f])
 }
 fn esize(ty:i64) -> i64 {
   if ty == TY_I64 || ty == TY_F64 { ret 8 }
   if ty == TY_I32 { ret 4 }
-  if is_slice_ty(ty) { ret 16 }
+  if is_fat_ty(ty) { ret 16 }
   if is_result_ty(ty) {
-    mx := esize(ty - 500)
+    mx := esize(inner_ty(ty))
     if mx < 8 { mx = 8 }
     ret (8 + mx + 7) / 8 * 8
   }
-  if is_agg_ty(ty) { ret tsize[ty - 200] }
+  if ty >= 200 && ty < 300 { ret tsize[ty - 200] }
   ret 1
 }
 fn ealign(ty:i64) -> i64 {
   if ty == TY_I64 || ty == TY_F64 { ret 8 }
   if ty == TY_I32 { ret 4 }
-  if is_slice_ty(ty) { ret 8 }
+  if is_fat_ty(ty) { ret 8 }
   if is_result_ty(ty) { ret 8 }
-  if is_agg_ty(ty) { ret talign[ty - 200] }
+  if ty >= 200 && ty < 300 { ret talign[ty - 200] }
   ret 1
 }
 fn reg_slots(ty:i64) -> i64 {
-  if is_slice_ty(ty) { ret 2 }
+  if is_fat_ty(ty) { ret 2 }
   if is_agg_ty(ty) {
     if esize(ty) <= 16 { ret 2 }
     ret 1
@@ -850,6 +957,8 @@ fn lex() !io {
       if c == '+' && c2 == '=' { kind = TK_PLUSEQ }
       if c == '-' && c2 == '=' { kind = TK_MINUSEQ }
       if c == '*' && c2 == '=' { kind = TK_MULEQ }
+      if c == '/' && c2 == '=' { kind = TK_DIVEQ }
+      if c == '%' && c2 == '=' { kind = TK_MODEQ }
       if c == '=' && c2 == '>' { kind = TK_FATARROW }
       if c == '&' && c2 == '=' { kind = TK_ANDEQ }
       if c == '|' && c2 == '=' { kind = TK_OREQ }
@@ -941,14 +1050,45 @@ fn parse_type() -> i64 !io {
     if is_result_ty(inner) {
       die(tline[pos], "!!T is not a type; one ! is enough")
     }
-    ret 500 + inner
+    ret result_ty(inner)
   }
   if accept(sym('[')) {
     expect(sym(']'), "expected ] in slice type")
     et := parse_type()
     if is_slice_ty(et) { die(tline[pos], "nested slices are not in the subset") }
     if is_result_ty(et) { die(tline[pos], "slice of !T is not in the subset") }
-    ret 100 + et
+    ret slice_ty(et)
+  }
+  if accept(TK_FN) {
+    // fn value type: fn(i64,i64) -> i64 / fn(i64) !io
+    expect(sym('('), "expected ( in fn type")
+    pts := alloc(i64, 64)
+    np := 0
+    if !accept(sym(')')) {
+      for true {
+        pts[np] = parse_type()
+        np += 1
+        if accept(sym(')')) { break }
+        expect(sym(','), "expected , or ) in fn type")
+      }
+    }
+    ret_ty := TY_VOID
+    if accept(TK_ARROW) {
+      if pk() == TK_ID && src_eq(toff[pos], tlen[pos], "void") {
+        adv()
+      } else {
+        ret_ty = parse_type()
+      }
+    }
+    io := 0
+    if accept(sym('!')) {
+      if pk() != TK_ID || !src_eq(toff[pos], tlen[pos], "io") {
+        die(tline[pos], "unknown effect (only !io)")
+      }
+      adv()
+      io = 1
+    }
+    ret intern_fn_ty(pts, np, ret_ty, io)
   }
   if pk() != TK_ID { die(tline[pos], "expected a type") }
   t := adv()
@@ -1230,7 +1370,8 @@ fn parse_stmt() -> i64 !io {
 fn is_assign_op(kind:i64) -> bool {
   ret kind == sym('=') || kind == TK_PLUSEQ || kind == TK_MINUSEQ ||
       kind == TK_MULEQ || kind == TK_ANDEQ || kind == TK_OREQ ||
-      kind == TK_XOREQ || kind == TK_SHLEQ || kind == TK_SHREQ
+      kind == TK_XOREQ || kind == TK_SHLEQ || kind == TK_SHREQ ||
+      kind == TK_DIVEQ || kind == TK_MODEQ
 }
 fn parse_expr() -> i64 !io { ret parse_or() }
 fn parse_or() -> i64 !io {
@@ -1379,20 +1520,20 @@ fn parse_postfix() -> i64 !io {
       if pk() != TK_ID { die(tline[pos], "expected field name after .") }
       ft := adv()
       if accept(sym('(')) {
-        // Shape.Circle(5): enum variant construction
-        if ntag[e] != ND_VAR {
-          die(nline[e], "variant construction is Enum.Variant(value)")
-        }
-        ndx := new_node(ND_DOTCALL, nline[e])
-        na[ndx] = noff[e]
-        nb[ndx] = nnlen[e]
-        noff[ndx] = toff[ft]
-        nnlen[ndx] = tlen[ft]
+        // Shape.Circle(5) variant construction, or
+        // btn.on_click(5) field fn-value call: both parse as
+        // an indirect call of a field; the checker decides
+        fld := new_node(ND_FIELD, nline[e])
+        noff[fld] = toff[ft]
+        nnlen[fld] = tlen[ft]
+        add_child(fld, e)
+        ndx := new_node(ND_ICALL, nline[e])
+        add_child(ndx, fld)
         if !accept(sym(')')) {
           for true {
             add_child(ndx, parse_expr())
             if accept(sym(')')) { break }
-            expect(sym(','), "expected , or ) in variant payload")
+            expect(sym(','), "expected , or ) in call")
           }
         }
         e = ndx
@@ -1403,6 +1544,20 @@ fn parse_postfix() -> i64 !io {
         add_child(ndx, e)
         e = ndx
       }
+      continue
+    }
+    if accept(sym('(')) {
+      // indirect call: handlers[i](x), make()(x), (cb)(x)
+      ndx := new_node(ND_ICALL, nline[e])
+      add_child(ndx, e)
+      if !accept(sym(')')) {
+        for true {
+          add_child(ndx, parse_expr())
+          if accept(sym(')')) { break }
+          expect(sym(','), "expected , or ) in call")
+        }
+      }
+      e = ndx
       continue
     }
     break
@@ -1458,6 +1613,53 @@ fn parse_match() -> i64 !io {
 }
 fn parse_atom() -> i64 !io {
   if pk() == TK_MATCH { ret parse_match() }
+  if pk() == TK_FN {
+    // inline closure: fn(x:i64) -> i64 { ... } or, in a
+    // fn(...) context, shorthand fn(x) { ... }
+    line := tline[pos]
+    adv()
+    ndx := new_node(ND_CLOSURE, line)
+    na[ndx] = 0 - 1
+    nb[ndx] = 0 - 1
+    expect(sym('('), "expected ( after fn")
+    cl_p0[ndx] = nparams
+    cl_np[ndx] = 0
+    if !accept(sym(')')) {
+      for true {
+        if pk() != TK_ID {
+          die(tline[pos], "expected parameter name")
+        }
+        pt := adv()
+        ptyv := 0 - 1
+        if accept(sym(':')) { ptyv = parse_type() }
+        pname_off[nparams] = toff[pt]
+        pname_len[nparams] = tlen[pt]
+        pty[nparams] = ptyv
+        pslot[nparams] = 0
+        nparams += 1
+        cl_np[ndx] += 1
+        if accept(sym(')')) { break }
+        expect(sym(','), "expected , or ) in parameters")
+      }
+    }
+    if accept(TK_ARROW) {
+      if pk() == TK_ID && src_eq(toff[pos], tlen[pos], "void") {
+        adv()
+        na[ndx] = TY_VOID
+      } else {
+        na[ndx] = parse_type()
+      }
+    }
+    if accept(sym('!')) {
+      if pk() != TK_ID || !src_eq(toff[pos], tlen[pos], "io") {
+        die(tline[pos], "unknown effect (only !io)")
+      }
+      adv()
+      nb[ndx] = 1
+    }
+    add_child(ndx, parse_block())
+    ret ndx
+  }
   if pk() == TK_ID && pk1() == sym('{') && pk2() == TK_ID &&
      pk3() == sym(':') {
     // Point{x:1, y:2} struct literal (lookahead so a following
@@ -1529,6 +1731,22 @@ fn parse_atom() -> i64 !io {
     ret ndx
   }
   if kind == TK_ID {
+    if src_eq(toff[t], tlen[t], "alloc") && pk() == sym('(') &&
+       pk1() == TK_FN {
+      // alloc(fn(i64) -> i64, n): slice of fn values
+      adv()
+      fty := parse_type()
+      expect(sym(','), "expected , in alloc")
+      ndx := new_node(ND_CALL, tline[t])
+      noff[ndx] = toff[t]
+      nnlen[ndx] = tlen[t]
+      tn := new_node(ND_TYPE, tline[t])
+      na[tn] = fty
+      add_child(ndx, tn)
+      add_child(ndx, parse_expr())
+      expect(sym(')'), "expected ) in alloc")
+      ret ndx
+    }
     if accept(sym('(')) {
       ndx := new_node(ND_CALL, tline[t])
       noff[ndx] = toff[t]
@@ -1605,20 +1823,7 @@ fn layout_type(ti:i64) !io {
         die(tline2[ti], "duplicate field/variant")
       }
     }
-    if mty[m] >= 0 {
-      if is_result_ty(mty[m]) && mty[m] - 500 >= 200 &&
-         mty[m] - 500 < 300 {
-        layout_type(mty[m] - 700)
-      }
-      if is_agg_ty(mty[m]) && !is_result_ty(mty[m]) {
-        layout_type(mty[m] - 200)
-      }
-      if is_slice_ty(mty[m]) && is_agg_ty(mty[m] - 100) {
-        if tkind2[mty[m] - 300] < 0 {
-          die(tline2[ti], "unknown type in field/variant")
-        }
-      }
-    }
+    if mty[m] >= 0 { layout_ty_ref(mty[m], tline2[ti]) }
   }
   if tkind2[ti] == 0 {
     off := 0
@@ -1645,6 +1850,44 @@ fn layout_type(ti:i64) !io {
   }
   tdone[ti] = 2
 }
+fn layout_ty_ref(ty:i64, line:i64) !io {
+  // lay out aggregates a member type embeds by value; fn and
+  // slice members are fat pointers, so their element/parameter
+  // aggregates only need to exist, not to be laid out here
+  if ty >= 200 && ty < 300 {
+    if tkind2[ty - 200] < 0 { die(line, "unknown type") }
+    layout_type(ty - 200)
+    ret
+  }
+  if is_result_ty(ty) { layout_ty_ref(inner_ty(ty), line); ret }
+  if is_slice_ty(ty) {
+    et := elem_ty(ty)
+    if et >= 200 && et < 300 && tkind2[et - 200] < 0 {
+      die(line, "unknown type")
+    }
+    if is_fn_ty(et) { layout_ty_ref(et, line) }
+    ret
+  }
+  if is_fn_ty(ty) {
+    si := ty - 10000
+    for i in 0..sig_np[si] {
+      pt := sig_pty[sig_p0[si] + i]
+      if pt >= 200 && pt < 300 && tkind2[pt - 200] < 0 {
+        die(line, "unknown type")
+      }
+      if is_result_ty(pt) || is_slice_ty(pt) || is_fn_ty(pt) {
+        layout_ty_ref(pt, line)
+      }
+    }
+    rt := sig_ret[si]
+    if rt >= 200 && rt < 300 && tkind2[rt - 200] < 0 {
+      die(line, "unknown type")
+    }
+    if is_result_ty(rt) || is_slice_ty(rt) || is_fn_ty(rt) {
+      layout_ty_ref(rt, line)
+    }
+  }
+}
 fn build_types() !io {
   for ti in 0..ntypes {
     if tkind2[ti] < 0 { die(tline2[ti], "unknown type") }
@@ -1656,6 +1899,9 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
   scrut := nchild[e]
   st := check_expr(scrut)
   is_res := is_result_ty(st)
+  if is_fn_ty(st) {
+    die(line, "match needs an enum value (fn values have no variants to match)")
+  }
   if !is_res && (!is_agg_ty(st) || tkind2[st - 200] != 1) {
     die(line, "match needs an enum value")
   }
@@ -1678,7 +1924,7 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
       // tag in ne, payload type in nd for codegen
       if src_eq(noff[arm], nnlen[arm], "Ok") {
         ne[arm] = 0
-        payload = st - 500
+        payload = inner_ty(st)
       } else if src_eq(noff[arm], nnlen[arm], "Err") {
         ne[arm] = 1
         payload = TY_I64
@@ -1706,6 +1952,9 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
         die(line, "variant has no payload to bind")
       }
     }
+    if nb[arm] > 0 && is_readonly(na[arm], nb[arm]) {
+      die(line, "captured variable is read-only in its closure")
+    }
     push_scope()
     if nb[arm] > 0 { push_local(na[arm], nb[arm], payload, 0) }
     if nc[arm] != 0 {
@@ -1714,6 +1963,10 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
       }
       check_block(nchild[arm])
       nty[arm] = TY_VOID
+    } else if ntag[nchild[arm]] == ND_CLOSURE &&
+              is_fn_ty(result) && !statement {
+      check_closure(nchild[arm], result)
+      nty[arm] = result
     } else {
       bt := check_expr(nchild[arm])
       nty[arm] = bt
@@ -1746,6 +1999,487 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
   if result < 0 { ret TY_VOID }
   ret result
 }
+
+// ---- closures / fn values (mirrors tokc.py Checker)
+fn synth_name_num(prefix:[]u8, n:i64) !io {
+  synth_off = prog_len
+  prog_put(prefix)
+  tmp := alloc(u8, 24)
+  k := 0
+  if n == 0 { tmp[k] = '0'; k += 1 }
+  for n > 0 {
+    tmp[k] = u8(48 + n % 10)
+    k += 1
+    n = n / 10
+  }
+  buf := alloc(u8, 24)
+  for i in 0..k { buf[i] = tmp[k - 1 - i] }
+  prog_put(sub(buf, 0, k))
+  prog_put("\n")
+  synth_len = prog_len - synth_off - 1
+  src = sub(prog, 0, prog_len)
+}
+fn synth_name_of(prefix:[]u8, off:i64, n:i64) !io {
+  synth_off = prog_len
+  prog_put(prefix)
+  if n > 0 { prog_put(sub(src, off, off + n)) }
+  prog_put("\n")
+  synth_len = prog_len - synth_off - 1
+  src = sub(prog, 0, prog_len)
+}
+fn env_param_name() !io {
+  if env_param_len == 0 {
+    synth_name_of("__tok_env", 0, 0)
+    env_param_off = synth_off
+    env_param_len = synth_len
+  }
+}
+fn is_readonly(off:i64, n:i64) -> bool {
+  for i in 0..ro_n {
+    if name_eq(off, n, ro_off[i], ro_len[i]) { ret true }
+  }
+  ret false
+}
+fn fv_ref(off:i64, n:i64) {
+  for i in 0..fv_n {
+    if name_eq(off, n, fv_off[i], fv_len[i]) { ret }
+  }
+  for i in 0..fr_n {
+    if name_eq(off, n, fr_off[i], fr_len[i]) { ret }
+  }
+  fr_off[fr_n] = off
+  fr_len[fr_n] = n
+  fr_n += 1
+}
+fn fv_expr(e:i64) {
+  if e < 0 { ret }
+  tag := ntag[e]
+  if tag == ND_VAR { fv_ref(noff[e], nnlen[e]); ret }
+  if tag == ND_CLOSURE {
+    saved := fv_n
+    for i in 0..cl_np[e] {
+      pp := cl_p0[e] + i
+      fv_off[fv_n] = pname_off[pp]
+      fv_len[fv_n] = pname_len[pp]
+      fv_n += 1
+    }
+    fv_block(nchild[e])
+    fv_n = saved
+    ret
+  }
+  if tag == ND_CALL {
+    if !is_builtin(noff[e], nnlen[e]) &&
+       math1_arity(noff[e], nnlen[e]) == 0 &&
+       libm_arity(noff[e], nnlen[e]) == 0 &&
+       !src_eq(noff[e], nnlen[e], "i64") &&
+       !src_eq(noff[e], nnlen[e], "i32") &&
+       !src_eq(noff[e], nnlen[e], "u8") &&
+       !src_eq(noff[e], nnlen[e], "f64") &&
+       find_fn(noff[e], nnlen[e]) < 0 {
+      fv_ref(noff[e], nnlen[e])
+    }
+    a := nchild[e]
+    for a >= 0 {
+      if ntag[a] != ND_TYPE { fv_expr(a) }
+      a = nnext[a]
+    }
+    ret
+  }
+  if tag == ND_FIELD {
+    base := nchild[e]
+    if ntag[base] == ND_VAR &&
+       find_type(noff[base], nnlen[base]) >= 0 {
+      bound := false
+      for i in 0..fv_n {
+        if name_eq(noff[base], nnlen[base], fv_off[i], fv_len[i]) {
+          bound = true
+        }
+      }
+      if !bound { ret }
+    }
+    fv_expr(base)
+    ret
+  }
+  if tag == ND_MATCH {
+    fv_expr(nchild[e])
+    arm := nnext[nchild[e]]
+    for arm >= 0 {
+      saved := fv_n
+      if nb[arm] > 0 {
+        fv_off[fv_n] = na[arm]
+        fv_len[fv_n] = nb[arm]
+        fv_n += 1
+      }
+      if nc[arm] != 0 { fv_block(nchild[arm]) }
+      else { fv_expr(nchild[arm]) }
+      fv_n = saved
+      arm = nnext[arm]
+    }
+    ret
+  }
+  a := nchild[e]
+  for a >= 0 { fv_expr(a); a = nnext[a] }
+}
+fn fv_stmt(st:i64) {
+  tag := ntag[st]
+  if tag == ND_DECL {
+    fv_expr(nchild[st])
+    fv_off[fv_n] = noff[st]
+    fv_len[fv_n] = nnlen[st]
+    fv_n += 1
+    ret
+  }
+  if tag == ND_ASSIGN {
+    tgt := nchild[st]
+    if ntag[tgt] == ND_VAR { fv_ref(noff[tgt], nnlen[tgt]) }
+    else { fv_expr(tgt) }
+    fv_expr(nnext[tgt])
+    ret
+  }
+  if tag == ND_IF {
+    fv_expr(nchild[st])
+    fv_block(nnext[nchild[st]])
+    fv_block(nnext[nnext[nchild[st]]])
+    ret
+  }
+  if tag == ND_FORRANGE {
+    fv_expr(nchild[st])
+    fv_expr(nnext[nchild[st]])
+    saved := fv_n
+    fv_off[fv_n] = noff[st]
+    fv_len[fv_n] = nnlen[st]
+    fv_n += 1
+    fv_block(nnext[nnext[nchild[st]]])
+    fv_n = saved
+    ret
+  }
+  if tag == ND_FORSLICE {
+    fv_expr(nchild[st])
+    saved := fv_n
+    fv_off[fv_n] = noff[st]
+    fv_len[fv_n] = nnlen[st]
+    fv_n += 1
+    fv_block(nnext[nchild[st]])
+    fv_n = saved
+    ret
+  }
+  if tag == ND_FORCOND {
+    fv_expr(nchild[st])
+    fv_block(nnext[nchild[st]])
+    ret
+  }
+  a := nchild[st]
+  for a >= 0 { fv_expr(a); a = nnext[a] }
+}
+fn fv_block(blk:i64) {
+  saved := fv_n
+  st := nchild[blk]
+  for st >= 0 { fv_stmt(st); st = nnext[st] }
+  fv_n = saved
+}
+fn free_vars_of_closure(e:i64) {
+  fr_n = 0
+  fv_n = 0
+  for i in 0..cl_np[e] {
+    pp := cl_p0[e] + i
+    fv_off[fv_n] = pname_off[pp]
+    fv_len[fv_n] = pname_len[pp]
+    fv_n += 1
+  }
+  fv_block(nchild[e])
+  fv_n = 0
+}
+fn new_synth_fn(line:i64) -> i64 !io {
+  if nfns >= 1024 { die(line, "too many functions") }
+  f := nfns
+  nfns += 1
+  fname_off[f] = synth_off
+  fname_len[f] = synth_len
+  fline[f] = line
+  fparam0[f] = nparams
+  fnparams[f] = 0
+  fret[f] = TY_VOID
+  fio[f] = 0
+  freach[f] = 0
+  fextern[f] = 0
+  fexport[f] = 0
+  fcap0[f] = ncap
+  fncap[f] = 0
+  fenvty[f] = 0 - 1
+  fnode0[f] = nnodes
+  fnode1[f] = nnodes
+  ret f
+}
+fn add_param(off:i64, n:i64, ty:i64) {
+  pname_off[nparams] = off
+  pname_len[nparams] = n
+  pty[nparams] = ty
+  pslot[nparams] = 0
+  nparams += 1
+}
+fn make_wrapper(f:i64, line:i64) -> i64 !io {
+  // wrapper thunk for a top-level fn used as a value:
+  // __tok_wrap_<name>(__tok_env, args...) calls name(args...)
+  if fwrap[f] > 0 { ret fwrap[f] - 1 }
+  synth_name_of("__tok_wrap_", fname_off[f], fname_len[f])
+  w := new_synth_fn(line)
+  fwrap[f] = w + 1
+  fret[w] = fret[f]
+  fio[w] = fio[f]
+  env_param_name()
+  add_param(env_param_off, env_param_len, TY_I64)
+  fnparams[w] += 1
+  for i in 0..fnparams[f] {
+    pp := fparam0[f] + i
+    add_param(pname_off[pp], pname_len[pp], pty[pp])
+    fnparams[w] += 1
+  }
+  blk := new_node(ND_BLOCK, line)
+  call := new_node(ND_CALL, line)
+  noff[call] = fname_off[f]
+  nnlen[call] = fname_len[f]
+  na[call] = f
+  nty[call] = fret[f]
+  for i in 0..fnparams[f] {
+    pp := fparam0[f] + i
+    v := new_node(ND_VAR, line)
+    noff[v] = pname_off[pp]
+    nnlen[v] = pname_len[pp]
+    nty[v] = pty[pp]
+    add_child(call, v)
+  }
+  if fret[f] != TY_VOID {
+    st := new_node(ND_RET, line)
+    add_child(st, call)
+    add_child(blk, st)
+  } else {
+    st := new_node(ND_EXPR, line)
+    add_child(st, call)
+    add_child(blk, st)
+  }
+  fbody[w] = blk
+  fnode1[w] = nnodes
+  ret w
+}
+fn check_indirect(sig:i64, first_arg:i64, line:i64) -> i64 !io {
+  si := sig - 10000
+  if sig_io[si] != 0 && !cur_io {
+    die(line, "calling this fn value has !io; caller must declare !io")
+  }
+  argc := 0
+  a := first_arg
+  for a >= 0 { argc += 1; a = nnext[a] }
+  if argc != sig_np[si] {
+    die(line, "wrong number of arguments for fn value")
+  }
+  a = first_arg
+  for i in 0..argc {
+    fits(sig_pty[sig_p0[si] + i], a, "argument")
+    a = nnext[a]
+  }
+  ret sig_ret[si]
+}
+fn check_fn_ty_budget(ty:i64, line:i64) !io {
+  si := ty - 10000
+  words := 1
+  for i in 0..sig_np[si] {
+    words += reg_slots(sig_pty[sig_p0[si] + i])
+  }
+  if is_agg_ty(sig_ret[si]) && esize(sig_ret[si]) > 16 {
+    words += 1
+  }
+  limit := 8
+  if target == 5 { limit = 64 }
+  else if is_x86() { limit = 6 }
+  if words > limit {
+    die(line, "fn value needs too many argument registers for this target (hidden env + arguments)")
+  }
+}
+fn check_closure(e:i64, expected:i64) -> i64 !io {
+  line := nline[e]
+  if nc[e] >= 0 { ret ne[e] }
+  exp_si := 0 - 1
+  if expected >= 0 {
+    exp_si = expected - 10000
+    if cl_np[e] != sig_np[exp_si] {
+      die(line, "closure parameter count does not match the fn type")
+    }
+  }
+  pts := alloc(i64, 64)
+  for i in 0..cl_np[e] {
+    pp := cl_p0[e] + i
+    if src_eq(pname_off[pp], pname_len[pp], "__tok_env") {
+      die(line, "__tok_env is reserved (hidden closure environment)")
+    }
+    for j in 0..i {
+      pq := cl_p0[e] + j
+      if name_eq(pname_off[pp], pname_len[pp],
+                 pname_off[pq], pname_len[pq]) {
+        die(line, "duplicate parameter")
+      }
+    }
+    pt := pty[pp]
+    if pt < 0 {
+      if exp_si < 0 {
+        die(line, "closure parameter needs a type: fn(x:i64) { ... }, or a fn(...) context")
+      }
+      pt = sig_pty[sig_p0[exp_si] + i]
+    } else if exp_si >= 0 &&
+              pt != sig_pty[sig_p0[exp_si] + i] {
+      die(line, "closure parameter type does not match the fn type (fn types are invariant)")
+    }
+    pts[i] = pt
+  }
+  ret_ty := na[e]
+  if ret_ty < 0 {
+    if exp_si >= 0 { ret_ty = sig_ret[exp_si] }
+    else { ret_ty = TY_VOID }
+  } else if exp_si >= 0 && ret_ty != sig_ret[exp_si] {
+    die(line, "closure return type does not match the fn type (fn types are invariant)")
+  }
+  io := nb[e]
+  if io < 0 {
+    if exp_si >= 0 { io = sig_io[exp_si] } else { io = 0 }
+  } else if exp_si >= 0 && io != sig_io[exp_si] {
+    die(line, "closure effect does not match the fn type (fn types are invariant: no implicit effect widening)")
+  }
+  ty := intern_fn_ty(pts, cl_np[e], ret_ty, io)
+  check_fn_ty_budget(ty, line)
+  // captures: free vars resolving to enclosing locals/params
+  // (globals are referenced directly, never captured)
+  free_vars_of_closure(e)
+  cap_start := ncap
+  for i in 0..fr_n {
+    li := find_local(fr_off[i], fr_len[i])
+    if li >= 0 {
+      if src_eq(fr_off[i], fr_len[i], "__tok_env") {
+        die(line, "__tok_env is reserved (hidden closure environment)")
+      }
+      cap_off[ncap] = fr_off[i]
+      cap_len[ncap] = fr_len[i]
+      cap_ty[ncap] = lty[li]
+      cap_slot[ncap] = 0
+      ncap += 1
+    }
+  }
+  synth_n += 1
+  env_ti := 0 - 1
+  if ncap > cap_start {
+    synth_name_num("__tok_env_", synth_n)
+    if ntypes >= 1024 { die(line, "too many types") }
+    env_ti = ntypes
+    ntypes += 1
+    tname_off[env_ti] = synth_off
+    tname_len[env_ti] = synth_len
+    tkind2[env_ti] = 0
+    tline2[env_ti] = line
+    tmem0[env_ti] = nmembers
+    tnmem[env_ti] = 0
+    tdone[env_ti] = 0
+    for i in cap_start..ncap {
+      mname_off[nmembers] = cap_off[i]
+      mname_len[nmembers] = cap_len[i]
+      mty[nmembers] = cap_ty[i]
+      moff[nmembers] = 0
+      mtag[nmembers] = tnmem[env_ti]
+      nmembers += 1
+      tnmem[env_ti] += 1
+    }
+    layout_type(env_ti)
+  }
+  synth_name_num("__tok_closure_", synth_n)
+  f := new_synth_fn(line)
+  fret[f] = ret_ty
+  fio[f] = io
+  fcap0[f] = cap_start
+  fncap[f] = ncap - cap_start
+  fenvty[f] = env_ti
+  fbody[f] = nchild[e]
+  fnode0[f] = nchild[e]
+  env_param_name()
+  add_param(env_param_off, env_param_len, TY_I64)
+  fnparams[f] += 1
+  for i in 0..cl_np[e] {
+    pp := cl_p0[e] + i
+    add_param(pname_off[pp], pname_len[pp], pts[i])
+    fnparams[f] += 1
+  }
+  nc[e] = f
+  nd[e] = env_ti
+  ne[e] = ty
+  nty[e] = ty
+  // check the body in its own scope/effect/ret context;
+  // enclosing locals stack is saved and restored around it
+  saved_ltop := ltop
+  saved_depth := scope_depth
+  saved_fn := cur_fn
+  saved_ret := cur_ret
+  saved_io := cur_io
+  saved_loop := loop_depth
+  saved_ro := ro_n
+  save_off := alloc(i64, 8192)
+  save_len := alloc(i64, 8192)
+  save_ty := alloc(i64, 8192)
+  save_slot := alloc(i64, 8192)
+  for i in 0..saved_ltop {
+    save_off[i] = lname_off[i]
+    save_len[i] = lname_len[i]
+    save_ty[i] = lty[i]
+    save_slot[i] = lslot[i]
+  }
+  save_starts := alloc(i64, 1024)
+  for i in 0..saved_depth { save_starts[i] = scope_starts[i] }
+  save_ro_off := alloc(i64, 256)
+  save_ro_len := alloc(i64, 256)
+  for i in 0..saved_ro {
+    save_ro_off[i] = ro_off[i]
+    save_ro_len[i] = ro_len[i]
+  }
+  cur_fn = f
+  cur_ret = ret_ty
+  cur_io = io != 0
+  loop_depth = 0
+  ro_n = 0
+  for i in cap_start..ncap {
+    ro_off[ro_n] = cap_off[i]
+    ro_len[ro_n] = cap_len[i]
+    ro_n += 1
+  }
+  ltop = 0
+  scope_depth = 0
+  push_scope()
+  for i in 0..cl_np[e] {
+    pp := cl_p0[e] + i
+    push_local(pname_off[pp], pname_len[pp], pts[i], 0)
+  }
+  for i in cap_start..ncap {
+    push_local(cap_off[i], cap_len[i], cap_ty[i], 0)
+  }
+  check_block(nchild[e])
+  if ret_ty != TY_VOID && !always_returns(nchild[e]) {
+    die(line, "closure may reach its end without ret")
+  }
+  fnode1[f] = nnodes
+  for i in 0..saved_ltop {
+    lname_off[i] = save_off[i]
+    lname_len[i] = save_len[i]
+    lty[i] = save_ty[i]
+    lslot[i] = save_slot[i]
+  }
+  for i in 0..saved_depth { scope_starts[i] = save_starts[i] }
+  for i in 0..saved_ro {
+    ro_off[i] = save_ro_off[i]
+    ro_len[i] = save_ro_len[i]
+  }
+  ltop = saved_ltop
+  scope_depth = saved_depth
+  cur_fn = saved_fn
+  cur_ret = saved_ret
+  cur_io = saved_io
+  loop_depth = saved_loop
+  ro_n = saved_ro
+  ret ty
+}
 fn check_program() !io {
   build_types()
   main_i := 0 - 1
@@ -1764,6 +2498,14 @@ fn check_program() !io {
   }
   for f in 0..nfns {
     if fextern[f] != 0 {
+      if contains_fn_ty(fret[f]) {
+        die(fline[f], "extern fn cannot take/return a fn value (no C ABI for closures): pass an i64 handle (index into a table of fn values) and extern a dispatch fn")
+      }
+      for i in 0..fnparams[f] {
+        if contains_fn_ty(pty[fparam0[f] + i]) {
+          die(fline[f], "extern fn cannot take/return a fn value (no C ABI for closures): pass an i64 handle (index into a table of fn values) and extern a dispatch fn")
+        }
+      }
       if src_eq(fname_off[f], fname_len[f], "main") {
         die(fline[f], "main cannot be extern")
       }
@@ -1780,6 +2522,14 @@ fn check_program() !io {
       }
     }
     if fexport[f] != 0 {
+      if contains_fn_ty(fret[f]) {
+        die(fline[f], "export fn cannot take/return a fn value (no C ABI for closures): pass an i64 handle (index into a table of fn values) and export a dispatch fn")
+      }
+      for i in 0..fnparams[f] {
+        if contains_fn_ty(pty[fparam0[f] + i]) {
+          die(fline[f], "export fn cannot take/return a fn value (no C ABI for closures): pass an i64 handle (index into a table of fn values) and export a dispatch fn")
+        }
+      }
       // export fn: extern in reverse (C ABI wrapper for a host)
       if src_eq(fname_off[f], fname_len[f], "main") {
         die(fline[f], "main cannot be export")
@@ -1829,12 +2579,26 @@ fn check_program() !io {
       die(fline[f], "too many argument registers for this target")
     }
   }
+  for si in 0..nsigs {
+    check_fn_ty_budget(10000 + si, 1)
+  }
+  norig_fns := nfns
   checking_global = true
   cur_io = true
   cur_ret = TY_VOID
   ltop = 0
   scope_depth = 0
   for g in 0..nglobals {
+    if ntag[ginit[g]] == ND_CLOSURE &&
+       find_fn(gname_off[g], gname_len[g]) < 0 {
+      free_vars_of_closure(ginit[g])
+      for i in 0..fr_n {
+        if name_eq(fr_off[i], fr_len[i],
+                   gname_off[g], gname_len[g]) && gdone[g] == 0 {
+          die(nline[ginit[g]], "self-recursive closure is not in v1: use a top-level fn, or pass the fn value to itself as an argument")
+        }
+      }
+    }
     ty := check_expr(ginit[g])
     if ty == TY_INT { ty = TY_I64 }
     if ty == TY_VOID { die(nline[ginit[g]], "cannot store void") }
@@ -1842,7 +2606,7 @@ fn check_program() !io {
     gdone[g] = 1
   }
   checking_global = false
-  for f in 0..nfns {
+  for f in 0..norig_fns {
     if fextern[f] != 0 { continue }
     cur_fn = f
     cur_ret = fret[f]
@@ -1888,6 +2652,13 @@ fn literal_to_float(e:i64) {
   }
 }
 fn fits(want:i64, e:i64, what:[]u8) !io {
+  if ntag[e] == ND_CLOSURE {
+    if !is_fn_ty(want) {
+      die(nline[e], "closure needs a fn(...) type")
+    }
+    check_closure(e, want)
+    ret
+  }
   if ntag[e] == ND_CALL &&
      (src_eq(noff[e], nnlen[e], "ok") ||
       src_eq(noff[e], nnlen[e], "err")) {
@@ -1896,7 +2667,7 @@ fn fits(want:i64, e:i64, what:[]u8) !io {
     }
     if arg_count(e) != 1 { die(nline[e], "ok/err takes one argument") }
     ptyv := TY_I64
-    if src_eq(noff[e], nnlen[e], "ok") { ptyv = want - 500 }
+    if src_eq(noff[e], nnlen[e], "ok") { ptyv = inner_ty(want) }
     fits(ptyv, arg_at(e, 0), "ok/err payload")
     nty[e] = want
     nd[e] = ptyv
@@ -1934,6 +2705,9 @@ fn fits(want:i64, e:i64, what:[]u8) !io {
     }
     ret
   }
+  if ty != want && (is_fn_ty(ty) || is_fn_ty(want)) {
+    die(nline[e], "fn type mismatch (fn types are invariant: parameter, return and effect must match exactly; no implicit effect widening)")
+  }
   if ty != want {
     eprint("tokc: line ")
     eprint(nline[e])
@@ -1947,6 +2721,19 @@ fn check_stmt(st:i64) !io {
   tag := ntag[st]
   line := nline[st]
   if tag == ND_DECL {
+    if is_readonly(noff[st], nnlen[st]) {
+      die(line, "captured variable is read-only in its closure; use a captured slice or a global for shared mutable state")
+    }
+    if ntag[nchild[st]] == ND_CLOSURE &&
+       find_fn(noff[st], nnlen[st]) < 0 &&
+       find_local(noff[st], nnlen[st]) < 0 {
+      free_vars_of_closure(nchild[st])
+      for i in 0..fr_n {
+        if name_eq(fr_off[i], fr_len[i], noff[st], nnlen[st]) {
+          die(line, "self-recursive closure is not in v1: use a top-level fn, or pass the fn value to itself as an argument")
+        }
+      }
+    }
     ty := check_expr(nchild[st])
     if ty == TY_INT { ty = TY_I64 }
     if ty == TY_VOID { die(line, "cannot store void") }
@@ -1963,6 +2750,10 @@ fn check_stmt(st:i64) !io {
   if tag == ND_ASSIGN {
     tgt := nchild[st]
     val := nnext[tgt]
+    if ntag[tgt] == ND_VAR &&
+       is_readonly(noff[tgt], nnlen[tgt]) {
+      die(line, "captured variable is read-only in its closure; use a captured slice or a global for shared mutable state")
+    }
     ty := check_expr(tgt)
     if na[st] == sym('=') {
       fits(ty, val, "assignment")
@@ -2001,6 +2792,9 @@ fn check_stmt(st:i64) !io {
     hi := nnext[lo]
     fits(TY_I64, lo, "range start")
     fits(TY_I64, hi, "range end")
+    if is_readonly(noff[st], nnlen[st]) {
+      die(line, "captured variable is read-only in its closure")
+    }
     push_scope()
     push_local(noff[st], nnlen[st], TY_I64, 0)
     loop_depth += 1
@@ -2015,7 +2809,10 @@ fn check_stmt(st:i64) !io {
     ty := check_expr(xs)
     if !is_slice_ty(ty) { die(line, "for-in needs a slice") }
     push_scope()
-    push_local(noff[st], nnlen[st], ty - 100, 0)
+    if is_readonly(noff[st], nnlen[st]) {
+      die(line, "captured variable is read-only in its closure")
+    }
+    push_local(noff[st], nnlen[st], elem_ty(ty), 0)
     loop_depth += 1
     s2 := nchild[nnext[xs]]
     for s2 >= 0 { check_stmt(s2); s2 = nnext[s2] }
@@ -2098,10 +2895,61 @@ fn check_expr(e:i64) -> i64 !io {
     if li >= 0 { ty = lty[li] }
     else {
       gi := find_global(noff[e], nnlen[e])
-      if gi < 0 || (checking_global && gdone[gi] == 0) {
-        die(line, "unknown variable")
+      if gi >= 0 && (!checking_global || gdone[gi] != 0) {
+        ty = gty[gi]
+      } else {
+        fi := find_fn(noff[e], nnlen[e])
+        if fi >= 0 {
+          if fextern[fi] != 0 {
+            die(line, "extern fn cannot be a fn value (no C ABI for closures): wrap it in a Tok fn")
+          }
+          na[e] = make_wrapper(fi, line)
+          ty = fn_ty_of_fn(fi)
+          check_fn_ty_budget(ty, line)
+        } else if is_builtin(noff[e], nnlen[e]) ||
+                  math1_arity(noff[e], nnlen[e]) != 0 ||
+                  libm_arity(noff[e], nnlen[e]) != 0 {
+          die(line, "builtin cannot be a fn value: wrap it in a fn")
+        } else {
+          die(line, "unknown variable")
+        }
       }
-      ty = gty[gi]
+    }
+  }
+  else if tag == ND_CLOSURE {
+    ty = check_closure(e, 0 - 1)
+  }
+  else if tag == ND_ICALL {
+    callee := nchild[e]
+    is_variant := false
+    if ntag[callee] == ND_FIELD &&
+       ntag[nchild[callee]] == ND_VAR {
+      base := nchild[callee]
+      ti := find_type(noff[base], nnlen[base])
+      if ti >= 0 && tkind2[ti] == 1 &&
+         find_local(noff[base], nnlen[base]) < 0 &&
+         find_global(noff[base], nnlen[base]) < 0 {
+        m := find_member(ti, noff[callee], nnlen[callee])
+        if m < 0 { die(line, "unknown variant") }
+        if mty[m] < 0 {
+          die(line, "variant has no payload: write Enum.Variant")
+        }
+        if arg_count(e) != 2 {
+          die(line, "variant takes one payload")
+        }
+        na[e] = 1
+        ne[e] = m
+        fits(mty[m], nnext[callee], "variant payload")
+        ty = 200 + ti
+        is_variant = true
+      }
+    }
+    if !is_variant {
+      ct := check_expr(callee)
+      if !is_fn_ty(ct) {
+        die(line, "calling a value that is not a fn value")
+      }
+      ty = check_indirect(ct, nnext[callee], line)
     }
   }
   else if tag == ND_ARRAY {
@@ -2118,13 +2966,13 @@ fn check_expr(e:i64) -> i64 !io {
     if et == TY_INT { et = TY_I64 }
     a := nnext[nchild[e]]
     for a >= 0 { fits(et, a, "array element"); a = nnext[a] }
-    ty = 100 + et
+    ty = slice_ty(et)
   }
   else if tag == ND_INDEX {
     bt := check_expr(nchild[e])
     if !is_slice_ty(bt) { die(line, "indexing a non-slice, not a slice") }
     fits(TY_I64, nnext[nchild[e]], "index")
-    ty = bt - 100
+    ty = elem_ty(bt)
   }
   else if tag == ND_UN {
     xt := check_expr(nchild[e])
@@ -2145,6 +2993,12 @@ fn check_expr(e:i64) -> i64 !io {
     op := na[e]
     lt := check_expr(nchild[e])
     rt := check_expr(nnext[nchild[e]])
+    if is_fn_ty(lt) || is_fn_ty(rt) {
+      if op == TK_EQ || op == TK_NE {
+        die(line, "fn values have no equality (closures are code + environment): compare a tag or handle instead")
+      }
+      die(line, "fn value in a binary operation")
+    }
     if op == TK_AND || op == TK_OR {
       if lt != TY_BOOL || rt != TY_BOOL {
         die(line, "&& and || need bool operands")
@@ -2274,7 +3128,7 @@ fn check_expr(e:i64) -> i64 !io {
     if !is_result_ty(cur_ret) {
       die(line, "? needs the enclosing function to return !T")
     }
-    ty = t - 500
+    ty = inner_ty(t)
   }
   else if tag == ND_MATCH {
     statement := match_stmt_ok
@@ -2330,6 +3184,11 @@ fn check_call(e:i64) -> i64 !io {
   if src_eq(off, n, "alloc") {
     if argc != 2 { die(line, "alloc is written alloc(T, n)") }
     a0 := arg_at(e, 0)
+    if ntag[a0] == ND_TYPE {
+      na[e] = na[a0]
+      fits(TY_I64, arg_at(e, 1), "alloc count")
+      ret slice_ty(na[a0])
+    }
     if ntag[a0] != ND_VAR { die(line, "alloc is written alloc(T, n)") }
     et := 0
     if src_eq(noff[a0], nnlen[a0], "i64") { et = TY_I64 }
@@ -2346,7 +3205,7 @@ fn check_call(e:i64) -> i64 !io {
     }
     na[e] = et
     fits(TY_I64, arg_at(e, 1), "alloc count")
-    ret 100 + et
+    ret slice_ty(et)
   }
   if src_eq(off, n, "print") || src_eq(off, n, "eprint") {
     if src_eq(off, n, "print") { need_io("print", line) }
@@ -2415,6 +3274,23 @@ fn check_call(e:i64) -> i64 !io {
     if argc != 1 { die(line, "exit(code) takes one argument") }
     fits(TY_I64, arg_at(e, 0), "exit code")
     ret TY_VOID
+  }
+  li2 := find_local(off, n)
+  if li2 >= 0 && is_fn_ty(lty[li2]) {
+    na[e] = 0 - 4
+    nd[e] = lty[li2]
+    ret check_indirect(lty[li2], nchild[e], line)
+  }
+  gi2 := find_global(off, n)
+  if gi2 >= 0 && is_fn_ty(gty[gi2]) &&
+     (!checking_global || gdone[gi2] != 0) {
+    na[e] = 0 - 4
+    nd[e] = gty[gi2]
+    ret check_indirect(gty[gi2], nchild[e], line)
+  }
+  if li2 >= 0 && find_fn(off, n) < 0 &&
+     math1_arity(off, n) == 0 {
+    die(line, "calling a value that is not a fn value")
   }
   if find_fn(off, n) < 0 && math1_arity(off, n) > 0 {
     if argc != math1_arity(off, n) {
@@ -2500,7 +3376,8 @@ fn inline_bad(e:i64, f:i64) -> bool {
   if e < 0 { ret false }
   tag := ntag[e]
   if tag == ND_STRUCTLIT || tag == ND_DOTCALL || tag == ND_FIELD ||
-     tag == ND_MATCH || tag == ND_TRY {
+     tag == ND_MATCH || tag == ND_TRY || tag == ND_CLOSURE ||
+     tag == ND_ICALL {
     ret true
   }
   if tag == ND_CALL &&
@@ -2535,9 +3412,10 @@ fn inline_candidate(f:i64) -> i64 {
   // returns body expression node or -1
   if f < 0 || fextern[f] != 0 || fio[f] != 0 { ret 0 - 1 }
   if src_eq(fname_off[f], fname_len[f], "main") { ret 0 - 1 }
-  if is_agg_ty(fret[f]) { ret 0 - 1 }
+  if is_agg_ty(fret[f]) || contains_fn_ty(fret[f]) { ret 0 - 1 }
   for i in 0..fnparams[f] {
-    if is_agg_ty(pty[fparam0[f] + i]) { ret 0 - 1 }
+    if is_agg_ty(pty[fparam0[f] + i]) ||
+       contains_fn_ty(pty[fparam0[f] + i]) { ret 0 - 1 }
   }
   blk := fbody[f]
   st := nchild[blk]
@@ -2646,6 +3524,7 @@ fn fold_math1(e:i64) {
 fn fold_expr(e:i64) !io {
   if e < 0 { ret }
   tag := ntag[e]
+  if tag == ND_CLOSURE { ret }  // body folds as the synth fn
   if tag == ND_BIN {
     l := nchild[e]
     r := nnext[l]
@@ -2787,7 +3666,7 @@ fn fold_expr(e:i64) !io {
       x := arg_at(e, 0)
       if ntag[x] == ND_INT { make_int(e, nval[x]) }
     }
-    if math1_arity(noff[e], nnlen[e]) > 0 && na[e] < 0 {
+    if math1_arity(noff[e], nnlen[e]) > 0 && na[e] == 0 - 1 {
       fold_math1(e)
     }
     ret
@@ -2857,6 +3736,16 @@ fn mark_reachable() {
             freach[na[ndx]] = 1
             changed = true
           }
+          if ntag[ndx] == ND_CLOSURE && nc[ndx] >= 0 &&
+             freach[nc[ndx]] == 0 {
+            freach[nc[ndx]] = 1
+            changed = true
+          }
+          if ntag[ndx] == ND_VAR && na[ndx] >= 0 &&
+             is_fn_ty(nty[ndx]) && freach[na[ndx]] == 0 {
+            freach[na[ndx]] = 1
+            changed = true
+          }
         }
       }
     }
@@ -2871,6 +3760,15 @@ fn scan_calls(e:i64) -> bool {
   if e < 0 { ret false }
   if ntag[e] == ND_CALL && na[e] >= 0 &&
      !is_builtin(noff[e], nnlen[e]) && freach[na[e]] == 0 {
+    freach[na[e]] = 1
+    found = true
+  }
+  if ntag[e] == ND_CLOSURE && nc[e] >= 0 && freach[nc[e]] == 0 {
+    freach[nc[e]] = 1
+    found = true
+  }
+  if ntag[e] == ND_VAR && na[e] >= 0 && is_fn_ty(nty[e]) &&
+     freach[na[e]] == 0 {
     freach[na[e]] = 1
     found = true
   }
@@ -3514,7 +4412,7 @@ fn scalar_slot() -> i64 {
   ret alloc_slot(8)
 }
 fn slot_for(ty:i64) -> i64 {
-  if is_slice_ty(ty) { ret alloc_slot(16) }
+  if is_fat_ty(ty) { ret alloc_slot(16) }
   if is_agg_ty(ty) {
     // 16-byte minimum: a <=16B aggregate travels in two
     // registers and the callee spills both words into its
@@ -3553,6 +4451,16 @@ fn layout_expr(e:i64) {
   }
   if tag == ND_CALL && na[e] >= 0 &&
      !is_builtin(noff[e], nnlen[e]) && is_agg_ty(fret[na[e]]) {
+    nslot[e] = alloc_slot(8)
+  }
+  if tag == ND_CLOSURE {
+    nslot[e] = alloc_slot(8)
+    ret  // body is the synth fn's frame, not this one
+  }
+  if tag == ND_ICALL && (na[e] == 1 || is_agg_ty(nty[e])) {
+    nslot[e] = alloc_slot(8)
+  }
+  if tag == ND_CALL && na[e] == 0 - 4 && is_agg_ty(nty[e]) {
     nslot[e] = alloc_slot(8)
   }
   if tag == ND_MATCH {
@@ -3605,7 +4513,7 @@ fn layout_stmt(st:i64) {
     nslot[st] = alloc_slot(8)
     na[st] = alloc_slot(8)
     nb[st] = scalar_slot()
-    nc[st] = slot_for(nty[nchild[st]] - 100)
+    nc[st] = slot_for(elem_ty(nty[nchild[st]]))
     layout_block(nnext[nchild[st]])
     ret
   }
@@ -3723,7 +4631,7 @@ fn store_at(ty:i64) {
     else { o("  addi sp, sp, 16\n") }
     ret
   }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     if is_x86() {
       o("  pop rcx\n  mov [rcx], rax\n  mov [rcx+8], rdx\n")
     } else if is_arm64() {
@@ -3754,7 +4662,7 @@ fn store_at(ty:i64) {
 }
 // primary = dst addr, stack = value (push, plus push2 if slice)
 fn rotate_store(ty:i64) {
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     if is_x86() {
       o("  mov rcx, [rsp+8]\n  mov rdx, [rsp]\n")
       o("  mov [rsp+8], rax\n  mov rax, rcx\n  add rsp, 8\n")
@@ -3779,7 +4687,7 @@ fn rotate_store(ty:i64) {
 // primary = address; load value of ty (agg stays a pointer)
 fn load_at(ty:i64) {
   if is_agg_ty(ty) { ret }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     if is_x86() {
       o("  mov rdx, [rax+8]\n  mov rax, [rax]\n")
     } else if is_arm64() {
@@ -3831,7 +4739,7 @@ fn gen_stmts(blk:i64) !io {
   for st >= 0 { gen_stmt(st); st = nnext[st] }
 }
 fn load_elem_slots(ptr_off:i64, idx_off:i64, et:i64) {
-  if is_agg_ty(et) || is_slice_ty(et) || esize(et) != 8 &&
+  if is_agg_ty(et) || is_fat_ty(et) || esize(et) != 8 &&
      esize(et) != 4 && esize(et) != 1 {
     if is_x86() {
       o("  mov rcx, [rbp")
@@ -4643,7 +5551,7 @@ fn gen_stmt(st:i64) !io {
       copy_mem(esize(nty[st]))
     } else {
       store_slot(nslot[st])
-      if is_slice_ty(nty[st]) { store_slot2(nslot[st]) }
+      if is_fat_ty(nty[st]) { store_slot2(nslot[st]) }
     }
     push_local(noff[st], nnlen[st], nty[st], nslot[st])
     ret
@@ -4669,13 +5577,14 @@ fn gen_stmt(st:i64) !io {
           copy_mem(esize(nty[tgt]))
         } else if li >= 0 {
           store_slot(lslot[li])
-          if is_slice_ty(lty[li]) { store_slot2(lslot[li]) }
+          if is_fat_ty(lty[li]) { store_slot2(lslot[li]) }
         } else {
           gi := find_global(noff[tgt], nnlen[tgt])
           store_global(gi)
-          if is_slice_ty(gty[gi]) { store_global2(gi) }
+          if is_fat_ty(gty[gi]) { store_global2(gi) }
         }
       } else if li >= 0 && opt && nty[tgt] == TY_F64 &&
+                na[st] != TK_MODEQ &&
                 (is_freg_slot(lslot[li]) ||
                  is_reg_slot(lslot[li])) {
         // Direct FP compound assign (mirrors tokc.py): value
@@ -4799,6 +5708,7 @@ fn gen_stmt(st:i64) !io {
           }
         }
       } else if li >= 0 && is_reg_slot(lslot[li]) &&
+                na[st] != TK_DIVEQ && na[st] != TK_MODEQ &&
                 nty[tgt] != TY_F64 {
         gen_expr(val)
         reg := callee_reg(lslot[li] - 1000000)
@@ -5088,7 +5998,7 @@ fn gen_stmt(st:i64) !io {
   if tag == ND_FORSLICE {
     xs := nchild[st]
     body := nnext[xs]
-    et := nty[xs] - 100
+    et := elem_ty(nty[xs])
     gen_expr(xs)
     store_slot(nslot[st])
     store_secondary(na[st])
@@ -5131,7 +6041,7 @@ fn gen_stmt(st:i64) !io {
       copy_mem(esize(et))
     } else {
       store_slot(nc[st])
-      if is_slice_ty(et) { store_slot2(nc[st]) }
+      if is_fat_ty(et) { store_slot2(nc[st]) }
     }
     push_scope()
     push_local(noff[st], nnlen[st], et, nc[st])
@@ -5190,6 +6100,8 @@ fn compound_op(kind:i64) -> i64 {
   if kind == TK_XOREQ { ret sym('^') }
   if kind == TK_SHLEQ { ret TK_SHL }
   if kind == TK_SHREQ { ret TK_SHR }
+  if kind == TK_DIVEQ { ret sym('/') }
+  if kind == TK_MODEQ { ret sym('%') }
   ret sym('*')
 }
 // field address in primary; returns field type via nty[e]
@@ -5266,7 +6178,7 @@ fn gen_match(e:i64) !io {
         copy_mem(esize(ptyv))
       } else {
         store_slot(nslot[arm])
-        if is_slice_ty(ptyv) { store_slot2(nslot[arm]) }
+        if is_fat_ty(ptyv) { store_slot2(nslot[arm]) }
       }
       push_local(na[arm], nb[arm], ptyv, nslot[arm])
     }
@@ -5285,7 +6197,7 @@ fn gen_index_store(st:i64) !io {
   et := nty[tgt]
   gen_index_addr(tgt)
   gen_expr(val)
-  if na[st] == sym('=') && (is_agg_ty(et) || is_slice_ty(et)) {
+  if na[st] == sym('=') && (is_agg_ty(et) || is_fat_ty(et)) {
     store_at(et)
     ret
   }
@@ -5492,18 +6404,21 @@ fn emit_binop_left_primary(op:i64, ty:i64) {
       if op == sym('+') { o("  addsd xmm1, xmm0\n") }
       if op == sym('-') { o("  subsd xmm1, xmm0\n") }
       if op == sym('*') { o("  mulsd xmm1, xmm0\n") }
+      if op == sym('/') { o("  divsd xmm1, xmm0\n") }
       o("  movq rax, xmm1\n")
     } else if is_arm64() {
       o("  fmov d1, x0\n  fmov d0, x2\n")
       if op == sym('+') { o("  fadd d0, d1, d0\n") }
       if op == sym('-') { o("  fsub d0, d1, d0\n") }
       if op == sym('*') { o("  fmul d0, d1, d0\n") }
+      if op == sym('/') { o("  fdiv d0, d1, d0\n") }
       o("  fmov x0, d0\n")
     } else {
       o("  fmv.d.x fa1, a0\n  fmv.d.x fa0, t1\n")
       if op == sym('+') { o("  fadd.d fa0, fa1, fa0\n") }
       if op == sym('-') { o("  fsub.d fa0, fa1, fa0\n") }
       if op == sym('*') { o("  fmul.d fa0, fa1, fa0\n") }
+      if op == sym('/') { o("  fdiv.d fa0, fa1, fa0\n") }
       o("  fmv.x.d a0, fa0\n")
     }
     ret
@@ -5517,6 +6432,23 @@ fn emit_binop_left_primary(op:i64, ty:i64) {
     if op == sym('^') { o("  xor rax, rcx\n") }
     if op == TK_SHL { o("  shl rax, cl\n") }
     if op == TK_SHR { o("  sar rax, cl\n") }
+    if op == sym('/') || op == sym('%') {
+      o("  test rcx, rcx\n  jz __trap_div0\n")
+      lok := new_label()
+      lend := new_label()
+      o("  cmp rcx, -1\n  jne .L")
+      on(lok)
+      o("\n  mov r8, -9223372036854775808\n  cmp rax, r8\n  jne .L")
+      on(lok)
+      if op == sym('%') { o("\n  xor eax, eax") }
+      o("\n  jmp .L")
+      on(lend)
+      o("\n")
+      emit_label(lok)
+      o("  cqo\n  idiv rcx\n")
+      if op == sym('%') { o("  mov rax, rdx\n") }
+      emit_label(lend)
+    }
   } else if is_arm64() {
     if op == sym('+') { o("  add x0, x0, x2\n") }
     if op == sym('-') { o("  sub x0, x0, x2\n") }
@@ -5526,6 +6458,11 @@ fn emit_binop_left_primary(op:i64, ty:i64) {
     if op == sym('^') { o("  eor x0, x0, x2\n") }
     if op == TK_SHL { o("  lsl x0, x0, x2\n") }
     if op == TK_SHR { o("  asr x0, x0, x2\n") }
+    if op == sym('/') || op == sym('%') {
+      o("  cbz x2, __trap_div0\n")
+      if op == sym('/') { o("  sdiv x0, x0, x2\n") }
+      else { o("  sdiv x3, x0, x2\n  msub x0, x3, x2, x0\n") }
+    }
   } else {
     if op == sym('+') { o("  add a0, a0, t1\n") }
     if op == sym('-') { o("  sub a0, a0, t1\n") }
@@ -5535,6 +6472,11 @@ fn emit_binop_left_primary(op:i64, ty:i64) {
     if op == sym('^') { o("  xor a0, a0, t1\n") }
     if op == TK_SHL { o("  sll a0, a0, t1\n") }
     if op == TK_SHR { o("  sra a0, a0, t1\n") }
+    if op == sym('/') || op == sym('%') {
+      rv_branch_sym("bnez t1", "__trap_div0")
+      if op == sym('/') { o("  div a0, a0, t1\n") }
+      else { o("  rem a0, a0, t1\n") }
+    }
   }
   wrap_ty(ty)
 }
@@ -5675,6 +6617,156 @@ fn intern_string(off:i64, n:i64) -> i64 {
   nstrs += 1
   ret nstrs - 1
 }
+
+fn lea_fn_label(f:i64) {
+  if is_x86() {
+    o("  lea rax, [rip+")
+    fn_label(f)
+    o("]\n")
+  } else if is_arm64() {
+    o("  adrp x0, ")
+    fn_label(f)
+    o("@PAGE\n  add x0, x0, ")
+    fn_label(f)
+    o("@PAGEOFF\n")
+  } else {
+    o("  la a0, ")
+    fn_label(f)
+    o("\n")
+  }
+}
+fn const_secondary(v:i64) {
+  if is_x86() { o("  mov rdx, "); on(v); o("\n") }
+  else if is_arm64() { const_reg("x1", v) }
+  else { o("  li a1, "); on(v); o("\n") }
+}
+fn gen_closure(e:i64) !io {
+  f := nc[e]
+  if fncap[f] == 0 {
+    lea_fn_label(f)
+    const_secondary(0)
+    ret
+  }
+  env_ty := 200 + fenvty[f]
+  const_p(esize(env_ty))
+  call_lit("__alloc")
+  store_slot(nslot[e])
+  for i in 0..fncap[f] {
+    ci := fcap0[f] + i
+    li := find_local(cap_off[ci], cap_len[ci])
+    if is_agg_ty(cap_ty[ci]) { lea_slot(lslot[li]) }
+    else {
+      load_slot(lslot[li])
+      if is_fat_ty(cap_ty[ci]) { load_slot2(lslot[li]) }
+    }
+    push_p()
+    if is_fat_ty(cap_ty[ci]) { push_s() }
+    load_slot(nslot[e])
+    add_p(moff[tmem0[fenvty[f]] + i])
+    rotate_store(cap_ty[ci])
+  }
+  load_slot(nslot[e])
+  if is_x86() { o("  mov rdx, rax\n") }
+  else if is_arm64() { o("  mov x1, x0\n") }
+  else { o("  mv a1, a0\n") }
+  lea_fn_label(f)
+}
+fn gen_indirect(sig:i64, first_arg:i64, e:i64,
+                callee:i64) !io {
+  // callee >= 0: expression node; callee < 0: named fn-typed
+  // local/global of call node e. Hidden env is the first
+  // argument word (after any sret pointer).
+  si := sig - 10000
+  ret_ty := sig_ret[si]
+  sret := is_agg_ty(ret_ty) && esize(ret_ty) > 16
+  if sret {
+    const_p(esize(ret_ty))
+    call_lit("__alloc")
+    store_slot(nslot[e])
+    push_p()
+  }
+  if callee >= 0 {
+    gen_expr(callee)
+  } else {
+    li := find_local(noff[e], nnlen[e])
+    if li >= 0 {
+      load_slot(lslot[li])
+      load_slot2(lslot[li])
+    } else {
+      gi := find_global(noff[e], nnlen[e])
+      load_global(gi)
+      load_global2(gi)
+    }
+  }
+  push_p()
+  push_s()
+  regs := 1
+  if sret { regs += 1 }
+  a := first_arg
+  i := 0
+  for a >= 0 {
+    pt := sig_pty[sig_p0[si] + i]
+    gen_expr(a)
+    if is_agg_ty(pt) {
+      if esize(pt) <= 16 {
+        load_agg_pair(pt)
+        push_p()
+        push_s()
+        regs += 2
+      } else {
+        push_p()
+        const_p(esize(pt))
+        call_lit("__alloc")
+        copy_mem(esize(pt))
+        push_p()
+        regs += 1
+      }
+    } else {
+      push_p()
+      regs += 1
+      if is_fat_ty(pt) {
+        push_s()
+        regs += 1
+      }
+    }
+    i += 1
+    a = nnext[a]
+  }
+  j := regs - 1
+  for j >= 0 {
+    if !(sret && j == 0) { pop_reg(argreg(j)) }
+    j -= 1
+  }
+  if is_x86() { pop_reg("r10") }
+  else if is_arm64() { pop_reg("x16") }
+  else { pop_reg("t0") }
+  if sret { pop_reg(argreg(0)) }
+  spill_fregs()
+  if is_x86() { o("  call r10\n") }
+  else if is_arm64() { o("  blr x16\n") }
+  else { o("  jalr ra, 0(t0)\n") }
+  reload_fregs()
+  if is_agg_ty(ret_ty) {
+    if esize(ret_ty) <= 16 {
+      push_p()
+      push_s()
+      const_p(16)
+      call_lit("__alloc")
+      if is_x86() {
+        o("  mov rcx, [rsp+8]\n  mov [rax], rcx\n")
+        o("  mov rcx, [rsp]\n  mov [rax+8], rcx\n  add rsp, 16\n")
+      } else if is_arm64() {
+        o("  ldr x2, [sp, #16]\n  str x2, [x0]\n")
+        o("  ldr x2, [sp]\n  str x2, [x0, #8]\n  add sp, sp, #32\n")
+      } else {
+        o("  ld t1, 16(sp)\n  sd t1, 0(a0)\n")
+        o("  ld t1, 0(sp)\n  sd t1, 8(a0)\n  addi sp, sp, 32\n")
+      }
+    } else {
+      load_slot(nslot[e])
+    }
+  }
+}
 fn gen_expr(e:i64) !io {
   tag := ntag[e]
   if tag == ND_INT || tag == ND_CHAR || tag == ND_BOOL {
@@ -5723,16 +6815,50 @@ fn gen_expr(e:i64) !io {
       if is_agg_ty(lty[li]) { lea_slot(lslot[li]) }
       else {
         load_slot(lslot[li])
-        if is_slice_ty(lty[li]) { load_slot2(lslot[li]) }
+        if is_fat_ty(lty[li]) { load_slot2(lslot[li]) }
       }
+    } else if na[e] >= 0 && is_fn_ty(nty[e]) {
+      // top-level fn as a value: wrapper thunk, env = 0
+      lea_fn_label(na[e])
+      const_secondary(0)
     } else {
       gi := find_global(noff[e], nnlen[e])
       if is_agg_ty(gty[gi]) { lea_global(gi) }
       else {
         load_global(gi)
-        if is_slice_ty(gty[gi]) { load_global2(gi) }
+        if is_fat_ty(gty[gi]) { load_global2(gi) }
       }
     }
+    ret
+  }
+  if tag == ND_CLOSURE {
+    gen_closure(e)
+    ret
+  }
+  if tag == ND_ICALL {
+    if na[e] == 1 {
+      // enum variant construction
+      const_p(esize(nty[e]))
+      call_lit("__alloc")
+      store_slot(nslot[e])
+      if is_x86() {
+        o("  mov qword ptr [rax], "); on(mtag[ne[e]]); o("\n")
+      } else if is_arm64() {
+        const_reg("x2", mtag[ne[e]])
+        o("  str x2, [x0]\n")
+      } else {
+        o("  li t1, "); on(mtag[ne[e]]); o("\n  sd t1, 0(a0)\n")
+      }
+      gen_expr(nnext[nchild[e]])
+      push_p()
+      if is_fat_ty(mty[ne[e]]) { push_s() }
+      load_slot(nslot[e])
+      add_p(8)
+      rotate_store(mty[ne[e]])
+      load_slot(nslot[e])
+      ret
+    }
+    gen_indirect(nty[nchild[e]], nnext[nchild[e]], e, nchild[e])
     ret
   }
   if tag == ND_FIELD {
@@ -5771,7 +6897,7 @@ fn gen_expr(e:i64) !io {
     }
     gen_expr(nchild[e])
     push_p()
-    if is_slice_ty(mty[ne[e]]) { push_s() }
+    if is_fat_ty(mty[ne[e]]) { push_s() }
     load_slot(nslot[e])
     add_p(8)
     rotate_store(mty[ne[e]])
@@ -5787,7 +6913,7 @@ fn gen_expr(e:i64) !io {
       m := find_member(nty[e] - 200, fl_off[a], fl_len[a])
       gen_expr(a)
       push_p()
-      if is_slice_ty(mty[m]) { push_s() }
+      if is_fat_ty(mty[m]) { push_s() }
       load_slot(nslot[e])
       add_p(moff[m])
       rotate_store(mty[m])
@@ -5846,7 +6972,7 @@ fn gen_expr(e:i64) !io {
     ret
   }
   if tag == ND_ARRAY {
-    et := nty[e] - 100
+    et := elem_ty(nty[e])
     n := arg_count(e)
     const_p(n * esize(et))
     call_lit("__alloc")
@@ -5855,17 +6981,17 @@ fn gen_expr(e:i64) !io {
     a := nchild[e]
     for a >= 0 {
       gen_expr(a)
-      if is_agg_ty(et) || is_slice_ty(et) {
+      if is_agg_ty(et) || is_fat_ty(et) {
         push_p()
-        if is_slice_ty(et) { push_s() }
+        if is_fat_ty(et) { push_s() }
         if is_x86() {
-          if is_slice_ty(et) { o("  mov rax, [rsp+16]\n") }
+          if is_fat_ty(et) { o("  mov rax, [rsp+16]\n") }
           else { o("  mov rax, [rsp+8]\n") }
         } else if is_arm64() {
-          if is_slice_ty(et) { o("  ldr x0, [sp, #32]\n") }
+          if is_fat_ty(et) { o("  ldr x0, [sp, #32]\n") }
           else { o("  ldr x0, [sp, #16]\n") }
         } else {
-          if is_slice_ty(et) { o("  ld a0, 32(sp)\n") }
+          if is_fat_ty(et) { o("  ld a0, 32(sp)\n") }
           else { o("  ld a0, 16(sp)\n") }
         }
         add_p(i * esize(et))
@@ -5921,7 +7047,7 @@ fn gen_expr(e:i64) !io {
     et := nty[e]
     li := 0 - 1
     if ntag[base] == ND_VAR { li = find_local(noff[base], nnlen[base]) }
-    if opt && li >= 0 && !is_agg_ty(et) && !is_slice_ty(et) {
+    if opt && li >= 0 && !is_agg_ty(et) && !is_fat_ty(et) {
       gen_expr(idx)
       if is_arm64() { o("  mov x2, x0\n") }
       if !proven_bounds(base, idx) {
@@ -6247,7 +7373,7 @@ fn gen_call_args(e:i64) !io {
     } else {
       push_p()
       regs += 1
-      if is_slice_ty(pt) {
+      if is_fat_ty(pt) {
         push_s()
         regs += 1
       }
@@ -6451,6 +7577,10 @@ fn gen_math1(e:i64) !io {
 fn gen_call(e:i64) !io {
   off := noff[e]
   n := nnlen[e]
+  if na[e] == 0 - 4 {
+    gen_indirect(nd[e], nchild[e], e, 0 - 1)
+    ret
+  }
   if src_eq(off, n, "f64") {
     gen_expr(arg_at(e, 0))
     if nty[arg_at(e, 0)] != TY_F64 {
@@ -6499,7 +7629,7 @@ fn gen_call(e:i64) !io {
     ret
   }
   if src_eq(off, n, "sub") {
-    et := nty[e] - 100
+    et := elem_ty(nty[e])
     gen_expr(arg_at(e, 0))
     push_p()
     push_s()
@@ -6629,7 +7759,7 @@ fn gen_call(e:i64) !io {
     }
     gen_expr(arg_at(e, 0))
     push_p()
-    if is_slice_ty(nd[e]) { push_s() }
+    if is_fat_ty(nd[e]) { push_s() }
     load_slot(nslot[e])
     add_p(8)
     rotate_store(nd[e])
@@ -6692,7 +7822,7 @@ fn gen_call(e:i64) !io {
     call_lit("__writefile")
     ret
   }
-  if math1_arity(off, n) > 0 && na[e] < 0 {
+  if math1_arity(off, n) > 0 && na[e] == 0 - 1 {
     gen_math1(e)
     ret
   }
@@ -7205,6 +8335,10 @@ fn gen_fn(f:i64) !io {
   if regs > max_argregs() {
     die(fline[f], "too many argument registers for this target")
   }
+  for i in 0..fncap[f] {
+    ci := fcap0[f] + i
+    cap_slot[ci] = slot_for(cap_ty[ci])
+  }
   layout_block(fbody[f])
   for i in 0..nused_regs { save_slots[i] = alloc_slot(8) }
   for i in 0..nused_fregs { fsave_slots[i] = alloc_slot(8) }
@@ -7222,7 +8356,7 @@ fn gen_fn(f:i64) !io {
     p := fparam0[f] + i
     spill_reg(pslot[p], argreg(reg_i))
     reg_i += 1
-    if is_slice_ty(pty[p]) ||
+    if is_fat_ty(pty[p]) ||
        (is_agg_ty(pty[p]) && esize(pty[p]) <= 16) {
       spill_reg(pslot[p] + 8, argreg(reg_i))
       reg_i += 1
@@ -7239,12 +8373,31 @@ fn gen_fn(f:i64) !io {
       copy_mem(esize(pty[p]))
     }
   }
+  // materialise captures from the hidden env pointer
+  for i in 0..fncap[f] {
+    ci := fcap0[f] + i
+    load_slot(pslot[fparam0[f]])
+    add_p(moff[tmem0[fenvty[f]] + i])
+    load_at(cap_ty[ci])
+    if is_agg_ty(cap_ty[ci]) {
+      push_p()
+      lea_slot(cap_slot[ci])
+      copy_mem(esize(cap_ty[ci]))
+    } else {
+      store_slot(cap_slot[ci])
+      if is_fat_ty(cap_ty[ci]) { store_slot2(cap_slot[ci]) }
+    }
+  }
   ltop = 0
   scope_depth = 0
   push_scope()
   for i in 0..fnparams[f] {
     p := fparam0[f] + i
     push_local(pname_off[p], pname_len[p], pty[p], pslot[p])
+  }
+  for i in 0..fncap[f] {
+    ci := fcap0[f] + i
+    push_local(cap_off[ci], cap_len[ci], cap_ty[ci], cap_slot[ci])
   }
   ret_label = new_label()
   gen_block(fbody[f])
@@ -7278,7 +8431,7 @@ fn gen_init_globals() !io {
       copy_mem(esize(gty[g]))
     } else {
       store_global(g)
-      if is_slice_ty(gty[g]) { store_global2(g) }
+      if is_fat_ty(gty[g]) { store_global2(g) }
     }
   }
   pop_scope()
@@ -7904,7 +9057,7 @@ fn w_sig_words(f:i64, at:i64) -> i64 {
   n := at
   for i in 0..fnparams[f] {
     pt := pty[fparam0[f] + i]
-    if is_slice_ty(pt) {
+    if is_fat_ty(pt) {
       w_sig_tmp[n] = 0x7e
       w_sig_tmp[n + 1] = 0x7e
       n += 2
@@ -8008,7 +9161,7 @@ fn w_index_functions() !io {
       np := w_sig_words(f, at)
       nr := 0
       if !is_agg_ty(fret[f]) {
-        if is_slice_ty(fret[f]) {
+        if is_fat_ty(fret[f]) {
           w_sig_tmp[np] = 0x7e
           w_sig_tmp[np + 1] = 0x7e
           nr = 2
@@ -8059,6 +9212,70 @@ fn w_index_functions() !io {
     for j in 0..np { w_sig_tmp[j] = 0x7e }
     for j in 0..nr { w_sig_tmp[np + j] = 0x7e }
     w_sig_store(idx, np, nr)
+  }
+  // indirect signatures for fn values, in signature-table
+  // (intern) order, after imports+defined in the type
+  // section dedup: (sret?, env, args...) -> results
+  total := w_nimports + w_ndefined
+  for si in 0..nsigs {
+    at := 0
+    if is_agg_ty(sig_ret[si]) {
+      w_sig_tmp[at] = 0x7e
+      at += 1
+    }
+    w_sig_tmp[at] = 0x7e
+    at += 1
+    for i in 0..sig_np[si] {
+      pt := sig_pty[sig_p0[si] + i]
+      if is_fat_ty(pt) {
+        w_sig_tmp[at] = 0x7e
+        w_sig_tmp[at + 1] = 0x7e
+        at += 2
+      } else {
+        w_sig_tmp[at] = w_vt(pt)
+        at += 1
+      }
+    }
+    nr := 0
+    if is_agg_ty(sig_ret[si]) {
+      nr = 0
+    } else if is_fat_ty(sig_ret[si]) {
+      w_sig_tmp[at] = 0x7e
+      w_sig_tmp[at + 1] = 0x7e
+      nr = 2
+    } else if sig_ret[si] != TY_VOID {
+      w_sig_tmp[at] = w_vt(sig_ret[si])
+      nr = 1
+    }
+    w_sig_store(total + si, at, nr)
+  }
+  w_dedupe_types()
+}
+fn w_dedupe_types() {
+  w_ntypes2 = 0
+  total := w_nimports + w_ndefined
+  for i in 0..total + nsigs {
+    found := 0 - 1
+    for t in 0..w_ntypes2 {
+      if w_type_len[t] == w_sig_len[i] {
+        same := true
+        for j in 0..w_sig_len[i] {
+          if w_sigpool[w_type_off[t] + j] !=
+             w_sigpool[w_sig_off[i] + j] {
+            same = false
+          }
+        }
+        if same { found = t }
+      }
+    }
+    if found < 0 {
+      found = w_ntypes2
+      w_type_off[found] = w_sig_off[i]
+      w_type_len[found] = w_sig_len[i]
+      w_ntypes2 += 1
+    }
+    if i < total { w_func_type[i] = found }
+    else { w_indirect_ty[i - total] = found }
   }
 }
 fn w_layout() {
@@ -8241,7 +9458,7 @@ fn w_scratch_f() -> i64 !io {
 fn w_release_f(n:i64) { w_scratch_f_n -= n }
 fn w_alloc_local(ty:i64) -> i64 {
   i := w_local_base + w_ndecl_locals
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     w_decl_locals[w_ndecl_locals] = 0x7e
     w_decl_locals[w_ndecl_locals + 1] = 0x7e
     w_ndecl_locals += 2
@@ -8264,7 +9481,7 @@ fn w_load_at(ty:i64, off:i64) !io {
     if off != 0 { w_const_i64(off); w_e(0x7c) }
     ret
   }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     a := w_scratch_i()
     w_set_local(a)
     w_get_local(a)
@@ -8302,7 +9519,7 @@ fn w_store_at_addr(addr:i64, ty:i64) !io {
     w_release_i(1)
     ret
   }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     ln := w_scratch_i()
     pt := w_scratch_i()
     w_set_local(ln); w_set_local(pt)
@@ -8339,7 +9556,7 @@ fn w_store_local_value(idx:i64, ty:i64) !io {
     w_release_i(1)
     ret
   }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     w_set_local(idx + 1)
     w_set_local(idx)
     ret
@@ -8347,7 +9564,7 @@ fn w_store_local_value(idx:i64, ty:i64) !io {
   w_set_local(idx)
 }
 fn w_load_local_value(idx:i64, ty:i64) {
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     w_get_local(idx)
     w_get_local(idx + 1)
   } else {
@@ -8365,7 +9582,7 @@ fn w_store_global_value(g:i64, ty:i64) !io {
     w_release_i(2)
     ret
   }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     ln := w_scratch_i()
     pt := w_scratch_i()
     w_set_local(ln); w_set_local(pt)
@@ -8396,7 +9613,7 @@ fn w_store_global_value(g:i64, ty:i64) !io {
 fn w_load_global_value(g:i64, ty:i64) {
   addr := w_global_addr[g]
   if is_agg_ty(ty) { w_const_i64(addr); ret }
-  if is_slice_ty(ty) {
+  if is_fat_ty(ty) {
     w_const_i32(addr); w_e(0x29); w_memarg(3, 0)
     w_const_i32(addr + 8); w_e(0x29); w_memarg(3, 0)
     ret
@@ -8475,12 +9692,14 @@ fn w_block(blk:i64) !io {
 fn w_drop_value(ty:i64) {
   if ty == TY_VOID { ret }
   w_drop()
-  if is_slice_ty(ty) { w_drop() }
+  if is_fat_ty(ty) { w_drop() }
 }
 fn w_compound_op(op:i64) -> i64 {
   if op == TK_PLUSEQ { ret sym('+') }
   if op == TK_MINUSEQ { ret sym('-') }
   if op == TK_MULEQ { ret sym('*') }
+  if op == TK_DIVEQ { ret sym('/') }
+  if op == TK_MODEQ { ret sym('%') }
   if op == TK_ANDEQ { ret sym('&') }
   if op == TK_OREQ { ret sym('|') }
   if op == TK_XOREQ { ret sym('^') }
@@ -8675,7 +9894,7 @@ fn w_stmt(st:i64) !io {
   }
   if tag == ND_FORSLICE {
     xs := nchild[st]
-    et := nty[xs] - 100
+    et := elem_ty(nty[xs])
     pt := w_alloc_local(TY_I64)
     ln := w_alloc_local(TY_I64)
     ix := w_alloc_local(TY_I64)
@@ -8740,7 +9959,7 @@ fn w_field_addr(e:i64) !io {
 }
 fn w_index_addr(e:i64) !io {
   base := nchild[e]
-  et := nty[base] - 100
+  et := elem_ty(nty[base])
   pt := w_scratch_i()
   ln := w_scratch_i()
   ix := w_scratch_i()
@@ -8876,6 +10095,80 @@ fn w_parse_int_text(off:i64, n:i64) -> i64 {
   }
   ret v
 }
+
+fn w_indirect(sig:i64, first_arg:i64, callee:i64,
+              e:i64) !io {
+  si := sig - 10000
+  code := w_scratch_i()
+  env := w_scratch_i()
+  if callee >= 0 {
+    w_expr(callee, sig)
+  } else {
+    li := find_local(noff[e], nnlen[e])
+    if li >= 0 {
+      w_load_local_value(lslot[li], lty[li])
+    } else {
+      gi := find_global(noff[e], nnlen[e])
+      w_load_global_value(gi, gty[gi])
+    }
+  }
+  w_set_local(env); w_set_local(code)
+  sret_off := 0 - 1
+  if is_agg_ty(sig_ret[si]) {
+    sret_off = w_shadow_alloc(esize(sig_ret[si]))
+    w_push_temp(sret_off)
+  }
+  w_get_local(env)
+  a := first_arg
+  for i in 0..sig_np[si] {
+    pt := sig_pty[sig_p0[si] + i]
+    w_expr(a, pt)
+    if is_agg_ty(pt) {
+      src := w_scratch_i()
+      w_set_local(src)
+      off2 := w_shadow_alloc(esize(pt))
+      a2 := w_scratch_i()
+      w_push_temp(off2); w_set_local(a2)
+      w_copy_mem(a2, src, esize(pt))
+      w_release_i(2)
+      w_push_temp(off2)
+    }
+    a = nnext[a]
+  }
+  w_get_local(code); w_wrap_i32()
+  w_e(0x11)
+  w_eu(w_indirect_ty[si])
+  w_eu(0)
+  w_release_i(2)
+  if sret_off >= 0 { w_push_temp(sret_off) }
+}
+fn w_closure(e:i64) !io {
+  f := nc[e]
+  if fncap[f] == 0 {
+    w_const_i64(w_fn_idx[f])
+    w_const_i64(0)
+    ret
+  }
+  env := w_scratch_i()
+  w_const_i64(esize(200 + fenvty[f]))
+  w_call_idx(w_helper_idx[0])
+  w_set_local(env)
+  for i in 0..fncap[f] {
+    ci := fcap0[f] + i
+    addr := w_scratch_i()
+    w_get_local(env)
+    mo := moff[tmem0[fenvty[f]] + i]
+    if mo != 0 { w_const_i64(mo); w_e(0x7c) }
+    w_set_local(addr)
+    li := find_local(cap_off[ci], cap_len[ci])
+    w_load_local_value(lslot[li], cap_ty[ci])
+    w_store_at_addr(addr, cap_ty[ci])
+    w_release_i(1)
+  }
+  w_const_i64(w_fn_idx[f])
+  w_get_local(env)
+  w_release_i(1)
+}
 fn w_expr(e:i64, want:i64) !io {
   tag := ntag[e]
   if tag == ND_INT {
@@ -8912,14 +10205,39 @@ fn w_expr(e:i64, want:i64) !io {
     li := find_local(noff[e], nnlen[e])
     if li >= 0 {
       w_load_local_value(lslot[li], lty[li])
+    } else if na[e] >= 0 && is_fn_ty(nty[e]) {
+      w_const_i64(w_fn_idx[na[e]])
+      w_const_i64(0)
     } else {
       gi := find_global(noff[e], nnlen[e])
       w_load_global_value(gi, gty[gi])
     }
     ret
   }
+  if tag == ND_CLOSURE {
+    w_closure(e)
+    ret
+  }
+  if tag == ND_ICALL {
+    if na[e] == 1 {
+      ti := nty[e] - 200
+      pty := mty[ne[e]]
+      off := w_shadow_alloc(tsize[ti])
+      w_zero_temp(off, tsize[ti])
+      w_store_temp_const(off, 0, mtag[ne[e]])
+      addr := w_scratch_i()
+      w_push_temp(off + 8); w_set_local(addr)
+      w_expr(nnext[nchild[e]], pty)
+      w_store_at_addr(addr, pty)
+      w_release_i(1)
+      w_push_temp(off)
+      ret
+    }
+    w_indirect(nty[nchild[e]], nnext[nchild[e]], nchild[e], e)
+    ret
+  }
   if tag == ND_ARRAY {
-    et := nty[e] - 100
+    et := elem_ty(nty[e])
     n := arg_count(e)
     pt := w_scratch_i()
     w_const_i64(n * esize(et))
@@ -9090,6 +10408,10 @@ fn w_expr(e:i64, want:i64) !io {
 fn w_call_expr(e:i64, want:i64) !io {
   off := noff[e]
   n := nnlen[e]
+  if na[e] == 0 - 4 {
+    w_indirect(nd[e], nchild[e], 0 - 1, e)
+    ret
+  }
   if src_eq(off, n, "ok") || src_eq(off, n, "err") {
     want_ty := nty[e]
     pty := nd[e]
@@ -9141,12 +10463,12 @@ fn w_call_expr(e:i64, want:i64) !io {
     else if ntag[a] == ND_INDEX { w_index_addr(a) }
     else {
       w_expr(a, 0 - 1)
-      if is_slice_ty(nty[a]) { w_drop() }
+      if is_fat_ty(nty[a]) { w_drop() }
     }
     ret
   }
   if src_eq(off, n, "sub") {
-    et := nty[arg_at(e, 0)] - 100
+    et := elem_ty(nty[arg_at(e, 0)])
     pt := w_scratch_i()
     ln := w_scratch_i()
     lo := w_scratch_i()
@@ -9300,7 +10622,7 @@ fn w_call_expr(e:i64, want:i64) !io {
     w_release_i(1)
     ret
   }
-  if math1_arity(off, n) > 0 && na[e] < 0 {
+  if math1_arity(off, n) > 0 && na[e] == 0 - 1 {
     a := nchild[e]
     for a >= 0 { w_expr(a, TY_F64); a = nnext[a] }
     c := math1_code(off, n)
@@ -9365,17 +10687,37 @@ fn w_gen_fn(defpos:i64, f:i64) !io {
   nparams := 0
   if is_agg_ty(fret[f]) { nparams = 1 }
   for i in 0..fnparams[f] {
-    if is_slice_ty(pty[fparam0[f] + i]) { nparams += 2 }
+    if is_fat_ty(pty[fparam0[f] + i]) { nparams += 2 }
     else { nparams += 1 }
   }
   w_begin_fn(defpos, nparams, fret[f])
   idx := 0
   if is_agg_ty(fret[f]) { idx = 1 }
+  env_idx := idx
   for i in 0..fnparams[f] {
     p := fparam0[f] + i
     push_local(pname_off[p], pname_len[p], pty[p], idx)
-    if is_slice_ty(pty[p]) { idx += 2 }
+    if is_fat_ty(pty[p]) { idx += 2 }
     else { idx += 1 }
+  }
+  for i in 0..fncap[f] {
+    ci := fcap0[f] + i
+    cidx := w_alloc_local(cap_ty[ci])
+    if is_agg_ty(cap_ty[ci]) {
+      off := w_shadow_alloc(esize(cap_ty[ci]))
+      w_get_local(env_idx)
+      w_load_at(cap_ty[ci], moff[tmem0[fenvty[f]] + i])
+      src := w_scratch_i()
+      w_set_local(src)
+      w_push_temp(off); w_set_local(cidx)
+      w_copy_mem(cidx, src, esize(cap_ty[ci]))
+      w_release_i(1)
+    } else {
+      w_get_local(env_idx)
+      w_load_at(cap_ty[ci], moff[tmem0[fenvty[f]] + i])
+      w_store_local_value(cidx, cap_ty[ci])
+    }
+    push_local(cap_off[ci], cap_len[ci], cap_ty[ci], cidx)
   }
   w_block(fbody[f])
   w_finish_fn()
@@ -9383,7 +10725,7 @@ fn w_gen_fn(defpos:i64, f:i64) !io {
 fn w_gen_export(defpos:i64, f:i64) !io {
   nparams := 0
   for i in 0..fnparams[f] {
-    if is_slice_ty(pty[fparam0[f] + i]) { nparams += 2 }
+    if is_fat_ty(pty[fparam0[f] + i]) { nparams += 2 }
     else { nparams += 1 }
   }
   w_manual(defpos, nparams)
@@ -9391,7 +10733,7 @@ fn w_gen_export(defpos:i64, f:i64) !io {
   idx := 0
   for i in 0..fnparams[f] {
     pt := pty[fparam0[f] + i]
-    if is_slice_ty(pt) {
+    if is_fat_ty(pt) {
       w_get_local(idx); w_get_local(idx + 1)
       idx += 2
     } else {
@@ -9632,6 +10974,7 @@ w_type_off := alloc(i64, 0)
 w_type_len := alloc(i64, 0)
 w_ntypes2 := 0
 w_func_type := alloc(i64, 0)
+w_indirect_ty := alloc(i64, 0)
 fn w_out_uleb(n:i64) {
   for true {
     byte := n & 127
@@ -9647,31 +10990,7 @@ fn w_out_section(id:i64) {
   o(sub(b, 0, w_blen[2]))
 }
 fn w_assemble() !io {
-  // dedupe signatures in function-index order
-  w_ntypes2 = 0
   total := w_nimports + w_ndefined
-  for i in 0..total {
-    found := 0 - 1
-    for t in 0..w_ntypes2 {
-      if w_type_len[t] == w_sig_len[i] {
-        same := true
-        for j in 0..w_sig_len[i] {
-          if w_sigpool[w_type_off[t] + j] !=
-             w_sigpool[w_sig_off[i] + j] {
-            same = false
-          }
-        }
-        if same { found = t }
-      }
-    }
-    if found < 0 {
-      found = w_ntypes2
-      w_type_off[found] = w_sig_off[i]
-      w_type_len[found] = w_sig_len[i]
-      w_ntypes2 += 1
-    }
-    w_func_type[i] = found
-  }
   out_len = 0
   oc(0); o("asm"); oc(1); oc(0); oc(0); oc(0)
   // type section
@@ -9713,6 +11032,14 @@ fn w_assemble() !io {
     w_buleb(2, w_func_type[w_nimports + pos])
   }
   w_out_section(3)
+  if nsigs > 0 {
+    // one funcref table; elem segment puts function i at
+    // index i, so a fn value's code word is its wasm index
+    w_blen[2] = 0
+    w_buleb(2, 1)
+    w_bb(2, 0x70); w_bb(2, 0); w_buleb(2, total)
+    w_out_section(4)
+  }
   // memory section
   w_blen[2] = 0
   w_buleb(2, 1)
@@ -9752,6 +11079,14 @@ fn w_assemble() !io {
     w_bname(2, "_start"); w_bb(2, 0); w_buleb(2, w_start_idx)
   }
   w_out_section(7)
+  if nsigs > 0 {
+    w_blen[2] = 0
+    w_buleb(2, 1)
+    w_bb(2, 0); w_bb(2, 0x41); w_bsleb(2, 0); w_bb(2, 0x0b)
+    w_buleb(2, total)
+    for i in 0..total { w_buleb(2, i) }
+    w_out_section(9)
+  }
   // code section
   w_blen[2] = 0
   w_buleb(2, w_ndefined)
@@ -9892,6 +11227,7 @@ fn w_alloc_globals() {
   w_type_off = alloc(i64, 4096)
   w_type_len = alloc(i64, 4096)
   w_func_type = alloc(i64, 4096)
+  w_indirect_ty = alloc(i64, 1024)
 }
 fn gen_wasm_program() !io {
   w_alloc_globals()

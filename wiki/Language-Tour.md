@@ -46,6 +46,16 @@ without `ret` is a compile error. Recursion is allowed; a call in
 `ret` position is a tail call in optimised builds. `main` takes
 no arguments and may return `void`/`i64`/`i32` as the exit code.
 
+Functions are values too: `cb: fn(i64) -> i64`,
+`on_click: fn(i64) !io`. Pass a top-level fn by name
+(`apply(xs, twice)`), or an inline closure
+`fn(x: i64) -> i64 { ret x + k }` capturing `k` by value into
+an arena env (captures read-only; shared mutable state via a
+captured slice or global). Where the fn type is known,
+`fn(x) { ret x * x }` shorthand takes its types from context.
+Effects are strictly invariant — a pure fn value never fits an
+`!io` slot or vice versa. See `examples/closures.tok`.
+
 ## Control flow: one loop
 
 ```tok
@@ -112,6 +122,7 @@ struct to C as a real pointer. See `examples/structs.tok`.
 Raw pointers and named arenas,
 nested slices, and named arenas are specified but not
 implemented. Modules (`use`), error values (`!T`, `?`) and
-floats (`f64`) have landed — see `examples/modules/`,
-`examples/errors.tok`, `examples/floats.tok`. See [[FAQ]] and
+floats (`f64`) and closures/fn values have landed — see
+`examples/modules/`, `examples/errors.tok`,
+`examples/floats.tok`, `examples/closures.tok`. See [[FAQ]] and
 [[Reference]].

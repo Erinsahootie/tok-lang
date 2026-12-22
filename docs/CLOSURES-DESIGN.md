@@ -1,7 +1,12 @@
-# Closures / fn values — design (queued, #1 after #5 speed)
+# Closures / fn values — design (built, local, unpushed)
 
 Source: Gemini design relayed by Erin 2026-12-21 ("this is for #1 later from gemini").
-Status: not built. Build after AVX2 + arm64 tokc.tok (#5).
+Status: **built 2026-12-21** in both compilers (`tokc.py` +
+`tokc.tok`), bootstrap fixpoint byte-identical, local only —
+push awaits Erin's word. SPEC §6.3 is the normative text;
+`examples/closures.tok` is the adoption proof (tok-ui-style
+click handler with captured slice state + tok-js-style
+callback), run native + wasm + riscv64-linux in the suites.
 
 ## Gemini design (verbatim substance)
 
@@ -20,3 +25,46 @@ Status: not built. Build after AVX2 + arm64 tokc.tok (#5).
 - Recursion: named inline closure referencing itself — v1 reject or env self-slot?
 - Optimiser: devirtualise known fn value (direct call) when provable; vectoriser untouched.
 - tok-js/tok-ui adoption proof after landing.
+
+## Decisions as built
+
+- **Context-typed shorthand: in v1.** Where an expected fn
+  type is known (argument, assignment, return, struct field,
+  enum/`!T` payload, array element after the first, match arm
+  after an earlier arm), `fn(x) { ret x * x }` takes
+  parameter/return/effect from the context. Explicit signature
+  disagreeing with context = invariant-type error. No context
+  + untyped parameter = clear compile error; omitted
+  return/effect default to void/pure.
+- **Fn equality: rejected.** `==`/`!=` and every other
+  operator, `match`, `print`, indexing, `len`, `sub`, for-in
+  on a fn value are compile errors; compare a tag/handle.
+- **Self-recursion: rejected in v1** with a clear error
+  (top-level fn, or pass the fn value to itself). Assigning a
+  closure to an existing variable captures its previous value.
+- **Captures read-only**, including redeclaring a captured
+  name inside its closure (decl/loop var/match binding).
+  Globals are never captured — read/written directly.
+- **Effects strictly invariant** both directions; closure
+  body effect is its own.
+- **Extern/export ban** includes nested fn types; error
+  names the handle pattern. Extern fns and builtins cannot
+  be fn values; wrap in a Tok fn.
+- **Register budget** counts the hidden env register (first
+  argument word, after sret); clear error before optimisation
+  in both modes.
+- **Optimiser**: devirtualisation deferred (known fn value
+  still goes through wrapper + indirect call), indirect tail
+  calls deferred, vectoriser untouched; opt/no-opt agree.
+  Indirect call cost measured in the sandbox: 200M calls
+  0.49 s indirect vs 0.54 s direct non-inlined (0.13 s
+  inlined) — indirect is in direct-call territory.
+- **Wasm**: code word = function index, one funcref table +
+  elem segment (function i at index i), `call_indirect`
+  signature `(sret?, env, args...)`; indirect signatures in
+  intern order in both compilers so modules stay
+  byte-identical.
+- **Owed proofs**: arm64/Windows/macOS execution (cross-built
+  + linked only, platform suite), bare-metal risky run
+  (rv64-emu missing in the sandbox; riscv64-linux run under
+  the bundled emulator instead), on-box run on Joel's box.

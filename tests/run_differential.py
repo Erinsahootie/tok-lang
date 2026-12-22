@@ -227,6 +227,29 @@ corpus += [
      " print(a[0]); print(\"\\n\") }"),
 ]
 
+corpus += [
+    ("closure-capture",
+     "fn main() !io { k := 10;"
+     " f := fn(x:i64) -> i64 { ret x + k }; k = 99;"
+     ' print(f(5)); print("\\n") }'),
+    ("closure-callbacks",
+     "fn twice(x:i64) -> i64 { ret x * 2 }"
+     " fn apply(xs:[]i64, cb: fn(i64) -> i64) -> i64 {"
+     "  t := 0; for x in xs { t += cb(x) } ret t }"
+     ' fn main() !io { print(apply([1,2,3], twice)); print(" ");'
+     ' print(apply([1,2,3], fn(x) { ret x * x }));'
+     ' print("\\n") }'),
+    ("closure-handler-slice",
+     "struct Button { on_click: fn(i64) !io }"
+     " fn make_adder(k:i64) -> fn(i64) -> i64 {"
+     "  ret fn(x:i64) -> i64 { ret x + k } }"
+     " fn main() !io { state := alloc(i64, 1);"
+     "  btn := Button{on_click: fn(n:i64) !io {"
+     "   state[0] += n; print(state[0]); print(\" \") }};"
+     "  btn.on_click(5); hs := [make_adder(3), make_adder(100)];"
+     '  print(hs[1](1)); print("\\n") }'),
+]
+
 for idx, (name, src) in enumerate(corpus):
     try:
         o = run_src(src, "x86_64", True, f"d{idx}o")

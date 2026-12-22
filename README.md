@@ -249,7 +249,11 @@ fn main() !io {
 
 - Types: `i64 i32 u8 bool []T` (slice = pointer + length, always),
   plus structs/enums with exhaustive `match` (C layout, value
-  copies — `examples/structs.tok`).
+  copies — `examples/structs.tok`) and fn values
+  (`cb: fn(i64) -> i64`, `on_click: fn(i64) !io`): closures are
+  fat pointers (code + env) like slices, capture by value into
+  an arena env, captures read-only, effects strictly invariant
+  (`examples/closures.tok`, SPEC §6.3).
   No implicit conversions — write `u8(x)`.
 - One loop: `for i in 0..n`, `for x in xs`, `for cond`. No `++`.
 - Overflow wraps (defined); bounds and divide-by-zero trap with a
@@ -271,7 +275,7 @@ fn main() !io {
 
 Examples in `examples/`: `hello`, `fib` (recursion + slices),
 `fizzbuzz`, `primes`, `strings` (arena + mutation), `structs`
-(structs/enums/match), `bench`
+(structs/enums/match), `closures` (handlers + callbacks), `bench`
 (the optimisation benchmark). All run identically on the two
 proven targets (RISC-V in risky, x86-64 Linux); Windows/macOS
 x86-64 smoke-ran in the v0.2.0 release CI, and arm64 macOS is
@@ -386,7 +390,7 @@ across the board.
 ## Honest limits
 
 The implemented subset is integer/bool/f64/slice/struct/enum/
-error-value (`!T`, `ok`/`err`, `?`), multi-file via leading
+error-value (`!T`, `ok`/`err`, `?`)/closure, multi-file via leading
 `use "file.tok"` lines (one namespace, include-once, cycles are
 errors), one global arena (mark/reset reclaim, no per-object
 free), at most 8 (RISC-V) / 6 (x86-64) argument registers, no
@@ -396,7 +400,8 @@ Bitwise/shift operators (`& | ^ ~ << >>`, compound forms too)
 have landed: i64-only, Rust-like precedence, arithmetic `>>`,
 shift count masked `& 63`. `extern fn` C interop (including f64
 arguments/returns per platform ABI), structs/enums/`match`,
-modules, error values and floats have landed, in both
+modules, error values, floats and closures/fn values have
+landed, in both
 compilers, with the bootstrap fixpoint intact. The self-hosted
 compiler is assembly-only (no `--exe`/`--elf`) and now does
 inlining, register allocation and peephole cleanup toward

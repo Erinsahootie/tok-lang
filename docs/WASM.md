@@ -166,7 +166,16 @@ vs tok-wasm interpreter fallback).
 - Aggregate temporaries are shadow-stack, not arena
   (above); `addr()` of one is frame-scoped.
 - Single-threaded, one instance's globals/arena are its
-  own; no GC/closures exist in Tok to map.
+  own; no GC exists in Tok to map.
+- Closures/fn values: code word = wasm function index, env
+  word = arena env pointer (0 if non-capturing). One funcref
+  table + element segment put function *i* at table index
+  *i* (imports included); indirect calls are `call_indirect`
+  (type `(sret?, env, args...)`, table 0). Indirect
+  signatures are emitted in intern order (parsed fn types,
+  nested before outer, then closure/wrapper signatures in
+  checking order) identically by both compilers, so modules
+  stay byte-identical.
 
 ## Proof (sandbox, 2026-12-18/19)
 

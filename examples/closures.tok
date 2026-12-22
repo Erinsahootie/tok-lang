@@ -1,0 +1,50 @@
+// Closures / fn values: a fn value is a fat pointer
+// (code, env) like a slice. Captures are copied by value
+// into an arena env struct and are read-only inside;
+// shared mutable state goes through a captured slice.
+
+struct Button {
+  label: []u8,
+  on_click: fn(i64) !io
+}
+
+// tok-js style: a callback parameter, shorthand closure at
+// the call site (parameter/return/effect from the fn type)
+fn map(xs: []i64, cb: fn(i64) -> i64) -> []i64 {
+  out := alloc(i64, len(xs))
+  for i in 0..len(xs) { out[i] = cb(xs[i]) }
+  ret out
+}
+
+fn twice(x: i64) -> i64 { ret x * 2 }
+
+fn make_adder(k: i64) -> fn(i64) -> i64 {
+  ret fn(x: i64) -> i64 { ret x + k }
+}
+
+fn main() !io {
+  // tok-ui style: click handler capturing slice state
+  clicks := alloc(i64, 1)
+  btn := Button{label: "go", on_click: fn(n: i64) !io {
+    clicks[0] += n
+    print("clicks=")
+    print(clicks[0])
+    print("\n")
+  }}
+  btn.on_click(1)
+  btn.on_click(2)
+
+  ys := map([1, 2, 3, 4], fn(x) { ret x * x })
+  print(ys[3])
+  print(" ")
+  zs := map([1, 2, 3], twice)
+  print(zs[2])
+  print("\n")
+
+  handlers := [make_adder(3), make_adder(100),
+               fn(x: i64) -> i64 { ret x * 10 }]
+  total := 0
+  for h in handlers { total += h(1) }
+  print(total)
+  print("\n")
+}

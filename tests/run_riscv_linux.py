@@ -86,6 +86,7 @@ EXPECTED = {
     "fib": None, "fizzbuzz": None, "primes": None,
     "strings": None, "structs": "home 7 21\n",
     "floats": None, "errors": None,
+    "closures": "clicks=1\nclicks=3\n16 6\n115\n",
 }
 for name in EXPECTED:
     src = os.path.join(ROOT, "examples", name + ".tok")

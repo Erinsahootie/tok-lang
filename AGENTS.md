@@ -41,7 +41,7 @@ unsupported there.
 Read `book/Tok-for-AI.md` (or call the `tok_reference` MCP tool
 from tok-tools). Generate only the implemented subset. DO NOT
 EMIT: `ptr T`,
-nested slices, closures, `++`,
+nested slices, `++`,
 ternary, format strings, implicit conversions. Workarounds are in
 the book §13 (arena buffers for strings). Bitwise/shift
 (`& | ^ ~ << >>` plus `&= |= ^= <<= >>=`) are i64-only,
@@ -70,6 +70,16 @@ to reclaim scratch in loops/long-running programs; `print(x)` no
 format string; globals are top-level `name := expr`;
 `extern fn` for C interop (scalar/void return, slices cross as
 ptr+len, pointers are `i64` via `addr()`, no aggregate by value).
+Closures/fn values: `cb: fn(i64) -> i64`, `on_click: fn(i64) !io`,
+fat pointer (code, env) 16B/2 regs like slices, inline
+`fn(x:i64) -> i64 { ret x + k }` captures by value into an arena
+env (read-only captures; shared mutable via captured slice/global;
+non-capturing env=0, zero alloc), top-level fn by name via wrapper
+thunk, context-typed shorthand `fn(x) { ... }` where a fn type is
+expected, effects strictly invariant (no widening either way),
+no fn equality, no self-recursive closure in v1, fn values banned
+in extern/export signatures (i64 handle + dispatch fn instead);
+see SPEC §6.3, examples/closures.tok.
 Math builtins (pure, f64 only, names shadowable by a user
 fn/extern): stage-1 `sqrt fabs floor ceil round trunc fmin fmax`
 hardware everywhere (round half-to-even, fmin/fmax NaN-propagating,
