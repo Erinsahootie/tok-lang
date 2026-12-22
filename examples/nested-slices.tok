@@ -1,0 +1,39 @@
+// Nested slices: [][]u8 is a slice of slices — a string
+// table. Each element is a (ptr, len) pair, 16 bytes, copied
+// by value like any slice; the bytes behind it are shared.
+
+names := ["ada", "grace", "edsger"]
+
+fn longest(xs: [][]u8) -> []u8 {
+  best := xs[0]
+  for s in xs {
+    if len(s) > len(best) { best = s }
+  }
+  ret best
+}
+
+fn main() !io {
+  print(longest(names))
+  print(" ")
+  print(len(names))
+  print("\n")
+
+  // a matrix: rows of different lengths
+  m := [[1, 2], [3, 4, 5]]
+  total := 0
+  for row in m {
+    for v in row { total += v }
+  }
+  print(total)
+  print("\n")
+
+  // alloc([]u8, n) builds a table at runtime; fresh
+  // elements are empty slices until assigned
+  table := alloc([]u8, 2)
+  table[0] = "hi"
+  table[1] = sub("hello", 1, 4)
+  print(table[0])
+  print(" ")
+  print(table[1])
+  print("\n")
+}

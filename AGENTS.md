@@ -41,7 +41,7 @@ unsupported there.
 Read `book/Tok-for-AI.md` (or call the `tok_reference` MCP tool
 from tok-tools). Generate only the implemented subset. DO NOT
 EMIT: `ptr T`,
-nested slices, `++`,
+`++`,
 ternary, format strings, implicit conversions. Workarounds are in
 the book §13 (arena buffers for strings). Bitwise/shift
 (`& | ^ ~ << >>` plus `&= |= ^= <<= >>=`) are i64-only,
@@ -50,6 +50,13 @@ comparison; shift below `+ -`), `>>` arithmetic, shift count
 masked `& 63` — convert narrow/float operands with `i64(x)`.
 
 Core facts: types `i64 i32 u8 bool f64 []T !T` (slice = ptr+len;
+nested slices `[][]T` any depth — string tables, ragged
+matrices, `alloc([]u8, n)` fresh rows empty; inner slice is a
+16-byte element copied by value, storage shared; outer-slice
+equality/ordering rejected, `[]!T` rejected; empty literal
+`[]` context-typed (`f([])`, `ret []`, `xs = []`, field/
+payload/element/match-arm/`==` operand; no context = error,
+write `alloc(T, 0)`); trailing commas in every comma list;
 `!T` = Ok(T)/Err(i64), `ok(v)`/`err(code)` context-typed,
 `expr?` propagates, exhaustive `match Ok/Err`;
 `tryreadfile`/`trywritefile` return `!T`, empty file = failure;

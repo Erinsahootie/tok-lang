@@ -65,7 +65,7 @@ argument-register budget (6) even when targeting RISC-V (8).
 ### DO NOT EMIT — specified, not implemented
 
 `f32`, `ptr T`,
-nested slices (`[][]u8`), slices/arrays of `!T`,
+slices/arrays of `!T`,
 named arenas/`defer`/free,
 string interpolation, user effects other than `!io`. Also absent by
 design, forever: `++`/`--`, ternary, comma operator, macros, headers,
@@ -76,8 +76,8 @@ Bitwise/shift `& | ^ ~ << >>` (+ compound) are implemented,
 i64-only: Rust-like precedence (shift > `&` > `^` > `|`, above
 comparison, shift below `+ -`), `>>` arithmetic, count masked
 `& 63`; convert other types with `i64(x)` first.
-nested data via flat slice + index arithmetic;
-string building via arena buffer (§13).
+Nested slices are implemented: `[][]u8` string tables at any
+depth (§3); string building via arena buffer (§13).
 
 > **Update — modules, error values, floats are implemented**
 > (both compilers, fixpoint intact). Modules: leading
@@ -148,18 +148,25 @@ string building via arena buffer (§13).
   are reserved`). Never name anything `i64`/`i32`/`u8` either: calls to
   those names always parse as conversions.
 - Integer literals: decimal or `0x` hex, `_` separators anywhere in the
-  digits (`1_000_000`, `0xff`). No suffixes, no binary/octal.
-  Float literals `1.5`, `1e10`, `1.5e-3` are `f64` (a `.` joins
+  digits (`1_000_000`, `0xff`); at least one hex digit must follow
+  `0x` (`0x`/`0x_` are compile errors, never 0). No suffixes, no
+  binary/octal.
+  Float literals `1.5`, `1e10`, `1.5e-3` are `f64`, `_` separators
+  allowed including before the `.`/`e` (`1_000.5`, `1_.5`, `1_e5`)
+  (a `.` joins
   a number only if a digit follows, so `0..n` ranges lex).
   A literal is *untyped* until context types it (§4). Negative numbers are
   unary minus applied to a literal, not a literal.
-- Char literals `'a'`, `'\n'`: exactly one character/escape, type `u8`.
+- Char literals `'a'`, `'\n'`: exactly one byte/escape, type `u8`
+  (`'é'` errors — two UTF-8 bytes; identifiers/digits ASCII only).
   `print('a')` prints `97`, not `a`.
 - String literals `"..."`: type `[]u8`, compile-time length, **not**
   NUL-terminated, stored in read-only data. Escapes only
   `\n \t \r \0 \\ \" \'`. Raw newline inside is an error
   (`newline in string`); unknown escape is `bad escape`. Non-ASCII text is
-  UTF-8 bytes; `len` and indexing count bytes.
+  UTF-8 bytes; `len` and indexing count bytes. Source is bytes:
+  a raw non-UTF-8 byte in a string/comment round-trips unchanged
+  in both compilers.
 - Statements need no terminator; `;` is accepted and ignored (also between
   top-level items). Blocks `{ }` introduce a scope. Whitespace/newlines
   are otherwise insignificant — which creates adjacency traps (§12):
@@ -167,9 +174,10 @@ string building via arena buffer (§13).
   an expression statement followed by a line starting `-`, `[`, `(` etc.
   continues the expression. Use `;` or restructure when in doubt.
 - Operators/punctuation, complete list: `-> .. := == != <= >= && || += -=
-  *= => ( ) { } [ ] , : ; + - * / % < > = ! .` (`.` is field access /
-  variant construction). Single `&`/`|`/`^`/`~`/`?`/`$`/`#`/`@` give
-  `unexpected character '&'` (with the actual character).
+  *= /= %= &= |= ^= <<= >>= << >> & | ^ ~ ? => ( ) { } [ ] , : ; + - * / %
+  < > = ! .` (`.` is field access / variant construction; `?` is
+  result propagation). `$`/`#`/`@` give `unexpected character '$'`
+  (with the actual character).
 
 ## 2. Grammar (implemented subset, complete)
 
@@ -180,7 +188,7 @@ TypeDecl ::= "struct" IDENT "{" Field { "," Field } [","] "}"
            | "enum" IDENT "{" Variant { "," Variant } [","] "}"
 Field    ::= IDENT ":" Type
 Variant  ::= IDENT [ "(" Type ")" ]
-Fn       ::= [ "extern" | "export" ] "fn" IDENT "(" [ Param { "," Param } ] ")"
+Fn       ::= [ "extern" | "export" ] "fn" IDENT "(" [ Param { "," Param } [","] ] ")"
              [ "->" Type ] [ "!io" ] [ Block ]
 Param    ::= IDENT ":" Type
 Type     ::= Scalar | IDENT | "[]" ( Scalar | IDENT )
@@ -193,7 +201,7 @@ Stmt     ::= "ret" [ Expr ]
            | "for" Expr Block
            | "break" | "continue"
            | IDENT ":=" Expr
-           | ( IDENT | Index | Field ) ("="|"+="|"-="|"*=") Expr
+           | ( IDENT | Index | Field ) ("="|"+="|"-="|"*="|"/="|"%="|"&="|"|="|"^="|"<<="|">>=") Expr
            | Expr
 Expr     ::= Or
 Or       ::= And { "||" And }
@@ -204,17 +212,17 @@ Mul      ::= Unary { ("*"|"/"|"%") Unary }
 Unary    ::= ("-"|"!") Unary | Postfix
 Postfix  ::= Atom { "[" Expr "]" | "." IDENT [ "(" [ Expr ] ")" ] }
 Atom     ::= INT | CHAR | STRING | "true" | "false" | IDENT
-           | IDENT "(" [ Expr { "," Expr } ] ")"
-           | IDENT "{" IDENT ":" Expr { "," IDENT ":" Expr } "}"
+           | IDENT "(" [ Expr { "," Expr } [","] ] ")"
+           | IDENT "{" IDENT ":" Expr { "," IDENT ":" Expr } [","] "}"
            | "match" Expr "{" Arm { [","] Arm } "}"
-           | "[" Expr { "," Expr } "]"
+           | "[" [ Expr { "," Expr } [","] ] "]"
            | "(" Expr ")"
 Arm      ::= ( IDENT [ "(" ( IDENT | "_" ) ")" ] | "_" ) "=>"
              ( Expr | Block )
 ```
 
 
-Consequences: trailing commas only in type declarations/match arms; calls on bare names, fn-typed
+Consequences: a trailing comma is allowed in every comma list (parameters, fn types, call/variant/`alloc` arguments, array elements, struct literals, type declarations, match arms — `f(a, b,)`, `[1, 2,]`); a leading/doubled comma is an error. Calls on bare names, fn-typed
 variables/fields/index results (§6.1); `else if` is sugar for a nested `if` in the else branch;
 `if`/`for` bodies always require braces; comparison does not chain
 (`1<2<3` parses as `(1<2)<3`, a type error); there is no `void` type name
@@ -230,14 +238,23 @@ a slice; `!io` comes after the return type: `fn f() -> i64 !io { }`.
 | `i32` | signed 32 | −2³¹..2³¹−1, sign-extended in register |
 | `u8` | unsigned byte, char/string element | 0..255, zero-extended |
 | `bool` | `true`/`false` | stored 0/1 |
-| `[]T` | slice, T scalar or declared struct/enum | (ptr,len) pair |
+| `[]T` | slice, T scalar, struct/enum, fn, or another slice | (ptr,len) pair |
 | `Point` | declared struct | C layout, value copy |
 | `fn(i64) -> i64` | fn value / closure | (code, env) fat pointer, 16B, §6.1 |
 | `Shape` | declared enum | i64 tag + payload, value copy |
 | void | no value | return position only, written by omission |
 
-No nested slices: `[][]u8` → `nested slices are not in the subset`;
-array literal of slices (`["ada","grace"]`) is the same clean error.
+**Nested slices** work at any depth: `["ada","grace"]` is a
+`[][]u8` string table, `[[1,2],[3,4,5]]` a ragged matrix,
+`alloc([]u8, n)` a runtime table whose fresh rows are empty
+slices. The inner slice is a 16-byte `(ptr,len)` element copied
+by value (index/`for`-in/assignment reseat a row); the storage
+behind it is shared, so `xs[0][0] = 'A'` writes through (never
+through a string literal). Params/returns/globals/struct
+fields/enum and `!T` payloads (`![][]u8`)/closure captures all
+take them; indexing is bounds-checked at every level. Outer
+equality/ordering are still errors (below); `[]!T` is rejected
+at every depth. `examples/nested-slices.tok`.
 
 **Structs/enums/match.** `struct Point { x:i64, y:i64 }` — C layout:
 declaration order, natural alignment (i64/slice/aggregate 8, i32 4,
@@ -262,8 +279,16 @@ counts in register budget. `extern fn` aggregate by value = error,
 pass `addr(p)`. Forward type references allowed.
 Example: `examples/structs.tok`.
 `[]bool` is legal (alloc/array/for-in/index) but not printable. A slice
-can never lose its length; there is no bare pointer, no null, no slice
-equality/comparison/arithmetic. Slice assignment copies the (ptr,len)
+can never lose its length; there is no bare pointer, no null.
+Slice equality `a == b` / `a != b` works on same-type
+scalar-element slices (`i64`/`i32`/`u8`/`bool`/`f64`):
+lengths first, then elementwise, first mismatch stops, so
+`"tok" == name` compares strings. `f64` elements are IEEE
+(NaN-containing slice unequal to itself, `-0.0 == 0.0`).
+No slice ordering/arithmetic; struct/enum/fn/slice-element
+slices reject equality — compare fields/elements in a loop
+(inner slices of a table compare as usual: `xs[0] == "ada"`).
+Slice assignment copies the (ptr,len)
 pair and **aliases** the elements.
 
 ### 3.1 No implicit conversions
@@ -284,13 +309,24 @@ bounds, `sub`/`alloc`/`arg`/`exit` numeric arguments (all `i64`).
 Literal ranges: `u8` 0..255, `i32` −2³¹..2³¹−1, `i64` −2⁶³..2⁶³−1; a
 direct out-of-range literal is rejected (`ret: 300 does not fit in u8`).
 Literals are range-checked in compound contexts too: `x + 300` for
-`x:u8`, `ret -1` from `u8` are compile errors; write `u8(300)`. A literal with no typed context defaults to
+`x:u8`, `ret -1` from `u8` are compile errors; write `u8(300)` — the
+explicit conversion is the one place a literal wraps, by design.
+A minus chain checks at its true value: `ret --300` from `u8` is the
+same error, `ret --1` is 1 and fine. Decimal magnitude caps at 2⁶³:
+`99999999999999999999` is a compile error, and bare
+`9223372036854775808` fits no integer type — only
+`-9223372036854775808` or explicit `i64(9223372036854775808)`.
+Hex is a 64-bit pattern read as signed `i64`:
+`0xffffffffffffffff` is `-1`, `0x8000000000000000` is
+`-9223372036854775808`, `0xffffffff` is `4294967295` (does not fit
+`i32`; write `i32(0xffffffff)` to wrap). No binary literals.
+A literal with no typed context defaults to
 `i64` (declaration, global, both sides of a binary op, first array
 element). A literal never adapts to `bool` or a slice
 (`integer literal is not bool` in the relevant `what:` prefix form).
 
 Declaration type inference: literal→`i64`, char→`u8`, string→`[]u8`,
-bool→`bool`, array literal→`[]`+first-element type, index→element type,
+bool→`bool`, array literal→`[]`+first-element type (`[]` alone needs a slice context, §4), index→element type,
 comparison/`&&`/`||`/`!`→`bool`, arithmetic/unary `-`→operand type,
 call→return type, `len`→`i64`, `alloc(T,n)`→`[]T`, `sub`→input slice
 type, struct literal→struct, `E.V`/`E.V(x)`→`E`, field→field type,
@@ -330,7 +366,8 @@ runtime. Bitwise/shift are i64-only (convert with `i64(x)`);
 
 - Arithmetic `+ - *` and unary `-` on `i64`/`i32`/`u8` **wrap** modulo
   2ⁿ, defined on every target, optimised or not. Compound `+= -= *=`
-  wraps the same way. No `/=`/`%=`.
+  wraps the same way; `/=` and `%=` exist too (`%=` integers only —
+  on f64 it is a compile error, like `%`).
 - `/` truncates toward zero; `%` takes the dividend's sign:
   `-7/2=-3`, `-7%2=-1`, `7%-2=1`. `u8` division is unsigned (values are
   0..255). Comparisons are signed for `i64`/`i32`, effectively unsigned
@@ -354,8 +391,16 @@ runtime. Bitwise/shift are i64-only (convert with `i64(x)`);
   no references.
 - Array literals `[1, 2, 3]` allocate in the arena (mutable, unlike
   string literals), element type from the first element, later elements
-  must match/adapt. `[]` → `empty array literal has no element type`;
-  use `alloc(T, 0)` for an empty slice. `[u8(1), 2]` is `[]u8`;
+  must match/adapt. The empty literal `[]` is context-typed: it
+  takes the slice type its context expects — argument `f([])`,
+  `ret []`, assignment `xs = []` (also `xs[i] = []`, `p.f = []`),
+  struct field `P{xs: []}`, enum/`ok` payload, array element
+  (`[[], [1]]`; `f([[], []])` for `[][]T`), match arm (expected
+  type or earlier arm), `==`/`!=` operand (`xs == []`, `"" == []`).
+  It lowers as `alloc(T, 0)`. With no slice context (`x := []`,
+  `len([])`, `print([])`, `[] == []`) it is
+  `empty array literal has no element type here …`; use
+  `alloc(T, 0)` there. `[u8(1), 2]` is `[]u8`;
   `[1, u8(2)]` is an error (first element fixes `[]i64`).
 
 ### 4.1 Traps — exact behaviour
@@ -390,7 +435,9 @@ Output: `before`, then `trap: division by zero`, exit code 1;
 ```
 x := expr          declare, type inferred, initialiser evaluated first
 x = expr           assign, exact type match; target must already exist
-x += e  x -= e  x *= e     integers only; also xs[i] += e
+x += e  x -= e  x *= e  x /= e  x %= e   numbers (%= integers
+                           only; &= |= ^= <<= >>= i64 only);
+                           also xs[i] += e, p.x += e
 if cond { } else if cond { } else { }
 for i in lo..hi { }        range, hi exclusive, i:i64
 for x in xs { }            elements copied, x:element type
@@ -563,8 +610,8 @@ the top of the file, initialised in dependency order.
 
 ## 8. Memory: one arena, slices everywhere
 
-- `alloc(T, n)` → `[]T`, T scalar or declared struct/enum written
-  literally, `n:i64`. Aggregate elements zero-valued (enum: first
+- `alloc(T, n)` → `[]T`, T scalar, declared struct/enum, `[]T`
+  (nested table) or `fn(...)`, written literally, `n:i64`. Aggregate elements zero-valued (enum: first
   variant). One global bump arena: 64 MiB of
   BSS by default (`--arena-mib N`, 1..4096, both compilers, all
   targets incl. `--lib`, sizes it at compile time; bad value =
@@ -815,7 +862,7 @@ fixpoint byte-identical — §15).
 ## 12. Known quirks — write around these
 
 Old optimiser quirks fixed (2026-12-13): narrow wrap identical
-opt/`--no-opt` on the proven targets, nested-slice literal clean error,
+opt/`--no-opt` on the proven targets,
 `if`-shadowing does not leak, `i64`-min/`-1` wraps on x86-64,
 register budget checked pre-optimisation. Guarded by
 `tests/run_differential.py`. Remaining:
@@ -828,9 +875,11 @@ register budget checked pre-optimisation. Guarded by
 
 ## 13. Idioms (string/collection patterns)
 
-Prefer structs/enums (§3). **(offset,len) into a byte pool**
-replaces nested slices and string tables; a flat slice with computed
-indices replaces 2-D arrays (`grid[y*w+x]`).
+Prefer structs/enums (§3) and nested slices for tables
+(`[][]u8`, §3). **(offset,len) into a byte pool** is still the
+leaner shape when every row lives in one allocation you append
+to; a flat slice with computed indices (`grid[y*w+x]`) beats a
+matrix of rows when the grid is rectangular and hot.
 
 ```tok
 fn main() !io {
@@ -853,8 +902,9 @@ recorded in two more parallel arrays.
 
 **Buffer growth / string building**: arena memory is never freed, so
 grow geometrically and keep the live length separately; finish with
-`sub(buf, 0, n)`. String compare is a length check plus a byte loop —
-there is no `==` for slices.
+`sub(buf, 0, n)`. String compare is just `out == "tok!"`:
+slice `==` checks lengths, then bytes, stopping at the first
+mismatch (the loop below is what it compiles to, roughly).
 
 ```tok
 fn eq(a:[]u8, b:[]u8) -> bool {
@@ -953,10 +1003,10 @@ Errors are `tokc: FILE: line N: MESSAGE`, exit 1. Fix by the right column.
 | call `!io` fn from pure fn | `show has !io; caller main must declare !io` | add `!io` to caller, up the chain |
 | mix `i64`+`u8` | `+: i64 and u8 differ (no implicit conversion; write i64(x))` | convert one side explicitly |
 | assign wrong type | `assignment: expected i64, got u8 (no implicit conversion; write i64(x))` | `x = i64(y)` |
-| nested slice | `nested slices are not in the subset` | flat slice + offsets (§13) |
+| nested-slice equality | `slice equality needs scalar elements, got [][]u8` | compare rows in a loop (`xs[i] == ys[i]`) |
 | ptr type | `unknown type` | DO NOT EMIT list (§0) |
 | `-> void` | `unknown type 'void' (subset: i64 i32 u8 bool []T)` | omit the return type |
-| empty array literal | `empty array literal has no element type` | `alloc(T, 0)` |
+| `[]` with no slice context | `empty array literal has no element type here …` | give it a context (`f([])`, `ret []`, `xs == []`) or `alloc(T, 0)` |
 | `i32`/`u8` index | `index: expected i64, got i32 (no implicit conversion; write i64(x))` | `xs[i64(i)]` |
 | integer condition | `if condition must be bool` | `if x != 0` |
 | redeclare same scope | `x already declared in this scope` | assign, or rename/shadow in inner block |
@@ -973,6 +1023,7 @@ Errors are `tokc: FILE: line N: MESSAGE`, exit 1. Fix by the right column.
 | duplicate parameter | `duplicate parameter a` | rename (also vs. globals, §5) |
 | main with parameters | `main takes no arguments` | use `nargs()`/`arg(n)` |
 | too many parameters | `f needs 7 argument registers; x86_64 subset allows 6` | ≤6 registers; bundle via globals/slices |
+| nesting too deep | `expression nested too deeply` (also `blocks/type nested too deeply`) | parser nesting cap is 4096 in both compilers; flatten with named locals/fns |
 | bitwise on f64/u8/bool | `bitwise/shift needs i64 operands ... i64-only` | convert with `i64(x)` |
 | `x++` | `unexpected '+'` | `x += 1` |
 | typed declaration | `unexpected ':'` | `x := expr`, force type via initialiser |
@@ -1056,8 +1107,13 @@ It implements the same subset, checker, and headline optimisations
 minus inlining, register allocation, and peephole (§11), emits
 assembly only (no `--exe`/`--elf`; assemble/link with clang+ld /
 lld-link / ld64.lld), and takes
-`tokc prog.tok [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--no-avx2] [--lib] [--arena-mib N] [-o out.s]`
-(usage error: message on stderr, exit 2; its RISC-V build in risky has
+`tokc prog.tok [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--no-avx2] [--lib] [--arena-mib N] [-o out]`
+(`-o` is a base name in both compilers: a trailing
+`.elf`/`.exe`/`.s`/`.wasm` is stripped, then `.s` — or
+`.wasm` on the wasm target — is appended, so `-o hello`,
+`-o hello.s` and `-o hello.elf` all write `hello.s`;
+unwritable output is `tokc: cannot write …`, exit 1.
+Usage error: message on stderr, exit 2; its RISC-V build in risky has
 no filesystem/argv, so it prints usage and exits 2 — self-hosting runs
 natively). Bootstrap proof: stage 0 `tokc.py` compiles `tokc.tok` to
 `A.elf`; `A` compiles `tokc.tok` to `B.s`; `B` (assembled/linked)

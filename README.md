@@ -22,7 +22,7 @@ GitHub wiki).
 
 ## Where Tok sits now
 
-Family version **0.3.0** (semantic versioning bumped by
+Family version **0.4.0** (semantic versioning bumped by
 stage: patch = small bugfixes, minor = bigger features,
 major = breaking). Since the v0.2.0 packaged release, `main`
 has gained the `riscv64-linux` and `wasm` targets, math
@@ -135,7 +135,7 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.3.0** (see `VERSION` and `CHANGELOG.md`).
+Current version: **0.4.0** (see `VERSION` and `CHANGELOG.md`).
 Tok uses semantic versioning bumped by stage/round: patch for
 small bugfixes, minor for bigger features, major for breaking;
 the whole family shares one version. `tokc --version` (and
@@ -254,7 +254,11 @@ fn main() !io {
   fat pointers (code + env) like slices, capture by value into
   an arena env, captures read-only, effects strictly invariant
   (`examples/closures.tok`, SPEC §6.3).
-  No implicit conversions — write `u8(x)`.
+  No implicit conversions — write `u8(x)`. The empty literal
+  `[]` is context-typed (`f([])`, `ret []`, `xs = []`,
+  `xs == []` — `examples/empty-slices.tok`); with no slice
+  context write `alloc(T, 0)`. Trailing commas are allowed in
+  every comma-separated list.
 - One loop: `for i in 0..n`, `for x in xs`, `for cond`. No `++`.
 - Overflow wraps (defined); bounds and divide-by-zero trap with a
   message and exit 1.
@@ -275,7 +279,9 @@ fn main() !io {
 
 Examples in `examples/`: `hello`, `fib` (recursion + slices),
 `fizzbuzz`, `primes`, `strings` (arena + mutation), `structs`
-(structs/enums/match), `closures` (handlers + callbacks), `bench`
+(structs/enums/match), `closures` (handlers + callbacks),
+`nested-slices` (string tables), `empty-slices` (context-typed
+`[]`), `bench`
 (the optimisation benchmark). All run identically on the two
 proven targets (RISC-V in risky, x86-64 Linux); Windows/macOS
 x86-64 smoke-ran in the v0.2.0 release CI, and arm64 macOS is
@@ -393,8 +399,9 @@ The implemented subset is integer/bool/f64/slice/struct/enum/
 error-value (`!T`, `ok`/`err`, `?`)/closure, multi-file via leading
 `use "file.tok"` lines (one namespace, include-once, cycles are
 errors), one global arena (mark/reset reclaim, no per-object
-free), at most 8 (RISC-V) / 6 (x86-64) argument registers, no
-nested slices, no slices/arrays of `!T`. Raw pointers and
+free), at most 8 (RISC-V) / 6 (x86-64) argument registers, no slices/arrays of `!T`. Nested slices
+(`[][]u8` string tables, ragged matrices, `alloc([]u8, n)`)
+have landed in both compilers. Raw pointers and
 named arenas are specified in SPEC.md but not yet implemented.
 Bitwise/shift operators (`& | ^ ~ << >>`, compound forms too)
 have landed: i64-only, Rust-like precedence, arithmetic `>>`,

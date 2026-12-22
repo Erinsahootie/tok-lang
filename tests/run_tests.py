@@ -202,6 +202,29 @@ RUN_CASES = [
   'fn main() !io { g += 100; print(g); print("\\n") }', "44\n", 0),
  ("quirk-narrow-bin", "fn main() !io { x := u8(200) + u8(100);"
   ' x += 1; print(x); print("\\n") }', "45\n", 0),
+ # explicit conversion wraps by design; bare literal must fit
+ ("explicit-wrap-u8", "fn main() !io { print(u8(300)); print(\" \");"
+  ' print(u8(0 - 1)); print(" "); print(i32(2147483648));'
+  ' print("\\n") }', "44 255 -2147483648\n", 0),
+ ("negneg-literal-fits", "fn f() -> u8 { ret --1 }"
+  ' fn main() !io { print(f()); print(" ");'
+  ' print(-9223372036854775808); print("\\n") }',
+  "1 -9223372036854775808\n", 0),
+ ("match-f64-int-arm",
+  "enum E{A,B} fn f(e:E) -> f64 { ret match e { A => 1.5, B => 2 } }"
+  ' fn main() !io { print(f(E.B)); print("\\n") }', "2.0\n", 0),
+ # inlining must not lose a narrow/f64 param or return type:
+ # opt and no-opt agree (these gave 300 / 2 optimised-only)
+ ("inline-narrow-param", "fn f(x:u8) -> u8 { ret x + 100 }"
+  ' fn main() !io { y := f(200); print(y); print("\\n") }',
+  "44\n", 0),
+ ("inline-narrow-ret", "fn f() -> u8 { ret 200 }"
+  ' fn main() !io { y := f(); y += 100; print(y); print("\\n") }',
+  "44\n", 0),
+ ("inline-narrow-i64-ret", "fn f(x:u8) -> i64 { ret i64(x + 100) }"
+  ' fn main() !io { print(f(200)); print("\\n") }', "44\n", 0),
+ ("inline-f64-param", "fn f(x:f64) -> f64 { ret x }"
+  ' fn main() !io { print(f(2)); print("\\n") }', "2.0\n", 0),
  ("quirk-shadow-if", "fn main() !io { x := 1;"
   ' if true { x := 2; print(x) } print(x); print("\\n") }',
   "21\n", 0),
@@ -378,6 +401,42 @@ fn main() !io {
 fn sqrt(x:f64) -> f64 { ret x + 100.0 }
 fn main() !io { print(sqrt(1.0)); print("\\n") }
 """, "101.0\n", 0),
+ # float-prelude trigger is a builtin CALL, not the bare name:
+ # `round` as a loop variable (bench loopsum/strscan) must not
+ # inject the prelude (wasm byte parity), and whitespace/`//`
+ # comments between name and `(` still count as a call
+ ("math-name-var", "fn main() !io { s := 0;"
+  " for round in 0..4 { s += round }"
+  ' print(s); print("\\n") }', "6\n", 0),
+ ("math-call-comment", "fn main() !io { print(sqrt // root\n"
+  ' (2)); print("\\n") }', "1.414214\n", 0),
+ # `_` separators in float literals, incl. before `.`/`e`:
+ # the prelude trigger must see `1_.5`/`1_e5` as floats
+ # (both compilers crashed/trapped), and tokc.tok must not
+ # emit `.double 1_000.5` verbatim (assembler rejects it)
+ ("float-underscore-literals",
+  "fn h(x:f64) -> f64 { ret x } fn main() !io {"
+  " print(1_e5); print(\" \"); print(1_.5); print(\" \");"
+  " print(1_000.5); print(\" \"); print(h(1_000)); print(\" \");"
+  ' print(-1_e2); print("\\n") }',
+  "100000.0 1.5 1000.5 1000.0 -100.0\n", 0),
+ # >100 declared types: tokc.tok's old 200+index type band
+ # broke struct/enum #101+ (slice/result of declared types
+ # now intern as composites there; py never had the band)
+ ("many-types",
+  "\n".join(f"struct S{i} {{ x:i64 }}" for i in range(300))
+  + " fn f() -> !S250 { ret ok(S250{x:7}) }"
+  + " fn main() !io { xs := alloc(S250, 2);"
+  + " xs[1] = match f() { Ok(v) => v, Err(e) => S250{x:e} };"
+  + ' print(xs[1].x); print("\\n") }', "7\n", 0),
+ # deep nesting under the shared 4096 parser cap compiles
+ # (py used to die at ~80 parens on the recursion limit)
+ ("deep-parens",
+  "fn main() !io { print(" + "(" * 500 + "42" + ")" * 500 + ");"
+  ' print("\\n") }', "42\n", 0),
+ ("deep-neg-chain",
+  "fn main() !io { print(" + "-" * 2000 + "42);"
+  ' print("\\n") }', "42\n", 0),
  ("floats-compare-slice", """
 fn main() !io {
   xs := [1.5, 2.5, 3.0]
@@ -448,6 +507,187 @@ fn main() !io {
 }
 """, "true 8\n", 0),
 
+ # slice equality: == / != on scalar-element slices,
+ # elementwise, lengths first; f64 IEEE (NaN unequal to
+ # itself, -0.0 == 0.0); aggregates/fn elements rejected
+ # (error cases below), ordering rejected.
+ ("slice-eq-str",
+  'fn main() !io { print("hi" == "hi"); print(" ");'
+  ' print("hi" != "ho"); print(" "); print("hi" == "hii");'
+  ' print(" "); print("" == ""); print(" ");'
+  ' print(sub("hello", 0, 2) == "he"); print("\\n") }',
+  "true true false true true\n", 0),
+ ("slice-eq-elems",
+  "struct P { name:[]u8, xs:[]i32 }"
+  " fn main() !io { p := P{name:\"tok\", xs:[i32(-1), i32(2)]};"
+  " print(p.name == \"tok\"); print(\" \");"
+  " print(p.xs == [i32(-1), i32(2)]); print(\" \");"
+  " print(p.xs != [i32(-1), i32(3)]); print(\" \");"
+  " u := alloc(u8, 3); u[0] = u8(255); u[2] = u8(7);"
+  " print(u == [u8(255), u8(0), u8(7)]); print(\" \");"
+  " print([true, false] == [true, false]); print(\" \");"
+  " print([1, 2, 3] != [1, 2]); print(\"\\n\") }",
+  "true true true true true true\n", 0),
+ ("slice-eq-f64-nan",
+  "fn main() !io { print([1.5, -0.0] == [1.5, 0.0]);"
+  ' print(" "); nan := 0.0 / 0.0; xs := [nan];'
+  ' print(xs == xs); print(" "); print(xs != xs);'
+  ' print("\\n") }',
+  "true false true\n", 0),
+ ("slice-eq-order",
+  "fn side(s:[]u8) -> []u8 !io { print(s); ret s }"
+  ' fn main() !io { print(side("L") == side("L"));'
+  ' print(" "); e := alloc(i64, 0);'
+  ' print(e == alloc(i64, 0)); print("\\n") }',
+  "LLtrue true\n", 0),
+
+ # nested slices: [][]T at any depth — string tables,
+ # matrices; element is a 16-byte (ptr, len) pair copied by
+ # value, bytes behind it shared. Equality/ordering on the
+ # outer slice stay rejected (error cases below); the inner
+ # slices compare as usual.
+ ("nested-str-table",
+  'names := ["ada", "grace", "edsger"]'
+  " fn longest(xs:[][]u8) -> []u8 { best := xs[0];"
+  "  for s in xs { if len(s) > len(best) { best = s } }"
+  "  ret best }"
+  ' fn main() !io { print(longest(names)); print(" ");'
+  ' print(len(names)); print(" "); print(names[1][0]);'
+  ' print("\\n") }',
+  "edsger 3 103\n", 0),
+ ("nested-matrix-alloc",
+  "fn main() !io { m := [[1, 2], [3, 4, 5]]; m[0][1] += 10;"
+  " total := 0; for row in m { for v in row { total += v } }"
+  ' print(total); print(" ");'
+  " table := alloc([]u8, 2); print(len(table[0]));"
+  ' table[0] = "hi"; table[1] = sub("hello", 1, 4);'
+  ' print(" "); print(table[0]); print(" ");'
+  ' print(table[1]); print("\\n") }',
+  "25 0 hi ell\n", 0),
+ ("nested-deep-struct-result",
+  "struct T { rows:[][]u8 }"
+  " enum E { Rows([][]u8), None }"
+  " fn load() -> ![][]u8 { ret ok([\"a\", \"bb\"]) }"
+  " fn main() !io { t := T{rows:[\"x\", \"yy\"]};"
+  ' print(t.rows[1]); print(" ");'
+  " e := E.Rows(t.rows);"
+  " print(match e { Rows(r) => len(r[1]), None => 0 });"
+  ' print(" "); r := load();'
+  ' print(match r { Ok(v) => v[1], Err(c) => "err" });'
+  ' print(" "); deep := [[[\"a\"]], [[\"b\", \"c\"]]];'
+  ' print(deep[1][0][1]); print("\\n") }',
+  "yy 2 bb c\n", 0),
+ ("nested-closure-sub",
+  'fn main() !io { xs := ["a", "bb", "ccc"];'
+  " pick := fn(i:i64) -> []u8 { ret xs[i] };"
+  ' print(pick(2)); print(" ");'
+  " ys := sub(xs, 1, 3); ys[0] = \"z\";"
+  ' print(xs[1]); print(" "); print(len(ys));'
+  ' print("\\n") }',
+  "ccc z 2\n", 0),
+
+ # context-typed empty array literal: [] takes the slice
+ # type its context expects (argument, ret, assignment,
+ # field, payload, element, match arm, == operand); with
+ # no context it stays an error (below), alloc(T, 0) is
+ # the typed spelling there.
+ ("empty-array-context", """
+struct P { xs:[]i64, name:[]u8 }
+enum E { Rows([][]u8), None }
+fn f(xs:[]i64) -> i64 { ret len(xs) }
+fn g() -> []u8 { ret [] }
+fn h() -> ![]i64 { ret ok([]) }
+fn apply(cb:fn([]i64) -> i64) -> i64 { ret cb([]) }
+fn main() !io {
+  print(f([])); print(" ")
+  print(len(g())); print(" ")
+  xs := [1, 2]
+  xs = []
+  print(len(xs)); print(" ")
+  print(xs == []); print(" ")
+  print([] == xs); print(" ")
+  print("" == []); print(" ")
+  p := P{xs:[], name:[]}
+  print(len(p.xs) + len(p.name)); print(" ")
+  e := E.Rows([[], "a"])
+  print(match e { Rows(r) => len(r[0]) + len(r[1]), None => 9 })
+  print(" ")
+  print(match h() { Ok(v) => len(v), Err(c) => c }); print(" ")
+  m := [[], [1, 2], []]
+  print(len(m[0]) + len(m[1]) + len(m[2])); print(" ")
+  print(f([[], [1]][0])); print(" ")
+  print(apply(fn(ys) { ret len(ys) })); print("\\n")
+}
+""", "0 0 0 true true true 0 1 0 2 0 0\n", 0),
+ ("empty-array-match-assign", """
+enum E { A, B }
+struct P { xs:[]u8 }
+g := P{xs:[]}
+fn pick(e:E) -> []i64 { ret match e { A => [], B => [7] } }
+fn pick2(e:E) -> i64 {
+  xs := match e { A => [1], B => [] }
+  ret len(xs)
+}
+fn apply(cb:fn() -> []u8) -> i64 { ret len(cb()) }
+fn main() !io {
+  print(len(pick(E.A))); print(" ")
+  print(len(pick(E.B))); print(" ")
+  print(pick2(E.B)); print(" ")
+  print(apply(fn() { ret [] })); print(" ")
+  print(len(g.xs)); print(" ")
+  table := alloc([]u8, 2)
+  table[0] = []
+  table[1] = "hi"
+  print(len(table[0]) + len(table[1])); print(" ")
+  p := P{xs:"x"}
+  p.xs = []
+  print(len(p.xs)); print(" ")
+  print(len(readfile([]))); print(" ")
+  print(writefile([], "x")); print("\\n")
+}
+""", "0 1 0 0 0 2 0 0 false\n", 0),
+ ("empty-array-nested-fn", """
+enum E { A, B }
+fn g() -> []u8 { ret [] }
+fn count(cb:[]fn(i64) -> i64) -> i64 { ret len(cb) }
+fn rows(xs:[][]u8) -> i64 { ret len(xs) }
+fn pick(e:E) -> []i64 { ret match e { A => [], B => [] } }
+fn main() !io {
+  print(count([])); print(" ")
+  print(rows([])); print(" ")
+  print(rows([[], []])); print(" ")
+  print(len(pick(E.B))); print(" ")
+  x := g()
+  print(len(x)); print(" ")
+  print(g() == []); print(" ")
+  print(g() == ""); print(" ")
+  print(len(g())); print(" ")
+  n := 0
+  for v in g() { n += 1 }
+  print(n); print("\\n")
+}
+""", "0 0 2 0 0 true true 0 0\n", 0),
+ # trailing commas: every comma list (params, fn types,
+ # closure params, call/indirect/variant args, array
+ # elements, alloc, struct literal, type declarations,
+ # match arms); a doubled or leading comma stays an error.
+ ("trailing-commas", """
+struct P { x:i64, y:i64, }
+enum E { A(i64), B, }
+fn f(a:i64, b:i64,) -> i64 { ret a + b }
+fn apply(cb:fn(i64,) -> i64,) -> i64 { ret cb(3,) }
+fn main() !io {
+  xs := [1, 2, 3,]
+  p := P{x:1, y:2,}
+  e := E.A(4,)
+  print(f(xs[0], p.y,)); print(" ")
+  print(apply(fn(n:i64,) -> i64 { ret n * 2 })); print(" ")
+  print(apply(fn(n,) { ret n + 1 })); print(" ")
+  ys := alloc(i64, 2,)
+  print(len(ys)); print(" ")
+  print(match e { A(v) => v, B => 0, }); print("\\n")
+}
+""", "3 6 4 2 4\n", 0),
  ("bitwise", "fn main() !io { x := 0x1234; print(x & 0xff);"
              " print(\" \"); print(x | 0x0f00); print(\" \");"
              " print(x ^ 0xffff); print(\" \"); print(~0);"
@@ -466,6 +706,17 @@ fn main() !io {
   " n := 0 - 1; print(8 >> n); print(\" \");"
   " print(1 << n); print(\"\\n\") }",
   "1 2 -16 -1 0 -9223372036854775808\n", 0),
+ ("hex-bit-pattern",
+  "fn h(x:f64) -> f64 { ret x } fn main() !io {"
+  " print(0xffffffffffffffff); print(\" \");"
+  " print(0x8000000000000000); print(\" \");"
+  " print(0x7fffffffffffffff); print(\" \");"
+  " print(-0xffffffffffffffff); print(\" \");"
+  " print(0x0000_ffff_ffff_ffff); print(\" \");"
+  " print(i32(0xffffffff)); print(\" \");"
+  " print(h(0xffffffffffffffff)); print(\"\\n\") }",
+  "-1 -9223372036854775808 9223372036854775807 1"
+  " 281474976710655 -1 -1.0\n", 0),
  ("bitwise-compound",
   "struct P { x:i64 } fn main() !io { y := 5; y <<= 3; y |= 2;"
   " y &= 0x3c; y ^= 0xff; y >>= 2; print(y); print(\" \");"
@@ -621,8 +872,42 @@ ERR_CASES = [
   "duplicate global"),
  ("host-io", 'fn f() -> []u8 { ret readfile("x") }'
              "fn main() !io { print(len(f())) }", "needs !io"),
- ("nested-slice", "fn f(xs:[][]u8) -> i64 { ret len(xs) }"
-                   "fn main() !io { print(1) }", "nested slices"),
+ ("nested-slice-eq", 'fn main() !io { xs := ["a"];'
+  " print(xs == xs) }", "slice equality needs scalar elements"),
+ ("nested-slice-ordering", 'fn main() !io { xs := ["a"];'
+  ' print(xs < xs) }', "slice equality is == and != only"),
+ ("nested-slice-mismatch", 'fn main() !io { xs := ["a", [1]];'
+  ' print(1) }', "expected []u8, got []i64"),
+ ("empty-array-no-context",
+  "fn main() !io { x := []; print(len(x)) }",
+  "empty array literal has no element type"),
+ ("empty-array-len", "fn main() !io { print(len([])) }",
+  "empty array literal has no element type"),
+ ("empty-array-print", "fn main() !io { print([]) }",
+  "empty array literal has no element type"),
+ ("empty-array-for", "fn main() !io { for x in [] { print(x) } }",
+  "empty array literal has no element type"),
+ ("empty-array-non-slice-arg",
+  "fn f(x:i64) -> i64 { ret x } fn main() !io { print(f([])) }",
+  "empty array literal is not i64"),
+ ("empty-array-eq-both", "fn main() !io { print([] == []) }",
+  "empty array literal has no element type"),
+ ("empty-array-all-empty-decl",
+  "fn main() !io { xs := [[], []]; print(len(xs)) }",
+  "empty array literal has no element type"),
+ ("empty-array-literal-not-adapted",
+  "fn f(xs:[]u8) -> i64 { ret len(xs) }"
+  " fn main() !io { print(f([1, 2])) }",
+  "expected []u8, got []i64"),
+ ("trailing-comma-double-call", "fn main() !io { print(1,,) }",
+  "unexpected ','"),
+ ("trailing-comma-double-array",
+  "fn main() !io { xs := [1,,]; print(xs[0]) }", "unexpected ','"),
+ ("trailing-comma-double-params",
+  "fn f(a:i64,,) -> i64 { ret a } fn main() !io { print(f(1)) }",
+  "expected name"),
+ ("trailing-comma-leading-array",
+  "fn main() !io { xs := [,]; print(1) }", "unexpected ','"),
  ("reserved", "fn __x() -> i64 { ret 1 } fn main() !io { print(__x()) }",
   "reserved"),
  ("extern-slice-ret", "extern fn f() -> []u8\n"
@@ -638,14 +923,63 @@ ERR_CASES = [
   "arena_mark() takes no arguments"),
  ("arena-reset-args", "fn main() !io { arena_reset() }",
   "arena_reset(mark) takes one argument"),
- ("quirk-nested-array", "fn main() !io { xs := [[1,2],[3]];"
-  " print(len(xs)) }", "nested slices"),
- ("quirk-nested-strings", 'fn main() !io { xs := ["ada","grace"];'
-  " print(len(xs)) }", "nested slices"),
  ("quirk-neg-literal-u8", "fn f() -> u8 { ret -1 }"
   " fn main() !io { print(f()) }", "does not fit in u8"),
  ("quirk-literal-binop-u8", "fn main() !io { x := u8(10);"
   " print(x + 300) }", "does not fit in u8"),
+ # --300 is 300: minus chains range-check the true value
+ ("negneg-literal-u8", "fn f() -> u8 { ret --300 }"
+  " fn main() !io { print(f()) }", "does not fit in u8"),
+ ("negneg-literal-arg-u8", "fn f(x:u8) -> u8 { ret x }"
+  " fn main() !io { print(f(--300)) }", "does not fit in u8"),
+ ("negneg-literal-binop-u8", "fn main() !io { x := u8(10);"
+  " print(x + --300) }", "does not fit in u8"),
+ ("negneg-literal-compound-u8", "fn main() !io { x := u8(10);"
+  " x += --300; print(x) }", "does not fit in u8"),
+ ("negneg-literal-i32", "fn f() -> i32 { ret --2147483648 }"
+  " fn main() !io { print(f()) }", "does not fit in i32"),
+ ("literal-too-large", "fn main() !io { print(99999999999999999999) }",
+  "integer literal too large"),
+ ("literal-hex-too-large",
+  "fn main() !io { print(0x10000000000000000) }",
+  "integer literal too large"),
+ # `0x` with no digits (underscores don't count) is an
+ # error, never a silent 0 (tokc.tok) / internal error (py)
+ ("literal-hex-no-digits", "fn main() !io { print(0x) }",
+  "hex literal needs at least one digit after 0x"),
+ ("literal-hex-underscores-only",
+  "fn main() !io { print(0x__) }",
+  "hex literal needs at least one digit after 0x"),
+ ("literal-hex-neg-min",
+  "fn main() !io { print(-0x8000000000000000) }",
+  "does not fit in i64"),
+ # shared 4096 parser nesting cap (both compilers): past it
+ # is a clean error, never a crash/arena corruption
+ ("nesting-parens-too-deep",
+  "fn main() !io { print(" + "(" * 5000 + "1" + ")" * 5000 + ") }",
+  "expression nested too deeply"),
+ ("nesting-type-too-deep",
+  "fn f(x:" + "[]" * 5000 + "i64) -> i64 { ret 0 }"
+  " fn main() !io { print(1) }",
+  "type nested too deeply"),
+ ("nesting-blocks-too-deep",
+  "fn main() !io { " + "if true { " * 5000 + "print(1) "
+  + " }" * 5000 + " }",
+  "nested too deeply"),
+ ("literal-hex-u8",
+  "fn f(x:u8) -> u8 { ret x }"
+  " fn main() !io { print(f(0xffffffffffffffff)) }",
+  "does not fit in u8"),
+ ("literal-hex-i32",
+  "fn f(x:i32) -> i32 { ret x }"
+  " fn main() !io { print(f(0xffffffff)) }",
+  "does not fit in i32"),
+ ("literal-i64-plus-one",
+  "fn main() !io { x := 9223372036854775808; print(x) }",
+  "does not fit in i64"),
+ ("negneg-literal-i64-plus-one",
+  "fn main() !io { print(--9223372036854775808) }",
+  "does not fit in i64"),
  ("quirk-params9", "fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,"
   "g:i64,h:i64,i:i64) -> i64 { ret a }"
   " fn main() !io { print(f(1,2,3,4,5,6,7,8,9)) }",
@@ -682,6 +1016,18 @@ ERR_CASES = [
  ("err-ok-no-context", "fn main() !io { x := ok(1); print(1) }", "needs a !T context"),
  ("err-double-result", "fn f() -> !!i64 { ret ok(1) } fn main() !io { print(1) }", "one ! is enough"),
  ("err-slice-of-result", "fn f(xs:[]!i64) -> i64 { ret 1 } fn main() !io { print(1) }", "slice of !T"),
+ ("slice-eq-ordering", 'fn main() !io { print("a" < "b") }',
+  "slice equality is == and != only"),
+ ("slice-eq-struct-elem",
+  "struct P{x:i64} fn main() !io { print([P{x:1}] == [P{x:1}]) }",
+  "slice equality needs scalar elements"),
+ ("slice-eq-enum-elem",
+  "enum E{A(i64),B} fn main() !io { print([E.A(1)] == [E.A(1)]) }",
+  "slice equality needs scalar elements"),
+ ("slice-eq-fn-elem",
+  "fn main() !io { hs := [fn(x:i64) -> i64 { ret x }];"
+  " print(hs == hs) }",
+  "slice equality needs scalar elements"),
  ("bitwise-f64", "fn main() !io { print(1.5 & 1) }", "i64-only"),
  ("bitwise-u8", "fn main() !io { x := u8(3); print(x & 1) }", "i64-only"),
  ("bitwise-bool", "fn main() !io { print(true & false) }", "i64-only"),
@@ -696,6 +1042,19 @@ ERR_CASES = [
  ("math-libm-bare", "fn main() !io { print(sin(1.0)) }",
   "target riscv64 has no libm"),
  ("float-mod", "fn main() !io { print(1.5 % 1.0) }", "% needs integers"),
+ ("float-mod-assign", "fn main() !io { x := 7.5; x %= 2.0; print(x) }",
+  "%= needs integers"),
+ ("float-mod-assign-field",
+  "struct P { x:f64 } fn main() !io { p := P{x:7.5}; p.x %= 2.0; print(p.x) }",
+  "%= needs integers"),
+ # identifiers/digits/char literals are ASCII (SPEC §2):
+ # tokc.py used Python str.isalpha/isdigit, accepting é/٣
+ ("unicode-ident", "fn main() !io { caf\u00e9 := 1; print(1) }",
+  "unexpected character"),
+ ("unicode-digit", "fn main() !io { print(\u0663) }",
+  "unexpected character"),
+ ("unicode-char", "fn main() !io { print('\u00e9') }",
+  "char literal is one character"),
  ("float-int-mix", "fn main() !io { x := 1; print(x + 1.5) }", "differ"),
  ("err-match-not-exhaustive", "fn f() -> !i64 { ret ok(1) } fn main() !io { print(match f() { Ok(v) => v }) }", "not exhaustive"),
 
@@ -1101,6 +1460,70 @@ try:
           f"code={r.returncode} stderr={r.stderr!r}")
 except Exception as ex:
     check("arena", False, str(ex)[:200])
+
+tokc_py = os.path.join(os.path.dirname(__file__), "..", "tokc.py")
+# CLI/input errors are clean, never tracebacks (tokc.tok parity):
+# -o/--link without a value, unreadable input
+for cli_name, cli_args, cli_rc, cli_needle in (
+        ("dash-o-missing", ["-o"], 2, "-o needs a value"),
+        ("link-missing", ["--link"], 2, "--link needs a value"),
+        ("input-missing", [os.path.join(TMP, "no-such.tok")],
+         1, "cannot read"),
+        ("input-dir", [TMP], 1, "cannot read")):
+    r = subprocess.run([sys.executable, tokc_py] + cli_args,
+                       capture_output=True, text=True, timeout=30)
+    check("cli-err/" + cli_name,
+          r.returncode == cli_rc and cli_needle in r.stderr
+          and "Traceback" not in r.stderr,
+          f"code={r.returncode} stderr={r.stderr!r}")
+# -o is a base name in both compilers: trailing .elf/.exe/.s/
+# .wasm stripped, .s/.wasm appended; unwritable output is a
+# clean error, never a traceback (tokc.tok parity)
+good_prog = os.path.join(TMP, "dash-o.tok")
+open(good_prog, "w").write('fn main() !io { print(42) }\n')
+for cli_name, cli_args, cli_file in (
+        ("base", ["-o", os.path.join(TMP, "o-base")], "o-base.s"),
+        ("dot-s", ["-o", os.path.join(TMP, "o-dots.s")], "o-dots.s"),
+        ("dot-elf", ["-o", os.path.join(TMP, "o-elf.elf")], "o-elf.s"),
+        ("wasm-base", ["--target", "wasm", "-o",
+                       os.path.join(TMP, "o-wasm")], "o-wasm.wasm"),
+        ("wasm-dot-s", ["--target", "wasm", "-o",
+                        os.path.join(TMP, "o-wasms.s")],
+         "o-wasms.wasm")):
+    r = subprocess.run([sys.executable, tokc_py, good_prog]
+                       + cli_args, capture_output=True, text=True,
+                       timeout=30)
+    check("dash-o/" + cli_name,
+          r.returncode == 0 and os.path.exists(
+              os.path.join(TMP, cli_file)),
+          f"code={r.returncode} stderr={r.stderr!r}")
+for cli_name, cli_args in (
+        ("asm", ["-o", os.path.join(TMP, "no-dir-xyz", "out")]),
+        ("wasm", ["--target", "wasm", "-o",
+                  os.path.join(TMP, "no-dir-xyz", "out")])):
+    r = subprocess.run([sys.executable, tokc_py, good_prog]
+                       + cli_args, capture_output=True, text=True,
+                       timeout=30)
+    check("cannot-write/" + cli_name,
+          r.returncode == 1 and "cannot write" in r.stderr
+          and "Traceback" not in r.stderr,
+          f"code={r.returncode} stderr={r.stderr!r}")
+# raw non-UTF-8 byte in a string/comment: source is bytes,
+# both compilers accept and emit the same string bytes
+raw_prog = os.path.join(TMP, "raw-byte.tok")
+open(raw_prog, "wb").write(
+    b'// \xff\nfn main() !io { print(len("\xff")) }\n')
+r = subprocess.run([sys.executable, tokc_py, raw_prog,
+                    "--target", "x86_64", "--exe",
+                    "-o", os.path.join(TMP, "raw-byte")],
+                   capture_output=True, text=True, timeout=60)
+raw_out = ""
+if r.returncode == 0:
+    raw_out = subprocess.run(
+        [os.path.join(TMP, "raw-byte.elf")],
+        capture_output=True, text=True, timeout=30).stdout
+check("raw-byte-string", r.returncode == 0 and raw_out == "1",
+      f"code={r.returncode} out={raw_out!r} stderr={r.stderr!r}")
 
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)

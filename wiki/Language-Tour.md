@@ -9,7 +9,9 @@ folder; for the formal version see `SPEC.md`.
 Types: `i64`, `i32`, `u8`, `bool`, slices `[]T` (pointer +
 length, always together), and your own structs/enums (below).
 Strings are `[]u8`, not NUL-terminated. Char literals like `'a'`
-are `u8`.
+are `u8` — exactly one byte, so `'é'` is an error (write `"é"`);
+identifiers and digits are ASCII only. Source is bytes: a raw
+non-UTF-8 byte in a string/comment round-trips unchanged.
 
 **No implicit conversions, ever.** Binary operators need both
 sides the same type; convert explicitly with `i64(x)`, `i32(x)`,
@@ -24,7 +26,7 @@ with a message and exit code 1. There is no undefined behaviour.
 
 ```tok
 x := 41          // declare, type inferred (i64)
-x += 1           // also -=  *=
+x += 1           // also -=  *=  /=  %=  (bitwise &= |= ^= <<= >>=)
 ```
 
 Top-level `name := expr` declares a mutable global, initialised
@@ -80,6 +82,13 @@ part := sub(xs, 1, 3)     // bounds-checked view
 word := "assembly"        // []u8
 ```
 
+The empty literal `[]` takes its slice type from context —
+`f([])`, `ret []`, `xs = []`, `xs == []`
+(`examples/empty-slices.tok`); with no context (`x := []`) it
+is an error and `alloc(T, 0)` names the type. Trailing commas
+are allowed in every comma-separated list (`[1, 2,]`,
+`f(a, b,)`).
+
 Allocation is from one bump arena (64 MiB by default;
 `--arena-mib N`, 1..4096, sizes it): no garbage
 collection, no per-object free, exhaustion traps. Indexing is
@@ -119,9 +128,10 @@ struct to C as a real pointer. See `examples/structs.tok`.
 
 ## What is not there yet
 
-Raw pointers and named arenas,
-nested slices, and named arenas are specified but not
-implemented. Modules (`use`), error values (`!T`, `?`) and
+Raw pointers
+and named arenas are specified but not implemented. Nested
+slices (`[][]u8`) have landed — see
+`examples/nested-slices.tok`. Modules (`use`), error values (`!T`, `?`) and
 floats (`f64`) and closures/fn values have landed — see
 `examples/modules/`, `examples/errors.tok`,
 `examples/floats.tok`, `examples/closures.tok`. See [[FAQ]] and

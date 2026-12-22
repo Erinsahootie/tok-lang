@@ -62,6 +62,31 @@ CASES = [
               ' print(fmin(1.0, 2.0)); print(" ");'
               ' print(1.0 / fmax(-0.0, 0.0)); print(" ");'
               ' print(sqrt(-1.0)); print("\\n") }'),
+    # float-prelude parity: bare builtin name as a variable
+    # injects nothing; a call split by a comment still does
+    ("math-name-var", "fn main() !io { s := 0;"
+                      " for round in 0..4 { s += round }"
+                      ' print(s); print("\\n") }'),
+    ("math-call-comment", "fn main() !io { print(sqrt // root\n"
+                          ' (2)); print("\\n") }'),
+    # `_` before `.`/`e` still lexes as a float: both
+    # compilers must inject the print prelude (byte parity)
+    ("float-underscore-literals",
+     'fn main() !io { print(1_e5); print(" "); print(1_.5);'
+     ' print(" "); print(1_000.5); print("\\n") }'),
+    # >100 declared types (tokc.tok type-band re-encode) and
+    # deep nesting under the shared 4096 parser cap: wasm
+    # bytes must stay identical between compilers
+    ("many-types",
+     "\n".join(f"struct S{i} {{ x:i64 }}" for i in range(300))
+     + " fn main() !io { a := S250{x:7}; xs := alloc(S250,2);"
+     + " xs[1] = a; print(xs[1].x); print(\"\\n\") }"),
+    ("deep-parens",
+     "fn main() !io { print(" + "(" * 500 + "42" + ")" * 500
+     + "); print(\"\\n\") }"),
+    ("deep-neg-chain",
+     "fn main() !io { print(" + "-" * 2000 + "42);"
+     " print(\"\\n\") }"),
     ("fib", "fn fib(n:i64) -> i64 { if n < 2 { ret n }"
             " ret fib(n-1) + fib(n-2) }"
             'fn main() !io { print(fib(20)); print("\\n") }'),
@@ -225,6 +250,58 @@ CASES += [
      "   ret fn(b:i64) -> i64 { ret a + b } };"
      '  print(apply([1,2,3], fn(x) { ret x * x })); print(" ");'
      '  print(nested(20)(22)); print("\\n") }'),
+]
+CASES += [
+    ("nested-slices",
+     'names := ["ada", "grace", "edsger"]'
+     " fn longest(xs:[][]u8) -> []u8 { best := xs[0];"
+     "  for s in xs { if len(s) > len(best) { best = s } }"
+     "  ret best }"
+     ' fn main() !io { print(longest(names)); print(" ");'
+     " m := [[1, 2], [3, 4, 5]]; total := 0;"
+     " for row in m { for v in row { total += v } }"
+     ' print(total); print(" ");'
+     " table := alloc([]u8, 2); table[0] = \"hi\";"
+     ' print(table[0]); print("\\n") }'),
+    ("slice-eq",
+     'fn main() !io { print("hi" == "hi"); print(" ");'
+     ' print([1, 2, 3] != [1, 2, 4]); print(" ");'
+     ' print([1.5, -0.0] == [1.5, 0.0]); print(" ");'
+     ' nan := 0.0 / 0.0; xs := [nan]; print(xs == xs);'
+     ' print(" "); print(xs != xs); print("\\n") }'),
+    # context-typed empty array literal + trailing commas:
+    # byte parity with tokc.tok is checked when TOK_WASM_TOKC
+    # is set, observables against native always
+    ("empty-array-context",
+     "struct P { xs:[]i64, name:[]u8 }\n"
+     "enum E { Rows([][]u8), None }\n"
+     "fn f(xs:[]i64) -> i64 { ret len(xs) }\n"
+     "fn g() -> []u8 { ret [] }\n"
+     "fn h() -> ![]i64 { ret ok([]) }\n"
+     "fn main() !io { print(f([])); print(\" \");"
+     " print(len(g())); print(\" \"); xs := [1, 2]; xs = [];"
+     " print(xs == []); print(\" \"); print([] == xs);"
+     " print(\" \"); p := P{xs:[], name:[]};"
+     " print(len(p.xs) + len(p.name)); print(\" \");"
+     " e := E.Rows([[], \"a\"]);"
+     " print(match e { Rows(r) => len(r[0]) + len(r[1]),"
+     " None => 9 }); print(\" \");"
+     " print(match h() { Ok(v) => len(v), Err(c) => c });"
+     " print(\" \"); m := [[], [1, 2], []];"
+     " print(len(m[0]) + len(m[1]) + len(m[2]));"
+     ' print("\\n") }'),
+    ("trailing-commas",
+     "struct P { x:i64, y:i64, }\n"
+     "enum E { A(i64), B, }\n"
+     "fn f(a:i64, b:i64,) -> i64 { ret a + b }\n"
+     "fn apply(cb:fn(i64,) -> i64,) -> i64 { ret cb(3,) }\n"
+     "fn main() !io { xs := [1, 2, 3,]; p := P{x:1, y:2,};"
+     " e := E.A(4,); print(f(xs[0], p.y,)); print(\" \");"
+     " print(apply(fn(n:i64,) -> i64 { ret n * 2 }));"
+     " print(\" \"); print(apply(fn(n,) { ret n + 1 }));"
+     " print(\" \"); ys := alloc(i64, 2,); print(len(ys));"
+     " print(\" \");"
+     ' print(match e { A(v) => v, B => 0, }); print("\\n") }'),
 ]
 TRAP_CASES = [
     ("trap-bounds", 'fn main() !io { xs := [1,2,3];'

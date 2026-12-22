@@ -28,12 +28,12 @@ line_starts := alloc(i64, 16384)
 nlines := 0
 prog := alloc(u8, 8388608)
 prog_len := 0
-inc_pool := alloc(u8, 65536)
+inc_pool := alloc(u8, 524288)
 inc_pool_len := 0
-inc_off := alloc(i64, 1024)
-inc_len := alloc(i64, 1024)
+inc_off := alloc(i64, 4096)
+inc_len := alloc(i64, 4096)
 ninc := 0
-stk := alloc(i64, 256)
+stk := alloc(i64, 4096)
 nstk := 0
 
 // token kinds: keywords 10.., two-char symbols 30..,
@@ -89,6 +89,7 @@ tlen := alloc(i64, 131072)
 tline := alloc(i64, 131072)
 ntoks := 0
 pos := 0
+parse_depth := 0  // shared parser nesting cap (both compilers)
 
 // AST node tags
 ND_BLOCK := 1
@@ -144,9 +145,14 @@ nnodes := 0
 
 // type codes: void 0, i64 1, i32 2, u8 3, bool 4, int-literal 5,
 // f64 6 (value travels as its bits in the primary register),
-// slice of T is 100 + code(T), declared struct/enum is 200 + index
-// (so a slice of a struct is 300 + index), result !T is 500 + code(T)
-// (tag at 0: 0=Ok, 1=Err; payload at 8, Err payload is an i64 code)
+// slice of a scalar is 100 + code(T), declared struct/enum is
+// 1000 + index (index < 1024, so 1000..2023), result !T of a
+// scalar or scalar slice is 500 + code(T) (tag at 0: 0=Ok, 1=Err;
+// payload at 8, Err payload is an i64 code). Slice/result of a
+// declared type has no arithmetic band (100 + (1000 + i) would
+// collide), so it interns as a composite type (30000 + index),
+// like nested slices. The old 200 + index band silently broke
+// every declared type past the hundredth.
 TY_VOID := 0
 TY_I64 := 1
 TY_I32 := 2
@@ -173,10 +179,10 @@ any_extern := false
 any_export := false
 lib_mode := false
 nfns := 0
-pname_off := alloc(i64, 8192)
-pname_len := alloc(i64, 8192)
-pty := alloc(i64, 8192)
-pslot := alloc(i64, 8192)
+pname_off := alloc(i64, 32768)
+pname_len := alloc(i64, 32768)
+pty := alloc(i64, 32768)
+pslot := alloc(i64, 32768)
 nparams := 0
 
 // declared type table (structs/enums) + member pool.
@@ -192,11 +198,11 @@ tsize := alloc(i64, 1024)
 talign := alloc(i64, 1024)
 tdone := alloc(i64, 1024)
 ntypes := 0
-mname_off := alloc(i64, 8192)
-mname_len := alloc(i64, 8192)
-mty := alloc(i64, 8192)
-moff := alloc(i64, 8192)
-mtag := alloc(i64, 8192)
+mname_off := alloc(i64, 32768)
+mname_len := alloc(i64, 32768)
+mty := alloc(i64, 32768)
+moff := alloc(i64, 32768)
+mtag := alloc(i64, 32768)
 nmembers := 0
 
 // global table
@@ -208,12 +214,12 @@ gdone := alloc(i64, 1024)
 nglobals := 0
 
 // local scope stack (checker, layout and codegen share it in turn)
-lname_off := alloc(i64, 8192)
-lname_len := alloc(i64, 8192)
-lty := alloc(i64, 8192)
-lslot := alloc(i64, 8192)
+lname_off := alloc(i64, 32768)
+lname_len := alloc(i64, 32768)
+lty := alloc(i64, 32768)
+lslot := alloc(i64, 32768)
 ltop := 0
-scope_starts := alloc(i64, 1024)
+scope_starts := alloc(i64, 16384)
 scope_depth := 0
 
 // closure params live in the shared param pool; cl_p0/cl_np
@@ -226,24 +232,24 @@ fcap0 := alloc(i64, 1024)
 fncap := alloc(i64, 1024)
 fenvty := alloc(i64, 1024)
 fwrap := alloc(i64, 1024)
-cap_off := alloc(i64, 8192)
-cap_len := alloc(i64, 8192)
-cap_ty := alloc(i64, 8192)
-cap_slot := alloc(i64, 8192)
+cap_off := alloc(i64, 32768)
+cap_len := alloc(i64, 32768)
+cap_ty := alloc(i64, 32768)
+cap_slot := alloc(i64, 32768)
 ncap := 0
 synth_n := 0
 synth_off := 0
 synth_len := 0
 env_param_off := 0
 env_param_len := 0
-fv_off := alloc(i64, 1024)
-fv_len := alloc(i64, 1024)
+fv_off := alloc(i64, 16384)
+fv_len := alloc(i64, 16384)
 fv_n := 0
-fr_off := alloc(i64, 256)
-fr_len := alloc(i64, 256)
+fr_off := alloc(i64, 16384)
+fr_len := alloc(i64, 16384)
 fr_n := 0
-ro_off := alloc(i64, 256)
-ro_len := alloc(i64, 256)
+ro_off := alloc(i64, 16384)
+ro_len := alloc(i64, 16384)
 ro_n := 0
 // fn value type signatures, interned: type code 10000 + index.
 // Slice of fn is 20000 + index, result !fn is 11000 + index,
@@ -252,15 +258,27 @@ sig_p0 := alloc(i64, 1024)
 sig_np := alloc(i64, 1024)
 sig_ret := alloc(i64, 1024)
 sig_io := alloc(i64, 1024)
-sig_pty := alloc(i64, 8192)
+sig_pty := alloc(i64, 32768)
 nsigs := 0
 nsigparams := 0
+// composite types the arithmetic bands cannot encode (nested
+// slices [][]T and results of them ![][]T), interned like fn
+// sigs: type code 30000 + index, kind 1 = slice, 2 = result,
+// inner = element/payload type code. Legacy encodings above
+// are unchanged, so existing programs compile identically.
+comp_kind := alloc(i64, 32768)
+comp_inner := alloc(i64, 32768)
+ncomp := 0
 cur_fn := 0 - 1
 cur_ret := 0
 cur_io := false
 checking_global := false
+// lit_value scratch: signed literal value through a minus chain
+lit_have := false
+lit_val := 0
+lit_over := false
 match_stmt_ok := false
-match_seen := alloc(i64, 1024)
+match_seen := alloc(i64, 32768)
 loop_depth := 0
 
 // codegen state
@@ -271,13 +289,13 @@ cur_sret_slot := 0
 cur_ret_ty := 0
 frame_size := 0
 next_off := 0
-break_labels := alloc(i64, 1024)
-cont_labels := alloc(i64, 1024)
+break_labels := alloc(i64, 16384)
+cont_labels := alloc(i64, 16384)
 loop_top := 0
-prov_soff := alloc(i64, 256)
-prov_slen := alloc(i64, 256)
-prov_ioff := alloc(i64, 256)
-prov_ilen := alloc(i64, 256)
+prov_soff := alloc(i64, 16384)
+prov_slen := alloc(i64, 16384)
+prov_ioff := alloc(i64, 16384)
+prov_ilen := alloc(i64, 16384)
 prov_top := 0
 // register allocation (opt): scalar params/locals/loop vars in
 // callee-saved registers, encoded as slot >= 1000000 + index.
@@ -297,17 +315,47 @@ used_fregs := alloc(i64, 8)
 fhome_slots := alloc(i64, 8)
 fsave_slots := alloc(i64, 8)
 nused_fregs := 0
-strtab_off := alloc(i64, 8192)
-strtab_len := alloc(i64, 8192)
+strtab_off := alloc(i64, 32768)
+strtab_len := alloc(i64, 32768)
 nstrs := 0
 numbuf := alloc(u8, 40)
 
 // ------------------------------------------------------------- errors
+// Diagnostics mirror tokc.py: "tokc: FILE: line N: msg" (the
+// file part once main knows the input; no line part when the
+// error has no line, e.g. no main function).
+input_name := ""
 fn die(line:i64, msg:[]u8) !io {
-  eprint("tokc: line ")
-  eprint(line)
-  eprint(": ")
+  die_head(line)
   eprint(msg)
+  eprint("\n")
+  exit(1)
+}
+// die with a source name spliced in (two helpers: a slice is
+// two argument registers, so pre+name+post would need seven)
+fn die_head(line:i64) !io {
+  eprint("tokc: ")
+  if len(input_name) > 0 {
+    eprint(input_name)
+    eprint(": ")
+  }
+  if line > 0 {
+    eprint("line ")
+    eprint(line)
+    eprint(": ")
+  }
+}
+fn die_name(line:i64, pre:[]u8, off:i64, n:i64) !io {
+  die_head(line)
+  eprint(pre)
+  eprint(sub(src, off, off + n))
+  eprint("\n")
+  exit(1)
+}
+fn die_name_post(line:i64, off:i64, n:i64, post:[]u8) !io {
+  die_head(line)
+  eprint(sub(src, off, off + n))
+  eprint(post)
   eprint("\n")
   exit(1)
 }
@@ -327,10 +375,10 @@ fn prog_put(s:[]u8) !io {
     prog_len += 1
   }
 }
-fn path_norm(p:[]u8) -> []u8 {
+fn path_norm(p:[]u8) -> []u8 !io {
   abs := len(p) > 0 && p[0] == '/'
-  segs_off := alloc(i64, 256)
-  segs_len := alloc(i64, 256)
+  segs_off := alloc(i64, 4096)
+  segs_len := alloc(i64, 4096)
   nseg := 0
   i := 0
   for i <= len(p) {
@@ -344,12 +392,14 @@ fn path_norm(p:[]u8) -> []u8 {
           p[segs_off[nseg - 1]] == '.') {
         nseg -= 1
       } else if !abs {
+        if nseg >= 4096 { die(0, "path has too many segments") }
         segs_off[nseg] = i
         segs_len[nseg] = n
         nseg += 1
       }
     } else if n > 0 {
-      segs_off[nseg] = i
+      if nseg >= 4096 { die(0, "path has too many segments") }
+        segs_off[nseg] = i
       segs_len[nseg] = n
       nseg += 1
     }
@@ -377,7 +427,7 @@ fn path_dir(p:[]u8) -> []u8 {
   if last == 0 { ret "/" }
   ret sub(p, 0, last)
 }
-fn path_join(dir:[]u8, rel:[]u8) -> []u8 {
+fn path_join(dir:[]u8, rel:[]u8) -> []u8 !io {
   if len(rel) > 0 && rel[0] == '/' { ret path_norm(rel) }
   if lit_eq(dir, ".") { ret path_norm(rel) }
   buf := alloc(u8, len(dir) + len(rel) + 2)
@@ -396,7 +446,11 @@ fn inc_find(p:[]u8) -> i64 {
   }
   ret 0 - 1
 }
-fn inc_add(p:[]u8) -> i64 {
+fn inc_add(p:[]u8) -> i64 !io {
+  if ninc >= 4096 { die(0, "too many use files") }
+  if inc_pool_len + len(p) > 524288 {
+    die(0, "use paths too long in total")
+  }
   inc_off[ninc] = inc_pool_len
   inc_len[ninc] = len(p)
   for i in 0..len(p) {
@@ -405,6 +459,15 @@ fn inc_add(p:[]u8) -> i64 {
   }
   ninc += 1
   ret ninc - 1
+}
+// Line the next expanded line will occupy, so a bad use line
+// reports the same line tokc.py's parse error does.
+fn prog_line() -> i64 {
+  n := 1
+  for i in 0..prog_len {
+    if prog[i] == 10 { n += 1 }
+  }
+  ret n
 }
 fn expand_use(text:[]u8, dir:[]u8) !io {
   leading := true
@@ -425,16 +488,16 @@ fn expand_use(text:[]u8, dir:[]u8) !io {
       k := a + 3
       for k < b && (line[k] == ' ' || line[k] == 9) { k += 1 }
       if k >= b || line[k] != '"' {
-        die(0, "bad use line, want: use \"path.tok\"")
+        die(prog_line(), "bad use line, want: use \"path.tok\"")
       }
       q := k + 1
       for q < b && line[q] != '"' { q += 1 }
-      if q >= b { die(0, "bad use line, unterminated path") }
+      if q >= b { die(prog_line(), "bad use line, unterminated path") }
       path = sub(line, k + 1, q)
       r := q + 1
       for r < b && (line[r] == ' ' || line[r] == 9) { r += 1 }
       if r < b && !(r + 1 < b && line[r] == '/' && line[r + 1] == '/') {
-        die(0, "bad use line, trailing junk")
+        die(prog_line(), "bad use line, trailing junk")
       }
       is_use = true
     }
@@ -444,7 +507,21 @@ fn expand_use(text:[]u8, dir:[]u8) !io {
       if idx >= 0 {
         for s in 0..nstk {
           if stk[s] == idx {
-            eprint("tokc: use cycle involving ")
+            // mirror tokc.py: "tokc: FILE: use cycle: a -> b -> a"
+            // (stk[0] is the main file, which tokc.py leaves out
+            // of the chain unless it uses itself)
+            die_head(0)
+            eprint("use cycle: ")
+            if nstk == 1 {
+              eprint(full)
+              eprint(" -> ")
+            } else {
+              for t in 1..nstk {
+                eprint(sub(inc_pool, inc_off[stk[t]],
+                           inc_off[stk[t]] + inc_len[stk[t]]))
+                eprint(" -> ")
+              }
+            }
             eprint(full)
             eprint("\n")
             exit(1)
@@ -454,12 +531,16 @@ fn expand_use(text:[]u8, dir:[]u8) !io {
       } else {
         content := readfile(full)
         if len(content) == 0 {
-          eprint("tokc: use: cannot read ")
+          // readfile cannot tell missing from empty (empty is
+          // failure by design); say both, tokc.py distinguishes
+          die_head(0)
+          eprint("use: cannot read ")
           eprint(full)
-          eprint("\n")
+          eprint(" (missing or empty)\n")
           exit(1)
         }
         idx = inc_add(full)
+        if nstk >= 4096 { die(0, "use nested too deeply") }
         stk[nstk] = idx
         nstk += 1
         prog_put("// ---- use ")
@@ -645,9 +726,7 @@ fn inject_libm() !io {
     if ar == 0 { continue }
     if find_fn(noff[ndx], nnlen[ndx]) >= 0 { continue }
     if !lib_mode && (target == 0 || target == 5) {
-      eprint("tokc: line ")
-      eprint(nline[ndx])
-      eprint(": ")
+      die_head(nline[ndx])
       eprint(sub(src, noff[ndx], noff[ndx] + nnlen[ndx]))
       if target == 0 {
         eprint(" is a libm builtin and target riscv64 has no libm (no libc); use a stage-1 builtin (sqrt/fabs/floor/ceil/round/trunc/fmin/fmax), declare the extern fn yourself and provide it, or build --lib for a host that links libm\n")
@@ -673,6 +752,7 @@ fn inject_libm() !io {
     fnode0[f] = nnodes
     fnode1[f] = nnodes
     for i in 0..ar {
+      if nparams >= 32768 { die(0, "too many parameters") }
       pname_off[nparams] = noff[ndx]
       pname_len[nparams] = nnlen[ndx]
       pty[nparams] = TY_F64
@@ -683,36 +763,67 @@ fn inject_libm() !io {
 }
 fn is_int_ty(ty:i64) -> bool { ret ty >= 1 && ty <= 3 }
 fn is_fn_ty(ty:i64) -> bool { ret ty >= 10000 && ty < 11000 }
+fn is_comp_ty(ty:i64) -> bool {
+  ret ty >= 30000 && ty < 30000 + ncomp
+}
 fn is_result_ty(ty:i64) -> bool {
   ret (ty >= 500 && ty < 1000) || (ty >= 11000 && ty < 12000) ||
-      (ty >= 21000 && ty < 22000)
+      (ty >= 21000 && ty < 22000) ||
+      (is_comp_ty(ty) && comp_kind[ty - 30000] == 2)
+}
+fn is_decl_ty(ty:i64) -> bool {
+  ret ty >= 1000 && ty < 2024
 }
 fn is_agg_ty(ty:i64) -> bool {
-  ret (ty >= 200 && ty < 300) || is_result_ty(ty)
+  ret is_decl_ty(ty) || is_result_ty(ty)
 }
 fn is_slice_ty(ty:i64) -> bool {
-  ret (ty >= 100 && ty < 200) || (ty >= 300 && ty < 400) ||
-      (ty >= 20000 && ty < 21000)
+  ret (ty >= 100 && ty < 200) ||
+      (ty >= 20000 && ty < 21000) ||
+      (is_comp_ty(ty) && comp_kind[ty - 30000] == 1)
+}
+fn intern_comp_ty(kind:i64, inner:i64) -> i64 !io {
+  for i in 0..ncomp {
+    if comp_kind[i] == kind && comp_inner[i] == inner {
+      ret 30000 + i
+    }
+  }
+  if ncomp >= 32768 { die(0, "too many composite types") }
+  i := ncomp
+  ncomp += 1
+  comp_kind[i] = kind
+  comp_inner[i] = inner
+  ret 30000 + i
 }
 fn is_fat_ty(ty:i64) -> bool {
   ret is_slice_ty(ty) || is_fn_ty(ty)
 }
-fn slice_ty(et:i64) -> i64 {
+fn slice_ty(et:i64) -> i64 !io {
   if is_fn_ty(et) { ret 20000 + (et - 10000) }
+  // slice of a slice, composite or declared type has no
+  // arithmetic band: 100 + code(T) would collide
+  if is_slice_ty(et) || is_comp_ty(et) || is_decl_ty(et) {
+    ret intern_comp_ty(1, et)
+  }
   ret 100 + et
 }
 fn elem_ty(ty:i64) -> i64 {
+  if is_comp_ty(ty) { ret comp_inner[ty - 30000] }
   if ty >= 20000 && ty < 21000 { ret 10000 + (ty - 20000) }
   ret ty - 100
 }
-fn result_ty(inner:i64) -> i64 {
+fn result_ty(inner:i64) -> i64 !io {
   if inner >= 20000 && inner < 21000 {
     ret 21000 + (inner - 20000)
   }
   if is_fn_ty(inner) { ret 11000 + (inner - 10000) }
+  if is_comp_ty(inner) || is_decl_ty(inner) {
+    ret intern_comp_ty(2, inner)
+  }
   ret 500 + inner
 }
 fn inner_ty(ty:i64) -> i64 {
+  if is_comp_ty(ty) { ret comp_inner[ty - 30000] }
   if ty >= 21000 && ty < 22000 { ret 20000 + (ty - 21000) }
   if ty >= 11000 && ty < 12000 { ret 10000 + (ty - 11000) }
   ret ty - 500
@@ -735,6 +846,9 @@ fn intern_fn_ty(pts:[]i64, np:i64, ret_ty:i64, io:i64) -> i64 !io {
     }
   }
   if nsigs >= 1024 { die(0, "too many fn types") }
+  if nsigparams + np > 32768 {
+    die(0, "too many fn type parameters")
+  }
   i := nsigs
   nsigs += 1
   sig_p0[i] = nsigparams
@@ -748,7 +862,8 @@ fn intern_fn_ty(pts:[]i64, np:i64, ret_ty:i64, io:i64) -> i64 !io {
   ret 10000 + i
 }
 fn fn_ty_of_fn(f:i64) -> i64 !io {
-  pts := alloc(i64, 64)
+  if fnparams[f] > 256 { die(fline[f], "too many parameters") }
+  pts := alloc(i64, 256)
   for i in 0..fnparams[f] { pts[i] = pty[fparam0[f] + i] }
   ret intern_fn_ty(pts, fnparams[f], fret[f], fio[f])
 }
@@ -761,7 +876,7 @@ fn esize(ty:i64) -> i64 {
     if mx < 8 { mx = 8 }
     ret (8 + mx + 7) / 8 * 8
   }
-  if ty >= 200 && ty < 300 { ret tsize[ty - 200] }
+  if is_decl_ty(ty) { ret tsize[ty - 1000] }
   ret 1
 }
 fn ealign(ty:i64) -> i64 {
@@ -769,7 +884,7 @@ fn ealign(ty:i64) -> i64 {
   if ty == TY_I32 { ret 4 }
   if is_fat_ty(ty) { ret 8 }
   if is_result_ty(ty) { ret 8 }
-  if ty >= 200 && ty < 300 { ret talign[ty - 200] }
+  if is_decl_ty(ty) { ret talign[ty - 1000] }
   ret 1
 }
 fn reg_slots(ty:i64) -> i64 {
@@ -858,20 +973,44 @@ fn lex() !io {
     if is_digit(c) {
       j := i
       v := 0
+      // magnitude cap 2^63 (for -9223372036854775808); a bigger
+      // literal is a compile error, never a silent wrap. v < 0
+      // means the magnitude already reached 2^63 exactly.
+      too_big := false
+      hex_big := false
+      hex_digits := 0
       if c == '0' && i + 1 < n && src[i + 1] == 'x' {
+        // hex is a 64-bit pattern: 0xffff... is -1, 0x8000...
+        // is -9223372036854775808 (Erin 2026-12-22); v wraps
+        // into the signed value. Decimal keeps the 2^63 cap.
+        // More than 16 significant digits does not fit, and
+        // at least one digit must follow 0x (`0x`/`0x_` alone
+        // is an error, never a silent 0).
         j = i + 2
+        sig := 0
+        started := false
         for j < n {
           d := src[j]
           if d == '_' { j += 1; continue }
-          if is_digit(d) { v = v * 16 + i64(d - '0') }
-          else if d >= 'a' && d <= 'f' { v = v * 16 + i64(d - 'a') + 10 }
-          else if d >= 'A' && d <= 'F' { v = v * 16 + i64(d - 'A') + 10 }
-          else { break }
+          dgt := 0 - 1
+          if is_digit(d) { dgt = i64(d - '0') }
+          else if d >= 'a' && d <= 'f' { dgt = i64(d - 'a') + 10 }
+          else if d >= 'A' && d <= 'F' { dgt = i64(d - 'A') + 10 }
+          if dgt < 0 { break }
+          hex_digits += 1
+          if started || dgt != 0 { started = true; sig += 1 }
+          if sig > 16 { hex_big = true } else { v = v * 16 + dgt }
           j += 1
         }
       } else {
         for j < n && (is_digit(src[j]) || src[j] == '_') {
-          if src[j] != '_' { v = v * 10 + i64(src[j] - '0') }
+          if src[j] != '_' {
+            dgt := i64(src[j] - '0')
+            if v < 0 || v > 922337203685477580 ||
+               (v == 922337203685477580 && dgt > 8) {
+              too_big = true
+            } else { v = v * 10 + dgt }
+          }
           j += 1
         }
         // 1.5 / 1e10 / 1.5e-3; '.' joins only before a digit,
@@ -896,6 +1035,16 @@ fn lex() !io {
           i = j
           continue
         }
+      }
+      if c == '0' && i + 1 < n && src[i + 1] == 'x' &&
+         hex_digits == 0 {
+        die(line, "hex literal needs at least one digit after 0x")
+      }
+      if hex_big {
+        die(line, "integer literal too large (hex max 0xffffffffffffffff, a 64-bit pattern)")
+      }
+      if too_big {
+        die(line, "integer literal too large (max magnitude 9223372036854775808, for -9223372036854775808)")
       }
       add_tok(TK_INT, v, i, j - i, line)
       i = j
@@ -1042,6 +1191,18 @@ fn add_child(parent:i64, child:i64) {
   nlast[parent] = child
 }
 fn parse_type() -> i64 !io {
+  // Parser recursion cap, mirrored in tokc.py: the Tok
+  // stack is 16 MiB of BSS next to the arena, so unbounded
+  // nesting (parens, blocks, slice types) corrupts memory
+  // instead of erroring. 4096 nested parse_expr/parse_stmt/
+  // parse_type frames along one path, then a clean error.
+  parse_depth += 1
+  if parse_depth > 4096 { die(tline[pos], "type nested too deeply") }
+  r := parse_type_inner()
+  parse_depth -= 1
+  ret r
+}
+fn parse_type_inner() -> i64 !io {
   if accept(sym('!')) {
     if pk() == TK_ID && src_eq(toff[pos], tlen[pos], "void") {
       die(tline[pos], "!void is not a type")
@@ -1055,21 +1216,22 @@ fn parse_type() -> i64 !io {
   if accept(sym('[')) {
     expect(sym(']'), "expected ] in slice type")
     et := parse_type()
-    if is_slice_ty(et) { die(tline[pos], "nested slices are not in the subset") }
     if is_result_ty(et) { die(tline[pos], "slice of !T is not in the subset") }
     ret slice_ty(et)
   }
   if accept(TK_FN) {
     // fn value type: fn(i64,i64) -> i64 / fn(i64) !io
     expect(sym('('), "expected ( in fn type")
-    pts := alloc(i64, 64)
+    pts := alloc(i64, 256)
     np := 0
     if !accept(sym(')')) {
       for true {
+        if np >= 256 { die(tline[pos], "too many fn type parameters") }
         pts[np] = parse_type()
         np += 1
         if accept(sym(')')) { break }
         expect(sym(','), "expected , or ) in fn type")
+        if accept(sym(')')) { break }  // trailing comma
       }
     }
     ret_ty := TY_VOID
@@ -1112,7 +1274,7 @@ fn parse_type() -> i64 !io {
     tnmem[ti] = 0
     tdone[ti] = 0
   }
-  ret 200 + ti
+  ret 1000 + ti
 }
 fn check_new_name(off:i64, n:i64, line:i64) !io {
   if is_builtin(off, n) { die(line, "name is a builtin name") }
@@ -1164,7 +1326,7 @@ fn parse_type_decl(kind:i64) !io {
         mtyv = parse_type()
         expect(sym(')'), "expected ) after variant payload type")
       }
-      if nmembers >= 8192 { die(line, "too many fields/variants") }
+      if nmembers >= 32768 { die(line, "too many fields/variants") }
       mname_off[nmembers] = toff[mt]
       mname_len[nmembers] = tlen[mt]
       mty[nmembers] = mtyv
@@ -1234,9 +1396,11 @@ fn parse_fn() !io {
       ty := parse_type()
       for i in fparam0[f]..nparams {
         if name_eq(toff[pt], tlen[pt], pname_off[i], pname_len[i]) {
-          die(tline[pt], "duplicate parameter")
+          die_name(tline[pt], "duplicate parameter ",
+                    toff[pt], tlen[pt])
         }
       }
+      if nparams >= 32768 { die(line, "too many parameters") }
       pname_off[nparams] = toff[pt]
       pname_len[nparams] = tlen[pt]
       pty[nparams] = ty
@@ -1245,6 +1409,7 @@ fn parse_fn() !io {
       fnparams[f] += 1
       if accept(sym(')')) { break }
       expect(sym(','), "expected , or ) in parameters")
+      if accept(sym(')')) { break }  // trailing comma
     }
   }
   if accept(TK_ARROW) { fret[f] = parse_type() }
@@ -1278,6 +1443,13 @@ fn parse_block() -> i64 !io {
   ret blk
 }
 fn parse_stmt() -> i64 !io {
+  parse_depth += 1
+  if parse_depth > 4096 { die(tline[pos], "blocks nested too deeply") }
+  r := parse_stmt_inner()
+  parse_depth -= 1
+  ret r
+}
+fn parse_stmt_inner() -> i64 !io {
   line := tline[pos]
   if accept(TK_RET) {
     ndx := new_node(ND_RET, line)
@@ -1373,7 +1545,15 @@ fn is_assign_op(kind:i64) -> bool {
       kind == TK_XOREQ || kind == TK_SHLEQ || kind == TK_SHREQ ||
       kind == TK_DIVEQ || kind == TK_MODEQ
 }
-fn parse_expr() -> i64 !io { ret parse_or() }
+fn parse_expr() -> i64 !io {
+  parse_depth += 1
+  if parse_depth > 4096 {
+    die(tline[pos], "expression nested too deeply")
+  }
+  r := parse_or()
+  parse_depth -= 1
+  ret r
+}
 fn parse_or() -> i64 !io {
   e := parse_and()
   for pk() == TK_OR {
@@ -1534,6 +1714,7 @@ fn parse_postfix() -> i64 !io {
             add_child(ndx, parse_expr())
             if accept(sym(')')) { break }
             expect(sym(','), "expected , or ) in call")
+            if accept(sym(')')) { break }  // trailing comma
           }
         }
         e = ndx
@@ -1555,6 +1736,7 @@ fn parse_postfix() -> i64 !io {
           add_child(ndx, parse_expr())
           if accept(sym(')')) { break }
           expect(sym(','), "expected , or ) in call")
+          if accept(sym(')')) { break }  // trailing comma
         }
       }
       e = ndx
@@ -1632,6 +1814,9 @@ fn parse_atom() -> i64 !io {
         pt := adv()
         ptyv := 0 - 1
         if accept(sym(':')) { ptyv = parse_type() }
+        if nparams >= 32768 {
+          die(tline[pt], "too many parameters")
+        }
         pname_off[nparams] = toff[pt]
         pname_len[nparams] = tlen[pt]
         pty[nparams] = ptyv
@@ -1640,6 +1825,7 @@ fn parse_atom() -> i64 !io {
         cl_np[ndx] += 1
         if accept(sym(')')) { break }
         expect(sym(','), "expected , or ) in parameters")
+        if accept(sym(')')) { break }  // trailing comma
       }
     }
     if accept(TK_ARROW) {
@@ -1726,14 +1912,16 @@ fn parse_atom() -> i64 !io {
         add_child(ndx, parse_expr())
         if accept(sym(']')) { break }
         expect(sym(','), "expected , or ] in array literal")
+        if accept(sym(']')) { break }  // trailing comma
       }
     }
     ret ndx
   }
   if kind == TK_ID {
     if src_eq(toff[t], tlen[t], "alloc") && pk() == sym('(') &&
-       pk1() == TK_FN {
-      // alloc(fn(i64) -> i64, n): slice of fn values
+       (pk1() == TK_FN || pk1() == sym('[')) {
+      // alloc(fn(i64) -> i64, n) / alloc([]u8, n): slice of
+      // fn values / nested slices
       adv()
       fty := parse_type()
       expect(sym(','), "expected , in alloc")
@@ -1744,6 +1932,7 @@ fn parse_atom() -> i64 !io {
       na[tn] = fty
       add_child(ndx, tn)
       add_child(ndx, parse_expr())
+      accept(sym(','))
       expect(sym(')'), "expected ) in alloc")
       ret ndx
     }
@@ -1756,6 +1945,7 @@ fn parse_atom() -> i64 !io {
           add_child(ndx, parse_expr())
           if accept(sym(')')) { break }
           expect(sym(','), "expected , or ) in call")
+          if accept(sym(')')) { break }  // trailing comma
         }
       }
       ret ndx
@@ -1770,7 +1960,8 @@ fn parse_atom() -> i64 !io {
 }
 
 // ------------------------------------------------------------- checker
-fn push_scope() {
+fn push_scope() !io {
+  if scope_depth >= 16384 { die(0, "blocks nested too deeply") }
   scope_starts[scope_depth] = ltop
   scope_depth += 1
 }
@@ -1778,7 +1969,8 @@ fn pop_scope() {
   scope_depth -= 1
   ltop = scope_starts[scope_depth]
 }
-fn push_local(off:i64, n:i64, ty:i64, slot:i64) {
+fn push_local(off:i64, n:i64, ty:i64, slot:i64) !io {
+  if ltop >= 32768 { die(0, "too many locals in scope") }
   lname_off[ltop] = off
   lname_len[ltop] = n
   lty[ltop] = ty
@@ -1854,25 +2046,27 @@ fn layout_ty_ref(ty:i64, line:i64) !io {
   // lay out aggregates a member type embeds by value; fn and
   // slice members are fat pointers, so their element/parameter
   // aggregates only need to exist, not to be laid out here
-  if ty >= 200 && ty < 300 {
-    if tkind2[ty - 200] < 0 { die(line, "unknown type") }
-    layout_type(ty - 200)
+  if is_decl_ty(ty) {
+    if tkind2[ty - 1000] < 0 { die(line, "unknown type") }
+    layout_type(ty - 1000)
     ret
   }
   if is_result_ty(ty) { layout_ty_ref(inner_ty(ty), line); ret }
   if is_slice_ty(ty) {
     et := elem_ty(ty)
-    if et >= 200 && et < 300 && tkind2[et - 200] < 0 {
+    if is_decl_ty(et) && tkind2[et - 1000] < 0 {
       die(line, "unknown type")
     }
-    if is_fn_ty(et) { layout_ty_ref(et, line) }
+    if is_fn_ty(et) || is_slice_ty(et) || is_result_ty(et) {
+      layout_ty_ref(et, line)
+    }
     ret
   }
   if is_fn_ty(ty) {
     si := ty - 10000
     for i in 0..sig_np[si] {
       pt := sig_pty[sig_p0[si] + i]
-      if pt >= 200 && pt < 300 && tkind2[pt - 200] < 0 {
+      if is_decl_ty(pt) && tkind2[pt - 1000] < 0 {
         die(line, "unknown type")
       }
       if is_result_ty(pt) || is_slice_ty(pt) || is_fn_ty(pt) {
@@ -1880,7 +2074,7 @@ fn layout_ty_ref(ty:i64, line:i64) !io {
       }
     }
     rt := sig_ret[si]
-    if rt >= 200 && rt < 300 && tkind2[rt - 200] < 0 {
+    if is_decl_ty(rt) && tkind2[rt - 1000] < 0 {
       die(line, "unknown type")
     }
     if is_result_ty(rt) || is_slice_ty(rt) || is_fn_ty(rt) {
@@ -1894,7 +2088,7 @@ fn build_types() !io {
   }
   for ti in 0..ntypes { layout_type(ti) }
 }
-fn check_match(e:i64, statement:bool) -> i64 !io {
+fn check_match(e:i64, statement:bool, expected:i64) -> i64 !io {
   line := nline[e]
   scrut := nchild[e]
   st := check_expr(scrut)
@@ -1902,10 +2096,10 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
   if is_fn_ty(st) {
     die(line, "match needs an enum value (fn values have no variants to match)")
   }
-  if !is_res && (!is_agg_ty(st) || tkind2[st - 200] != 1) {
+  if !is_res && (!is_decl_ty(st) || tkind2[st - 1000] != 1) {
     die(line, "match needs an enum value")
   }
-  ti := st - 200
+  ti := st - 1000
   nmem := 2
   if !is_res { nmem = tnmem[ti] }
   result := 0 - 1
@@ -1963,19 +2157,33 @@ fn check_match(e:i64, statement:bool) -> i64 !io {
       }
       check_block(nchild[arm])
       nty[arm] = TY_VOID
+    } else if expected >= 0 && !statement {
+      // ret/argument match: the expected type is the
+      // context for an empty-literal arm
+      fits(expected, nchild[arm], "match arm")
+      nty[arm] = expected
+      result = expected
     } else if ntag[nchild[arm]] == ND_CLOSURE &&
               is_fn_ty(result) && !statement {
       check_closure(nchild[arm], result)
       nty[arm] = result
+    } else if result >= 0 && !statement &&
+              has_empty_array(nchild[arm]) {
+      fits(result, nchild[arm], "match arm")
+      nty[arm] = result
     } else {
       bt := check_expr(nchild[arm])
       nty[arm] = bt
+      if bt == TY_INT && (statement || result < 0) {
+        literal_fits(TY_I64, nchild[arm])
+      }
       if !statement {
         if result < 0 {
           result = bt
           if bt == TY_INT { result = TY_I64 }
         } else if bt == TY_INT {
           if result == TY_F64 {
+            literal_fits(TY_I64, nchild[arm])
             literal_to_float(nchild[arm])
           } else if !is_int_ty(result) {
             die(line, "match arms have different types")
@@ -2040,18 +2248,25 @@ fn is_readonly(off:i64, n:i64) -> bool {
   }
   ret false
 }
-fn fv_ref(off:i64, n:i64) {
+fn fv_bind(off:i64, n:i64) !io {
+  if fv_n >= 16384 { die(0, "too many locals in closure") }
+  fv_off[fv_n] = off
+  fv_len[fv_n] = n
+  fv_n += 1
+}
+fn fv_ref(off:i64, n:i64) !io {
   for i in 0..fv_n {
     if name_eq(off, n, fv_off[i], fv_len[i]) { ret }
   }
   for i in 0..fr_n {
     if name_eq(off, n, fr_off[i], fr_len[i]) { ret }
   }
+  if fr_n >= 16384 { die(0, "too many captured variables") }
   fr_off[fr_n] = off
   fr_len[fr_n] = n
   fr_n += 1
 }
-fn fv_expr(e:i64) {
+fn fv_expr(e:i64) !io {
   if e < 0 { ret }
   tag := ntag[e]
   if tag == ND_VAR { fv_ref(noff[e], nnlen[e]); ret }
@@ -2059,9 +2274,7 @@ fn fv_expr(e:i64) {
     saved := fv_n
     for i in 0..cl_np[e] {
       pp := cl_p0[e] + i
-      fv_off[fv_n] = pname_off[pp]
-      fv_len[fv_n] = pname_len[pp]
-      fv_n += 1
+      fv_bind(pname_off[pp], pname_len[pp])
     }
     fv_block(nchild[e])
     fv_n = saved
@@ -2106,9 +2319,7 @@ fn fv_expr(e:i64) {
     for arm >= 0 {
       saved := fv_n
       if nb[arm] > 0 {
-        fv_off[fv_n] = na[arm]
-        fv_len[fv_n] = nb[arm]
-        fv_n += 1
+        fv_bind(na[arm], nb[arm])
       }
       if nc[arm] != 0 { fv_block(nchild[arm]) }
       else { fv_expr(nchild[arm]) }
@@ -2120,13 +2331,11 @@ fn fv_expr(e:i64) {
   a := nchild[e]
   for a >= 0 { fv_expr(a); a = nnext[a] }
 }
-fn fv_stmt(st:i64) {
+fn fv_stmt(st:i64) !io {
   tag := ntag[st]
   if tag == ND_DECL {
     fv_expr(nchild[st])
-    fv_off[fv_n] = noff[st]
-    fv_len[fv_n] = nnlen[st]
-    fv_n += 1
+    fv_bind(noff[st], nnlen[st])
     ret
   }
   if tag == ND_ASSIGN {
@@ -2146,9 +2355,7 @@ fn fv_stmt(st:i64) {
     fv_expr(nchild[st])
     fv_expr(nnext[nchild[st]])
     saved := fv_n
-    fv_off[fv_n] = noff[st]
-    fv_len[fv_n] = nnlen[st]
-    fv_n += 1
+    fv_bind(noff[st], nnlen[st])
     fv_block(nnext[nnext[nchild[st]]])
     fv_n = saved
     ret
@@ -2156,9 +2363,7 @@ fn fv_stmt(st:i64) {
   if tag == ND_FORSLICE {
     fv_expr(nchild[st])
     saved := fv_n
-    fv_off[fv_n] = noff[st]
-    fv_len[fv_n] = nnlen[st]
-    fv_n += 1
+    fv_bind(noff[st], nnlen[st])
     fv_block(nnext[nchild[st]])
     fv_n = saved
     ret
@@ -2171,20 +2376,18 @@ fn fv_stmt(st:i64) {
   a := nchild[st]
   for a >= 0 { fv_expr(a); a = nnext[a] }
 }
-fn fv_block(blk:i64) {
+fn fv_block(blk:i64) !io {
   saved := fv_n
   st := nchild[blk]
   for st >= 0 { fv_stmt(st); st = nnext[st] }
   fv_n = saved
 }
-fn free_vars_of_closure(e:i64) {
+fn free_vars_of_closure(e:i64) !io {
   fr_n = 0
   fv_n = 0
   for i in 0..cl_np[e] {
     pp := cl_p0[e] + i
-    fv_off[fv_n] = pname_off[pp]
-    fv_len[fv_n] = pname_len[pp]
-    fv_n += 1
+    fv_bind(pname_off[pp], pname_len[pp])
   }
   fv_block(nchild[e])
   fv_n = 0
@@ -2210,7 +2413,8 @@ fn new_synth_fn(line:i64) -> i64 !io {
   fnode1[f] = nnodes
   ret f
 }
-fn add_param(off:i64, n:i64, ty:i64) {
+fn add_param(off:i64, n:i64, ty:i64) !io {
+  if nparams >= 32768 { die(0, "too many parameters") }
   pname_off[nparams] = off
   pname_len[nparams] = n
   pty[nparams] = ty
@@ -2305,7 +2509,8 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
       die(line, "closure parameter count does not match the fn type")
     }
   }
-  pts := alloc(i64, 64)
+  if cl_np[e] > 256 { die(line, "too many closure parameters") }
+  pts := alloc(i64, 256)
   for i in 0..cl_np[e] {
     pp := cl_p0[e] + i
     if src_eq(pname_off[pp], pname_len[pp], "__tok_env") {
@@ -2315,7 +2520,8 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
       pq := cl_p0[e] + j
       if name_eq(pname_off[pp], pname_len[pp],
                  pname_off[pq], pname_len[pq]) {
-        die(line, "duplicate parameter")
+        die_name(line, "duplicate parameter ",
+                  pname_off[pp], pname_len[pp])
       }
     }
     pt := pty[pp]
@@ -2355,6 +2561,7 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
       if src_eq(fr_off[i], fr_len[i], "__tok_env") {
         die(line, "__tok_env is reserved (hidden closure environment)")
       }
+      if ncap >= 32768 { die(line, "too many captures") }
       cap_off[ncap] = fr_off[i]
       cap_len[ncap] = fr_len[i]
       cap_ty[ncap] = lty[li]
@@ -2377,6 +2584,9 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
     tnmem[env_ti] = 0
     tdone[env_ti] = 0
     for i in cap_start..ncap {
+      if nmembers >= 32768 {
+        die(line, "too many fields/variants")
+      }
       mname_off[nmembers] = cap_off[i]
       mname_len[nmembers] = cap_len[i]
       mty[nmembers] = cap_ty[i]
@@ -2417,20 +2627,20 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
   saved_io := cur_io
   saved_loop := loop_depth
   saved_ro := ro_n
-  save_off := alloc(i64, 8192)
-  save_len := alloc(i64, 8192)
-  save_ty := alloc(i64, 8192)
-  save_slot := alloc(i64, 8192)
+  save_off := alloc(i64, saved_ltop + 1)
+  save_len := alloc(i64, saved_ltop + 1)
+  save_ty := alloc(i64, saved_ltop + 1)
+  save_slot := alloc(i64, saved_ltop + 1)
   for i in 0..saved_ltop {
     save_off[i] = lname_off[i]
     save_len[i] = lname_len[i]
     save_ty[i] = lty[i]
     save_slot[i] = lslot[i]
   }
-  save_starts := alloc(i64, 1024)
+  save_starts := alloc(i64, saved_depth + 1)
   for i in 0..saved_depth { save_starts[i] = scope_starts[i] }
-  save_ro_off := alloc(i64, 256)
-  save_ro_len := alloc(i64, 256)
+  save_ro_off := alloc(i64, saved_ro + 1)
+  save_ro_len := alloc(i64, saved_ro + 1)
   for i in 0..saved_ro {
     save_ro_off[i] = ro_off[i]
     save_ro_len[i] = ro_len[i]
@@ -2441,6 +2651,7 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
   loop_depth = 0
   ro_n = 0
   for i in cap_start..ncap {
+    if ro_n >= 16384 { die(line, "too many captured variables") }
     ro_off[ro_n] = cap_off[i]
     ro_len[ro_n] = cap_len[i]
     ro_n += 1
@@ -2486,7 +2697,7 @@ fn check_program() !io {
   for i in 0..nfns {
     if src_eq(fname_off[i], fname_len[i], "main") { main_i = i }
   }
-  if main_i < 0 && !lib_mode { die(1, "no main function") }
+  if main_i < 0 && !lib_mode { die(0, "no main function") }
   if main_i >= 0 {
     if fnparams[main_i] != 0 {
       die(fline[main_i], "main takes no arguments")
@@ -2600,7 +2811,7 @@ fn check_program() !io {
       }
     }
     ty := check_expr(ginit[g])
-    if ty == TY_INT { ty = TY_I64 }
+    if ty == TY_INT { literal_fits(TY_I64, ginit[g]); ty = TY_I64 }
     if ty == TY_VOID { die(nline[ginit[g]], "cannot store void") }
     gty[g] = ty
     gdone[g] = 1
@@ -2636,7 +2847,11 @@ fn check_block(blk:i64) !io {
 }
 fn literal_to_float(e:i64) {
   // int literal in an f64 context: rewrite the node in place
-  // (text kept, .double parses it exactly at assembly time)
+  // (text kept, .double parses it exactly at assembly time).
+  // Hex text must not reach .double (the assembler reads
+  // 0xffff... as a huge float, not the -1 bit pattern); the
+  // float pool emits exact bits for hex, nval keeps the
+  // signed integer value for that.
   if ntag[e] == ND_INT {
     ntag[e] = ND_FLOAT
     na[e] = 0
@@ -2648,10 +2863,97 @@ fn literal_to_float(e:i64) {
     na[e] = 1
     noff[e] = noff[c]
     nnlen[e] = nnlen[c]
+    nval[e] = nval[c]
     nty[e] = TY_F64
   }
 }
+fn lit_value(e:i64) {
+  // Signed value of an int literal through a unary-minus chain,
+  // in lit_have/lit_val; lit_over is +2^63, which fits no integer
+  // type. --300 is 300: each minus flips the sign, so a narrow
+  // context range-checks the true value; wrapping happens only
+  // via an explicit conversion, u8(300).
+  lit_have = false
+  lit_over = false
+  lit_val = 0
+  neg := false
+  for ntag[e] == ND_UN && na[e] == sym('-') {
+    neg = !neg
+    e = nchild[e]
+  }
+  if ntag[e] != ND_INT { ret }
+  lit_have = true
+  if nval[e] == 0 - 9223372036854775807 - 1 {
+    // Decimal magnitude 2^63 wraps to the same bits: only
+    // -9223372036854775808 fits i64. Hex 0x8000... is the
+    // bit pattern for -9223372036854775808 itself, so bare
+    // fits and negating it overflows.
+    is_hex := nnlen[e] > 2 && src[noff[e]] == '0' &&
+              src[noff[e] + 1] == 'x'
+    if is_hex {
+      if neg { lit_over = true } else { lit_val = nval[e] }
+    } else if neg { lit_val = nval[e] } else { lit_over = true }
+    ret
+  }
+  lit_val = nval[e]
+  if neg { lit_val = 0 - lit_val }
+}
+fn has_empty_array(e:i64) -> bool {
+  // an empty array literal nested in an array/match
+  // expression: its type must come from the context
+  // (expected type, sibling element, earlier match arm,
+  // other equality operand), never from itself.
+  // Mirrors Checker._has_empty_array in tokc.py.
+  if ntag[e] == ND_ARRAY {
+    if nchild[e] < 0 { ret true }
+    a := nchild[e]
+    for a >= 0 {
+      if has_empty_array(a) { ret true }
+      a = nnext[a]
+    }
+    ret false
+  }
+  if ntag[e] == ND_MATCH {
+    arm := nnext[nchild[e]]
+    for arm >= 0 {
+      if nc[arm] == 0 && has_empty_array(nchild[arm]) {
+        ret true
+      }
+      arm = nnext[arm]
+    }
+  }
+  ret false
+}
 fn fits(want:i64, e:i64, what:[]u8) !io {
+  // context-typed empty array literal: f([]), ret [],
+  // xs = [], P{xs: []}, E.V([]), ok([]) take the slice
+  // type the context expects. Mirrors tokc.py fits.
+  if ntag[e] == ND_ARRAY && nchild[e] < 0 {
+    if !is_slice_ty(want) {
+      die(nline[e], "empty array literal is not that type (it needs a slice type; write alloc(T, 0) for a typed empty slice)")
+    }
+    nty[e] = want
+    ret
+  }
+  if ntag[e] == ND_ARRAY && is_slice_ty(want) &&
+     has_empty_array(e) {
+    // nested empties take the outer context elementwise:
+    // f([[], []]) for [][]T. A non-empty literal with no
+    // empty inside keeps its first-element type, so
+    // f([1, 2]) for []u8 stays an error.
+    a := nchild[e]
+    for a >= 0 {
+      fits(elem_ty(want), a, "array element")
+      a = nnext[a]
+    }
+    nty[e] = want
+    ret
+  }
+  if ntag[e] == ND_MATCH && has_empty_array(e) {
+    check_match(e, false, want)
+    nty[e] = want
+    ret
+  }
   if ntag[e] == ND_CLOSURE {
     if !is_fn_ty(want) {
       die(nline[e], "closure needs a fn(...) type")
@@ -2677,30 +2979,32 @@ fn fits(want:i64, e:i64, what:[]u8) !io {
   }
   ty := check_expr(e)
   if ty == TY_INT {
+    lit_value(e)
     if want == TY_F64 {
+      // literal adapts to f64; +2^63 has no i64 value to
+      // convert from, write a float literal
+      if lit_over {
+        die(nline[e], "literal does not fit in i64 (write a float literal)")
+      }
       literal_to_float(e)
       ret
     }
     if !is_int_ty(want) {
-      eprint("tokc: ")
+      die_head(nline[e])
       eprint(what)
       eprint(": integer literal has the wrong type\n")
       exit(1)
     }
-    v := 0
-    have_v := false
-    if ntag[e] == ND_INT { v = nval[e]; have_v = true }
-    if ntag[e] == ND_UN && na[e] == sym('-') &&
-       ntag[nchild[e]] == ND_INT {
-      v = 0 - nval[nchild[e]]
-      have_v = true
-    }
-    if have_v {
-      if want == TY_U8 && (v < 0 || v > 255) {
+    if lit_have {
+      if want == TY_U8 && (lit_over || lit_val < 0 || lit_val > 255) {
         die(nline[e], "literal does not fit in u8")
       }
-      if want == TY_I32 && (v < 0 - 2147483648 || v > 2147483647) {
+      if want == TY_I32 && (lit_over ||
+         lit_val < 0 - 2147483648 || lit_val > 2147483647) {
         die(nline[e], "literal does not fit in i32")
+      }
+      if want == TY_I64 && lit_over {
+        die(nline[e], "literal does not fit in i64 (write i64(x) to wrap)")
       }
     }
     ret
@@ -2709,9 +3013,7 @@ fn fits(want:i64, e:i64, what:[]u8) !io {
     die(nline[e], "fn type mismatch (fn types are invariant: parameter, return and effect must match exactly; no implicit effect widening)")
   }
   if ty != want {
-    eprint("tokc: line ")
-    eprint(nline[e])
-    eprint(": ")
+    die_head(nline[e])
     eprint(what)
     eprint(": type mismatch (no implicit conversion; write the conversion)\n")
     exit(1)
@@ -2735,12 +3037,13 @@ fn check_stmt(st:i64) !io {
       }
     }
     ty := check_expr(nchild[st])
-    if ty == TY_INT { ty = TY_I64 }
+    if ty == TY_INT { literal_fits(TY_I64, nchild[st]); ty = TY_I64 }
     if ty == TY_VOID { die(line, "cannot store void") }
     start := scope_starts[scope_depth - 1]
     for i in start..ltop {
       if name_eq(noff[st], nnlen[st], lname_off[i], lname_len[i]) {
-        die(line, "already declared in this scope")
+        die_name_post(line, noff[st], nnlen[st],
+                  " already declared in this scope")
       }
     }
     nty[st] = ty
@@ -2764,6 +3067,8 @@ fn check_stmt(st:i64) !io {
         if ty != TY_I64 {
           die(line, "bitwise compound assignment needs i64 (bitwise is i64-only; write i64(x))")
         }
+      } else if na[st] == TK_MODEQ && ty == TY_F64 {
+        die(line, "%= needs integers, not f64")
       } else if !is_int_ty(ty) && ty != TY_F64 {
         die(line, "compound assignment needs a number")
       }
@@ -2836,8 +3141,9 @@ fn check_stmt(st:i64) !io {
     // only a match that IS the statement may use block arms;
     // a match nested in print(...) etc is an expression
     match_stmt_ok = ntag[nchild[st]] == ND_MATCH
-    check_expr(nchild[st])
+    ety := check_expr(nchild[st])
     match_stmt_ok = false
+    if ety == TY_INT { literal_fits(TY_I64, nchild[st]) }
     ret
   }
   die(line, "internal: bad statement")
@@ -2855,29 +3161,27 @@ fn arg_at(e:i64, idx:i64) -> i64 {
 }
 fn need_io(name:[]u8, line:i64) !io {
   if !cur_io {
-    eprint("tokc: line ")
-    eprint(line)
-    eprint(": ")
+    die_head(line)
     eprint(name)
     eprint(" needs !io on the function signature\n")
     exit(1)
   }
 }
 fn literal_fits(want:i64, e:i64) !io {
-  v := 0
-  have_v := false
-  if ntag[e] == ND_INT { v = nval[e]; have_v = true }
-  if ntag[e] == ND_UN && na[e] == sym('-') &&
-     ntag[nchild[e]] == ND_INT {
-    v = 0 - nval[nchild[e]]
-    have_v = true
-  }
-  if have_v {
-    if want == TY_U8 && (v < 0 || v > 255) {
+  lit_value(e)
+  if lit_have {
+    if want == TY_U8 && (lit_over || lit_val < 0 || lit_val > 255) {
       die(nline[e], "literal does not fit in u8 (write u8(x) to wrap)")
     }
-    if want == TY_I32 && (v < 0 - 2147483648 || v > 2147483647) {
+    if want == TY_I32 && (lit_over ||
+       lit_val < 0 - 2147483648 || lit_val > 2147483647) {
       die(nline[e], "literal does not fit in i32 (write i32(x) to wrap)")
+    }
+    if want == TY_I64 && lit_over {
+      die(nline[e], "literal does not fit in i64 (write i64(x) to wrap)")
+    }
+    if want == TY_F64 && lit_over {
+      die(nline[e], "literal does not fit in i64 (write a float literal)")
     }
   }
 }
@@ -2911,7 +3215,7 @@ fn check_expr(e:i64) -> i64 !io {
                   libm_arity(noff[e], nnlen[e]) != 0 {
           die(line, "builtin cannot be a fn value: wrap it in a fn")
         } else {
-          die(line, "unknown variable")
+          die_name(line, "unknown variable ", noff[e], nnlen[e])
         }
       }
     }
@@ -2940,7 +3244,7 @@ fn check_expr(e:i64) -> i64 !io {
         na[e] = 1
         ne[e] = m
         fits(mty[m], nnext[callee], "variant payload")
-        ty = 200 + ti
+        ty = 1000 + ti
         is_variant = true
       }
     }
@@ -2954,18 +3258,29 @@ fn check_expr(e:i64) -> i64 !io {
   }
   else if tag == ND_ARRAY {
     if nchild[e] < 0 {
-      die(line, "empty array literal has no element type")
+      die(line, "empty array literal has no element type here (it needs a slice context: argument, ret, assignment, field, payload, element, match arm or == operand; or write alloc(T, 0))")
     }
-    et := check_expr(nchild[e])
+    // [[], [1]]: a leading empty element takes its type
+    // from the first sibling without one
+    first := nchild[e]
+    if has_empty_array(first) {
+      sib := nchild[e]
+      for sib >= 0 && has_empty_array(sib) { sib = nnext[sib] }
+      if sib < 0 {
+        die(line, "empty array literal has no element type here (it needs a slice context; or write alloc(T, 0))")
+      }
+      first = sib
+    }
+    et := check_expr(first)
     if is_result_ty(et) {
       die(line, "array of !T is not in the subset")
     }
-    if is_slice_ty(et) {
-      die(line, "nested slices are not in the subset (array of slices)")
+    if et == TY_INT { literal_fits(TY_I64, first); et = TY_I64 }
+    a := nchild[e]
+    for a >= 0 {
+      if a != first { fits(et, a, "array element") }
+      a = nnext[a]
     }
-    if et == TY_INT { et = TY_I64 }
-    a := nnext[nchild[e]]
-    for a >= 0 { fits(et, a, "array element"); a = nnext[a] }
     ty = slice_ty(et)
   }
   else if tag == ND_INDEX {
@@ -2981,7 +3296,7 @@ fn check_expr(e:i64) -> i64 !io {
       else if xt == TY_I64 || xt == TY_I32 || xt == TY_F64 { ty = xt }
       else { die(line, "unary - needs i64/i32/f64") }
     } else if na[e] == sym('~') {
-      if xt == TY_INT { ty = TY_INT }
+      if xt == TY_INT { literal_fits(TY_I64, nchild[e]); ty = TY_INT }
       else if xt == TY_I64 { ty = TY_I64 }
       else { die(line, "~ needs i64 (bitwise is i64-only; write i64(x))") }
     } else {
@@ -2991,8 +3306,26 @@ fn check_expr(e:i64) -> i64 !io {
   }
   else if tag == ND_BIN {
     op := na[e]
-    lt := check_expr(nchild[e])
-    rt := check_expr(nnext[nchild[e]])
+    lt := 0
+    rt := 0
+    if (op == TK_EQ || op == TK_NE) &&
+       has_empty_array(nchild[e]) !=
+       has_empty_array(nnext[nchild[e]]) {
+      // xs == [] / [] == xs: the typed operand is the
+      // empty literal's context
+      if has_empty_array(nchild[e]) {
+        rt = check_expr(nnext[nchild[e]])
+        fits(rt, nchild[e], "comparison")
+        lt = rt
+      } else {
+        lt = check_expr(nchild[e])
+        fits(lt, nnext[nchild[e]], "comparison")
+        rt = lt
+      }
+    } else {
+      lt = check_expr(nchild[e])
+      rt = check_expr(nnext[nchild[e]])
+    }
     if is_fn_ty(lt) || is_fn_ty(rt) {
       if op == TK_EQ || op == TK_NE {
         die(line, "fn values have no equality (closures are code + environment): compare a tag or handle instead")
@@ -3012,6 +3345,8 @@ fn check_expr(e:i64) -> i64 !io {
          (rt != TY_I64 && rt != TY_INT) {
         die(line, "bitwise/shift needs i64 operands (bitwise is i64-only; write i64(x))")
       }
+      if lt == TY_INT { literal_fits(TY_I64, nchild[e]) }
+      if rt == TY_INT { literal_fits(TY_I64, nnext[nchild[e]]) }
       ty = TY_I64
     } else {
       if lt == TY_INT && is_int_ty(rt) {
@@ -3023,14 +3358,20 @@ fn check_expr(e:i64) -> i64 !io {
         rt = lt
       }
       if lt == TY_INT && rt == TY_F64 {
+        literal_fits(TY_I64, nchild[e])
         literal_to_float(nchild[e])
         lt = TY_F64
       }
       if rt == TY_INT && lt == TY_F64 {
+        literal_fits(TY_I64, nnext[nchild[e]])
         literal_to_float(nnext[nchild[e]])
         rt = TY_F64
       }
-      if lt == TY_INT && rt == TY_INT { lt = TY_I64; rt = TY_I64 }
+      if lt == TY_INT && rt == TY_INT {
+        literal_fits(TY_I64, nchild[e])
+        literal_fits(TY_I64, nnext[nchild[e]])
+        lt = TY_I64; rt = TY_I64
+      }
       if lt != rt {
         die(line, "operand types differ (no implicit conversion)")
       }
@@ -3043,6 +3384,20 @@ fn check_expr(e:i64) -> i64 !io {
           die(line, "arithmetic needs numbers")
         }
         ty = lt
+      } else if is_slice_ty(lt) {
+        // slice equality: == / != only, scalar elements,
+        // elementwise (lengths first). Aggregates would need
+        // fieldwise semantics (padding, nested slices, fn
+        // fields), so they stay rejected. Mirrors tokc.py.
+        if op != TK_EQ && op != TK_NE {
+          die(line, "slice equality is == and != only (no ordering)")
+        }
+        et := elem_ty(lt)
+        if et != TY_I64 && et != TY_I32 && et != TY_U8 &&
+           et != TY_BOOL && et != TY_F64 {
+          die(line, "slice equality needs scalar elements (compare fields/elements in a loop)")
+        }
+        ty = TY_BOOL
       } else {
         if !is_int_ty(lt) && lt != TY_BOOL && lt != TY_F64 {
           die(line, "cannot compare these values")
@@ -3065,7 +3420,7 @@ fn check_expr(e:i64) -> i64 !io {
           die(line, "variant needs a payload: Enum.Variant(value)")
         }
         ne[e] = m
-        ty = 200 + ti
+        ty = 1000 + ti
         nty[e] = ty
         ret ty
       }
@@ -3074,10 +3429,10 @@ fn check_expr(e:i64) -> i64 !io {
     if is_result_ty(bt) {
       die(line, "field access needs a struct value (match a !T)")
     }
-    if !is_agg_ty(bt) || tkind2[bt - 200] != 0 {
+    if !is_decl_ty(bt) || tkind2[bt - 1000] != 0 {
       die(line, "field access needs a struct value")
     }
-    m := find_member(bt - 200, noff[e], nnlen[e])
+    m := find_member(bt - 1000, noff[e], nnlen[e])
     if m < 0 { die(line, "struct has no such field") }
     ne[e] = m
     ty = mty[m]
@@ -3093,7 +3448,7 @@ fn check_expr(e:i64) -> i64 !io {
     if arg_count(e) != 1 { die(line, "variant takes one payload") }
     fits(mty[m], nchild[e], "variant payload")
     ne[e] = m
-    ty = 200 + ti
+    ty = 1000 + ti
   }
   else if tag == ND_STRUCTLIT {
     ti := find_type(noff[e], nnlen[e])
@@ -3118,7 +3473,7 @@ fn check_expr(e:i64) -> i64 !io {
     if nseen != tnmem[ti] {
       die(line, "struct literal is missing field(s)")
     }
-    ty = 200 + ti
+    ty = 1000 + ti
   }
   else if tag == ND_TRY {
     t := check_expr(nchild[e])
@@ -3133,7 +3488,7 @@ fn check_expr(e:i64) -> i64 !io {
   else if tag == ND_MATCH {
     statement := match_stmt_ok
     match_stmt_ok = false
-    ty = check_match(e, statement)
+    ty = check_match(e, statement, 0 - 1)
   }
   else if tag == ND_CALL { ty = check_call(e) }
   else { die(line, "internal: bad expression") }
@@ -3198,10 +3553,10 @@ fn check_call(e:i64) -> i64 !io {
     if src_eq(noff[a0], nnlen[a0], "f64") { et = TY_F64 }
     if et == 0 {
       ti := find_type(noff[a0], nnlen[a0])
-      if ti >= 0 && tkind2[ti] >= 0 { et = 200 + ti }
+      if ti >= 0 && tkind2[ti] >= 0 { et = 1000 + ti }
     }
     if et == 0 {
-      die(line, "alloc element type must be i64/i32/u8/bool/f64 or struct/enum")
+      die(line, "alloc element type must be i64/i32/u8/bool/f64, struct/enum, []T or fn(...)")
     }
     na[e] = et
     fits(TY_I64, arg_at(e, 1), "alloc count")
@@ -3216,6 +3571,7 @@ fn check_call(e:i64) -> i64 !io {
        t != TY_INT && t != TY_F64 {
       die(line, "print cannot print this value")
     }
+    if t == TY_INT { literal_fits(TY_I64, arg_at(e, 0)) }
     ret TY_VOID
   }
   if src_eq(off, n, "arena_mark") {
@@ -3413,9 +3769,17 @@ fn inline_candidate(f:i64) -> i64 {
   if f < 0 || fextern[f] != 0 || fio[f] != 0 { ret 0 - 1 }
   if src_eq(fname_off[f], fname_len[f], "main") { ret 0 - 1 }
   if is_agg_ty(fret[f]) || contains_fn_ty(fret[f]) { ret 0 - 1 }
+  // never inline a u8/i32/f64 parameter or return: a
+  // substituted int literal loses that type, so folding
+  // f(x:u8)->u8 { ret x + 100 } at f(200) gave 300, not
+  // 44, optimised-only (as in the Python optimiser)
+  if fret[f] == TY_U8 || fret[f] == TY_I32 || fret[f] == TY_F64 {
+    ret 0 - 1
+  }
   for i in 0..fnparams[f] {
-    if is_agg_ty(pty[fparam0[f] + i]) ||
-       contains_fn_ty(pty[fparam0[f] + i]) { ret 0 - 1 }
+    pt := pty[fparam0[f] + i]
+    if is_agg_ty(pt) || contains_fn_ty(pt) ||
+       pt == TY_U8 || pt == TY_I32 || pt == TY_F64 { ret 0 - 1 }
   }
   blk := fbody[f]
   st := nchild[blk]
@@ -6602,7 +6966,7 @@ fn gen_index_addr(e:i64) !io {
   }
   push_p()
 }
-fn intern_string(off:i64, n:i64) -> i64 {
+fn intern_string(off:i64, n:i64) -> i64 !io {
   for i in 0..nstrs {
     if strtab_len[i] == n {
       same := true
@@ -6612,6 +6976,7 @@ fn intern_string(off:i64, n:i64) -> i64 {
       if same { ret i }
     }
   }
+  if nstrs >= 32768 { die(0, "too many string literals") }
   strtab_off[nstrs] = off
   strtab_len[nstrs] = n
   nstrs += 1
@@ -6647,7 +7012,7 @@ fn gen_closure(e:i64) !io {
     const_secondary(0)
     ret
   }
-  env_ty := 200 + fenvty[f]
+  env_ty := 1000 + fenvty[f]
   const_p(esize(env_ty))
   call_lit("__alloc")
   store_slot(nslot[e])
@@ -6910,7 +7275,7 @@ fn gen_expr(e:i64) !io {
     store_slot(nslot[e])
     a := nchild[e]
     for a >= 0 {
-      m := find_member(nty[e] - 200, fl_off[a], fl_len[a])
+      m := find_member(nty[e] - 1000, fl_off[a], fl_len[a])
       gen_expr(a)
       push_p()
       if is_fat_ty(mty[m]) { push_s() }
@@ -7335,10 +7700,155 @@ fn gen_bin(e:i64) !io {
       ret
     }
   }
+  if is_slice_ty(ty) {
+    gen_slice_eq(e, op, ty)
+    ret
+  }
   gen_expr(l)
   push_p()
   gen_expr(r)
   emit_binop(op, ty)
+}
+// a == b / a != b on scalar-element slices: lengths first,
+// then elementwise, stopping at the first mismatch. f64
+// elements use IEEE equality, so a slice containing NaN is
+// unequal to everything (itself included) and -0.0 equals
+// 0.0. Both operands evaluated left to right first.
+// Mirrors tokc.py Gen.slice_eq.
+fn gen_slice_eq(e:i64, op:i64, ty:i64) !io {
+  et := elem_ty(ty)
+  es := esize(et)
+  eqv := 0
+  if op == TK_EQ { eqv = 1 }
+  gen_expr(nchild[e])
+  push_p()
+  push_s()
+  gen_expr(nnext[nchild[e]])
+  lloop := new_label()
+  lne := new_label()
+  lend := new_label()
+  ldone := new_label()
+  if is_x86() {
+    pop_reg("rcx")
+    pop_reg("rsi")
+    o("  mov rdi, rax\n  cmp rdx, rcx\n  jne .L")
+    on(lne)
+    o("\n  xor r8, r8\n")
+    emit_label(lloop)
+    o("  cmp r8, rdx\n  jae .L")
+    on(lend)
+    o("\n")
+    if et == TY_F64 {
+      o("  movsd xmm0, [rsi+r8*8]\n")
+      o("  ucomisd xmm0, [rdi+r8*8]\n  jp .L")
+      on(lne)
+      o("\n  jne .L")
+      on(lne)
+      o("\n")
+    } else if es == 8 {
+      o("  mov rax, [rsi+r8*8]\n  cmp rax, [rdi+r8*8]\n  jne .L")
+      on(lne)
+      o("\n")
+    } else if es == 4 {
+      o("  mov eax, [rsi+r8*4]\n  cmp eax, [rdi+r8*4]\n  jne .L")
+      on(lne)
+      o("\n")
+    } else {
+      o("  movzx eax, byte ptr [rsi+r8]\n")
+      o("  cmp al, byte ptr [rdi+r8]\n  jne .L")
+      on(lne)
+      o("\n")
+    }
+    o("  inc r8\n  jmp .L")
+    on(lloop)
+    o("\n")
+    emit_label(lne)
+    o("  mov rax, ")
+    on(1 - eqv)
+    o("\n  jmp .L")
+    on(ldone)
+    o("\n")
+    emit_label(lend)
+    o("  mov rax, ")
+    on(eqv)
+    o("\n")
+    emit_label(ldone)
+  } else if is_arm64() {
+    pop_reg("x3")
+    pop_reg("x2")
+    o("  cmp x1, x3\n  b.ne .L")
+    on(lne)
+    o("\n  mov x4, #0\n")
+    emit_label(lloop)
+    o("  cmp x4, x1\n  b.hs .L")
+    on(lend)
+    o("\n")
+    if et == TY_F64 {
+      o("  ldr d0, [x2, x4, lsl #3]\n")
+      o("  ldr d1, [x0, x4, lsl #3]\n  fcmp d0, d1\n")
+    } else if es == 8 {
+      o("  ldr x5, [x2, x4, lsl #3]\n")
+      o("  ldr x6, [x0, x4, lsl #3]\n  cmp x5, x6\n")
+    } else if es == 4 {
+      o("  ldr w5, [x2, x4, lsl #2]\n")
+      o("  ldr w6, [x0, x4, lsl #2]\n  cmp w5, w6\n")
+    } else {
+      o("  ldrb w5, [x2, x4]\n  ldrb w6, [x0, x4]\n")
+      o("  cmp w5, w6\n")
+    }
+    o("  b.ne .L")
+    on(lne)
+    o("\n  add x4, x4, #1\n  b .L")
+    on(lloop)
+    o("\n")
+    emit_label(lne)
+    const_reg("x0", 1 - eqv)
+    o("  b .L")
+    on(ldone)
+    o("\n")
+    emit_label(lend)
+    const_reg("x0", eqv)
+    emit_label(ldone)
+  } else {
+    pop_reg("t2")
+    pop_reg("t0")
+    o("  mv t1, a0\n  bne a1, t2, .L")
+    on(lne)
+    o("\n  li t3, 0\n")
+    emit_label(lloop)
+    o("  bgeu t3, a1, .L")
+    on(lend)
+    o("\n")
+    if es == 8 { o("  slli t4, t3, 3\n") }
+    else if es == 4 { o("  slli t4, t3, 2\n") }
+    else { o("  mv t4, t3\n") }
+    o("  add t5, t0, t4\n  add t6, t1, t4\n")
+    if et == TY_F64 {
+      o("  fld fa0, 0(t5)\n  fld fa1, 0(t6)\n")
+      o("  feq.d t5, fa0, fa1\n  beqz t5, .L")
+      on(lne)
+      o("\n")
+    } else {
+      if es == 8 { o("  ld t5, 0(t5)\n  ld t6, 0(t6)\n") }
+      else if es == 4 { o("  lw t5, 0(t5)\n  lw t6, 0(t6)\n") }
+      else { o("  lbu t5, 0(t5)\n  lbu t6, 0(t6)\n") }
+      o("  bne t5, t6, .L")
+      on(lne)
+      o("\n")
+    }
+    o("  addi t3, t3, 1\n")
+    emit_jmp(lloop)
+    emit_label(lne)
+    o("  li a0, ")
+    on(1 - eqv)
+    o("\n")
+    emit_jmp(ldone)
+    emit_label(lend)
+    o("  li a0, ")
+    on(eqv)
+    o("\n")
+    emit_label(ldone)
+  }
 }
 
 fn gen_call_args(e:i64) !io {
@@ -8754,10 +9264,25 @@ fn gen_program() !io {
         o(": .quad ")
         on(nval[ndx])
         o("\n")
+      } else if nnlen[ndx] > 2 && src[noff[ndx]] == '0' &&
+                src[noff[ndx] + 1] == 'x' {
+        // hex int literal adapted to f64: exact bits of the
+        // signed bit-pattern value, never .double 0xffff...
+        o(": .quad ")
+        hv := nval[ndx]
+        if na[ndx] != 0 { hv = 0 - hv }
+        on(f64_bits(f64(hv)))
+        o("\n")
       } else {
         o(": .double ")
         if na[ndx] != 0 { oc('-') }
-        o_src(noff[ndx], nnlen[ndx])
+        // literal text verbatim, minus `_` separators: the
+        // assembler rejects `.double 1_000.5` / `1_e5`
+        for j in 0..nnlen[ndx] {
+          if src[noff[ndx] + j] != '_' {
+            oc(src[noff[ndx] + j])
+          }
+        }
         o("\n")
       }
     }
@@ -8998,7 +9523,7 @@ fn w_intern(data:[]u8) -> i64 !io {
       if same { ret w_intern_off[i] }
     }
   }
-  if w_nintern >= 8192 { die(0, "too many wasm strings") }
+  if w_nintern >= 32768 { die(0, "too many wasm strings") }
   off := w_blen[4]
   if len(data) == 0 { w_bb(4, 0) }
   else { w_bbytes(4, data) }
@@ -9299,7 +9824,7 @@ fn w_layout() {
   w_arena_base = w_stack_top
   w_arena_end = w_arena_base + arena_mib * 1048576
 }
-fn w_begin_fn(defpos:i64, nparams:i64, ret_ty:i64) {
+fn w_begin_fn(defpos:i64, nparams:i64, ret_ty:i64) !io {
   w_blen[0] = 0
   w_depth = 0
   w_loop_top = 0
@@ -9417,7 +9942,7 @@ fn w_finish_fn() !io {
   }
   w_store_body(w_cur_def, n)
 }
-fn w_manual(defpos:i64, nparams:i64) {
+fn w_manual(defpos:i64, nparams:i64) !io {
   w_blen[0] = 0
   w_depth = 0
   w_loop_top = 0
@@ -10150,7 +10675,7 @@ fn w_closure(e:i64) !io {
     ret
   }
   env := w_scratch_i()
-  w_const_i64(esize(200 + fenvty[f]))
+  w_const_i64(esize(1000 + fenvty[f]))
   w_call_idx(w_helper_idx[0])
   w_set_local(env)
   for i in 0..fncap[f] {
@@ -10185,6 +10710,7 @@ fn w_expr(e:i64, want:i64) !io {
       ret
     }
     if w_fslot[e] == 0 {
+      if w_nfloats >= 32768 { die(0, "too many float literals") }
       w_fslot[e] = i32(w_nfloats + 1)
       w_float_off[w_nfloats] = noff[e]
       w_float_len[w_nfloats] = nnlen[e]
@@ -10220,7 +10746,7 @@ fn w_expr(e:i64, want:i64) !io {
   }
   if tag == ND_ICALL {
     if na[e] == 1 {
-      ti := nty[e] - 200
+      ti := nty[e] - 1000
       pty := mty[ne[e]]
       off := w_shadow_alloc(tsize[ti])
       w_zero_temp(off, tsize[ti])
@@ -10367,6 +10893,10 @@ fn w_expr(e:i64, want:i64) !io {
     ty := lt
     if lt == TY_INT { ty = rt }
     if ty == TY_INT { ty = TY_I64 }
+    if is_slice_ty(ty) {
+      w_slice_eq(e, op, ty)
+      ret
+    }
     w_expr(left, ty)
     w_expr(right, ty)
     w_binop(op, ty)
@@ -10404,6 +10934,72 @@ fn w_expr(e:i64, want:i64) !io {
     ret
   }
   die(nline[e], "internal: bad expression (wasm)")
+}
+// scalar-element slice equality, byte-mirrored with
+// tokc.py WasmGen.slice_eq: lengths first, elementwise,
+// f64 IEEE (NaN unequal, -0.0 == 0.0)
+fn w_slice_eq(e:i64, op:i64, ty:i64) !io {
+  et := elem_ty(ty)
+  left := nchild[e]
+  right := nnext[left]
+  ptl := w_scratch_i()
+  lnl := w_scratch_i()
+  w_expr(left, ty)
+  w_set_local(lnl)
+  w_set_local(ptl)
+  ptr := w_scratch_i()
+  lnr := w_scratch_i()
+  w_expr(right, ty)
+  w_set_local(lnr)
+  w_set_local(ptr)
+  idx := w_scratch_i()
+  res := w_scratch_i()
+  w_const_i64(1)
+  w_set_local(res)
+  w_get_local(lnl)
+  w_get_local(lnr)
+  w_e(0x52)
+  w_e(0x04); w_e(0x40); w_depth += 1
+  w_const_i64(0)
+  w_set_local(res)
+  w_e(0x05)
+  w_const_i64(0)
+  w_set_local(idx)
+  w_e(0x02); w_e(0x40); w_depth += 1
+  brk := w_depth
+  w_e(0x03); w_e(0x40); w_depth += 1
+  top := w_depth
+  w_get_local(idx)
+  w_get_local(lnl)
+  w_e(0x5a)
+  w_e(0x0d); w_eu(w_depth - brk)
+  w_get_local(ptl)
+  w_get_local(idx)
+  w_const_i64(esize(et)); w_e(0x7e); w_e(0x7c)
+  w_load_at(et, 0)
+  w_get_local(ptr)
+  w_get_local(idx)
+  w_const_i64(esize(et)); w_e(0x7e); w_e(0x7c)
+  w_load_at(et, 0)
+  if et == TY_F64 { w_e(0x62) } else { w_e(0x52) }
+  w_e(0x04); w_e(0x40); w_depth += 1
+  w_const_i64(0)
+  w_set_local(res)
+  w_e(0x0c); w_eu(w_depth - brk)
+  w_e(0x0b); w_depth -= 1
+  w_get_local(idx)
+  w_const_i64(1); w_e(0x7c)
+  w_set_local(idx)
+  w_e(0x0c); w_eu(w_depth - top)
+  w_e(0x0b); w_depth -= 1
+  w_e(0x0b); w_depth -= 1
+  w_e(0x0b); w_depth -= 1
+  w_get_local(res)
+  if op == TK_NE {
+    w_e(0x50)
+    w_extend_u()
+  }
+  w_release_i(6)
 }
 fn w_call_expr(e:i64, want:i64) !io {
   off := noff[e]
@@ -11195,11 +11791,11 @@ fn w_alloc_globals() {
   w_b5 = alloc(u8, 512)
   w_blen = alloc(i64, 16)
   w_bcap = alloc(i64, 16)
-  w_intern_off = alloc(i64, 8192)
-  w_intern_len = alloc(i64, 8192)
+  w_intern_off = alloc(i64, 32768)
+  w_intern_len = alloc(i64, 32768)
   w_fslot = alloc(i32, 131072)
-  w_float_off = alloc(i64, 8192)
-  w_float_len = alloc(i64, 8192)
+  w_float_off = alloc(i64, 32768)
+  w_float_len = alloc(i64, 32768)
   w_import_fn = alloc(i64, 4096)
   w_extern_idx = alloc(i64, 1024)
   w_fn_idx = alloc(i64, 1024)
@@ -11207,7 +11803,7 @@ fn w_alloc_globals() {
   w_def_kind = alloc(i64, 4096)
   w_def_fn = alloc(i64, 4096)
   w_helper_idx = alloc(i64, 8)
-  w_sigpool = alloc(u8, 65536)
+  w_sigpool = alloc(u8, 1048576)
   w_sig_off = alloc(i64, 4096)
   w_sig_len = alloc(i64, 4096)
   w_sig_tmp = alloc(i64, 256)
@@ -11216,14 +11812,14 @@ fn w_alloc_globals() {
   w_body_len = alloc(i64, 4096)
   w_loc_off = alloc(i64, 4096)
   w_loc_len = alloc(i64, 4096)
-  w_locpool = alloc(u8, 65536)
+  w_locpool = alloc(u8, 1048576)
   w_frame = alloc(i64, 4096)
   w_smax_i = alloc(i64, 4096)
   w_smax_f = alloc(i64, 4096)
-  w_loop_brk = alloc(i64, 1024)
-  w_loop_cont = alloc(i64, 1024)
-  w_decl_locals = alloc(i64, 4096)
-  w_tmp_locals = alloc(i64, 8192)
+  w_loop_brk = alloc(i64, 16384)
+  w_loop_cont = alloc(i64, 16384)
+  w_decl_locals = alloc(i64, 65536)
+  w_tmp_locals = alloc(i64, 131072)
   w_type_off = alloc(i64, 4096)
   w_type_len = alloc(i64, 4096)
   w_func_type = alloc(i64, 4096)
@@ -12156,10 +12752,35 @@ fn gen_runtime_x86_windows() {
 }
 
 // ------------------------------------------------------------- main
+fn usage_text(err:bool) !io {
+  s := "usage: tokc prog.tok [--version] [--help] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos|arm64-macos|wasm] [--no-opt] [--no-avx2] [--lib] [--arena-mib N] [-o out.s]\nassembly only; assemble/link with clang+ld/lld (see README)\n"
+  if err { eprint(s) } else { print(s) }
+}
 fn usage() !io {
-  eprint("usage: tokc prog.tok [--version] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos|arm64-macos|wasm] [--no-opt] [--no-avx2] [--lib] [--arena-mib N] [-o out.s]\n")
-  eprint("assembly only; assemble/link with clang+ld/lld (see README)\n")
+  usage_text(true)
   exit(2)
+}
+// CLI errors mirror tokc.py wording, exit 2: a specific
+// "tokc: ..." line, plus usage where tokc.py prints it.
+fn cli_die(msg:[]u8) !io {
+  eprint("tokc: ")
+  eprint(msg)
+  eprint("\n")
+  exit(2)
+}
+fn cli_die_arg(pre:[]u8, a:[]u8, post:[]u8) !io {
+  eprint("tokc: ")
+  eprint(pre)
+  eprint(a)
+  eprint(post)
+  eprint("\n")
+  exit(2)
+}
+fn cli_die_usage(msg:[]u8) !io {
+  eprint("tokc: ")
+  eprint(msg)
+  eprint("\n")
+  usage()
 }
 fn line_eq(buf:[]u8, off:i64, n:i64, lit:[]u8) -> bool {
   if n != len(lit) { ret false }
@@ -12177,8 +12798,11 @@ fn line_has_prefix(buf:[]u8, off:i64, n:i64, lit:[]u8) -> bool {
 }
 fn peephole() {
   if !opt { ret }
-  // split into lines
-  max_lines := out_len / 4 + 16
+  // split into lines (count first: out_len/4 over-allocated
+  // ~12 MiB of arena on a self-compile and, with the larger
+  // compiler pools, exhausted the 64 MiB arena)
+  max_lines := 1
+  for i in 0..out_len { if out[i] == 10 { max_lines += 1 } }
   loff := alloc(i64, max_lines)
   llen := alloc(i64, max_lines)
   nl := 0
@@ -12201,7 +12825,9 @@ fn peephole() {
   repl_len := alloc(i64, nl)
   for i in 0..nl { keep[i] = 1; repl_off[i] = 0 - 1 }
   // replacement text pool (mov/mv lines), offsets into repl
-  repl := alloc(u8, 4194304)
+  // each replacement is shorter than the lines it replaces,
+  // so out_len bounds the replacement pool
+  repl := alloc(u8, out_len + 64)
   repl_len_total := 0
   i := 0
   for i < nl {
@@ -12413,6 +13039,28 @@ fn prog_word_at(i:i64, lit:[]u8) -> bool {
   }
   ret true
 }
+fn prog_call_at(i:i64, lit:[]u8) -> bool {
+  // builtin name as a CALL: `(` after optional whitespace and
+  // `//` comments, exactly as the lexer skips them. The name
+  // alone is not enough: bench loopsum/strscan use `round` as
+  // a loop variable, and injecting the prelude there broke
+  // wasm byte parity with tokc.py.
+  if !prog_word_at(i, lit) { ret false }
+  k := i + len(lit)
+  for k < prog_len {
+    c := prog[k]
+    if c == ' ' || c == 9 || c == 13 || c == 10 {
+      k += 1
+      continue
+    }
+    if c == '/' && k + 1 < prog_len && prog[k + 1] == '/' {
+      for k < prog_len && prog[k] != 10 { k += 1 }
+      continue
+    }
+    break
+  }
+  ret k < prog_len && prog[k] == '('
+}
 fn needs_float_prelude() -> bool {
   // mirrors tokc.py _needs_float_prelude on the expanded program
   for i in 0..prog_len {
@@ -12427,43 +13075,85 @@ fn needs_float_prelude() -> bool {
     }
     // math builtin call: result is f64 even with no f64
     // literal/type in sight (print(sqrt(2)))
-    if prog_word_at(i, "sqrt") || prog_word_at(i, "fabs") ||
-       prog_word_at(i, "floor") || prog_word_at(i, "ceil") ||
-       prog_word_at(i, "round") || prog_word_at(i, "trunc") ||
-       prog_word_at(i, "fmin") || prog_word_at(i, "fmax") ||
-       prog_word_at(i, "sin") || prog_word_at(i, "cos") ||
-       prog_word_at(i, "tan") || prog_word_at(i, "asin") ||
-       prog_word_at(i, "acos") || prog_word_at(i, "atan") ||
-       prog_word_at(i, "atan2") || prog_word_at(i, "exp") ||
-       prog_word_at(i, "log") || prog_word_at(i, "log2") ||
-       prog_word_at(i, "log10") || prog_word_at(i, "pow") ||
-       prog_word_at(i, "hypot") {
+    if prog_call_at(i, "sqrt") || prog_call_at(i, "fabs") ||
+       prog_call_at(i, "floor") || prog_call_at(i, "ceil") ||
+       prog_call_at(i, "round") || prog_call_at(i, "trunc") ||
+       prog_call_at(i, "fmin") || prog_call_at(i, "fmax") ||
+       prog_call_at(i, "sin") || prog_call_at(i, "cos") ||
+       prog_call_at(i, "tan") || prog_call_at(i, "asin") ||
+       prog_call_at(i, "acos") || prog_call_at(i, "atan") ||
+       prog_call_at(i, "atan2") || prog_call_at(i, "exp") ||
+       prog_call_at(i, "log") || prog_call_at(i, "log2") ||
+       prog_call_at(i, "log10") || prog_call_at(i, "pow") ||
+       prog_call_at(i, "hypot") {
       ret true
     }
-    if is_digit(c) && i + 2 < prog_len && prog[i + 1] == '.' &&
-       is_digit(prog[i + 2]) {
-      ret true
-    }
-    if is_digit(c) && i + 1 < prog_len &&
-       (prog[i + 1] == 'e' || prog[i + 1] == 'E') {
-      k := i + 2
-      if k < prog_len && (prog[k] == '+' || prog[k] == '-') { k += 1 }
-      if k < prog_len && is_digit(prog[k]) { ret true }
+    // `_` separators may sit before the `.`/`e` (`1_.5`,
+    // `1_e5` lex as floats too), so scan the whole digit run
+    if is_digit(c) {
+      j := i
+      for j < prog_len && (is_digit(prog[j]) || prog[j] == '_') {
+        j += 1
+      }
+      if j + 1 < prog_len && prog[j] == '.' &&
+         is_digit(prog[j + 1]) {
+        ret true
+      }
+      if j < prog_len && (prog[j] == 'e' || prog[j] == 'E') {
+        k := j + 1
+        if k < prog_len && (prog[k] == '+' || prog[k] == '-') {
+          k += 1
+        }
+        if k < prog_len && is_digit(prog[k]) { ret true }
+      }
     }
   }
   ret false
 }
+// -o naming mirrors tokc.py: the value (or the input path
+// minus its extension) is a base; a trailing .elf/.exe/.s/
+// .wasm is stripped, then .s (or .wasm) is appended. So
+// `-o hello`, `-o hello.s` and `-o hello.elf` all write
+// hello.s here, exactly as tokc.py does.
+fn out_name(base:[]u8, wasm:bool) -> []u8 {
+  n := len(base)
+  if n >= 5 && lit_eq(sub(base, n - 5, n), ".wasm") { n -= 5 }
+  else if n >= 4 && (lit_eq(sub(base, n - 4, n), ".elf") ||
+                     lit_eq(sub(base, n - 4, n), ".exe")) {
+    n -= 4
+  } else if n >= 2 && lit_eq(sub(base, n - 2, n), ".s") {
+    n -= 2
+  }
+  ext := ".s"
+  if wasm { ext = ".wasm" }
+  buf := alloc(u8, n + len(ext))
+  for j in 0..n { buf[j] = base[j] }
+  for j in 0..len(ext) { buf[n + j] = ext[j] }
+  ret sub(buf, 0, n + len(ext))
+}
 fn main() !io {
   input := ""
+  ninputs := 0
+  bad_target := ""
+  bad_target_set := false
   output := ""
   i := 1
   for i < nargs() {
     a := arg(i)
-    if lit_eq(a, "--version") { print("tokc 0.3.0\n"); exit(0) }
-    else if lit_eq(a, "--target") {
+    if lit_eq(a, "--version") { print("tokc 0.4.0\n"); exit(0) }
+    else if lit_eq(a, "--help") || lit_eq(a, "-h") {
+      usage_text(false)
+      exit(0)
+    } else if lit_eq(a, "--exe") || lit_eq(a, "--elf") ||
+              lit_eq(a, "--link") {
+      cli_die_arg(a, "",
+        " is not supported by the self-hosted compiler (assembly only; assemble/link with clang+ld/lld, or use tokc.py)")
+    } else if lit_eq(a, "--target") {
       i += 1
-      if i >= nargs() { usage() }
+      if i >= nargs() { cli_die("--target needs a value") }
       t := arg(i)
+      bad_target = ""
+      bad_target_set = false
       if lit_eq(t, "x86_64") || lit_eq(t, "x86_64-linux") { target = 1 }
       else if lit_eq(t, "x86_64-windows") { target = 2 }
       else if lit_eq(t, "x86_64-macos") { target = 3 }
@@ -12471,7 +13161,7 @@ fn main() !io {
       else if lit_eq(t, "wasm") { target = 5 }
       else if lit_eq(t, "arm64-macos") { target = 6 }
       else if lit_eq(t, "riscv64") { target = 0 }
-      else { usage() }
+      else { bad_target = t; bad_target_set = true }
     } else if lit_eq(a, "--no-opt") {
       opt = false
     } else if lit_eq(a, "--no-avx2") {
@@ -12482,68 +13172,77 @@ fn main() !io {
       // digits only, 1..4096 — tokc.py accepts exactly the
       // same values (no sign, no --arena-mib=N form)
       i += 1
-      if i >= nargs() { usage() }
+      if i >= nargs() {
+        cli_die("--arena-mib needs an integer 1..4096")
+      }
       v := arg(i)
-      if len(v) == 0 { usage() }
+      if len(v) == 0 {
+        cli_die("--arena-mib needs an integer 1..4096")
+      }
       n := 0
       for j in 0..len(v) {
-        if !is_digit(v[j]) { usage() }
+        if !is_digit(v[j]) {
+          cli_die("--arena-mib needs an integer 1..4096")
+        }
         n = n * 10 + i64(v[j] - '0')
-        if n > 4096 { usage() }
+        if n > 4096 {
+          cli_die("--arena-mib needs an integer 1..4096")
+        }
       }
-      if n < 1 { usage() }
+      if n < 1 { cli_die("--arena-mib needs an integer 1..4096") }
       arena_mib = n
     } else if lit_eq(a, "-o") {
       i += 1
-      if i >= nargs() { usage() }
+      if i >= nargs() { cli_die("-o needs a value") }
       output = arg(i)
     } else if len(a) > 0 && a[0] == '-' {
-      usage()
+      cli_die_arg("unknown option ", a, "")
     } else {
-      if len(input) != 0 { usage() }
-      input = a
+      ninputs += 1
+      if len(input) == 0 { input = a }
     }
     i += 1
   }
-  if len(input) == 0 { usage() }
-  if len(output) == 0 && target == 5 {
-    buf := alloc(u8, len(input) + 6)
-    n := len(input)
-    for j in 0..n { buf[j] = input[j] }
-    if n > 4 && buf[n - 4] == '.' && buf[n - 3] == 't' &&
-       buf[n - 2] == 'o' && buf[n - 1] == 'k' {
-      n -= 4
-    }
-    buf[n] = '.'
-    buf[n + 1] = 'w'
-    buf[n + 2] = 'a'
-    buf[n + 3] = 's'
-    buf[n + 4] = 'm'
-    output = sub(buf, 0, n + 5)
+  if bad_target_set {
+    eprint("tokc: unknown target ")
+    eprint(bad_target)
+    eprint("\n")
+    usage()
   }
+  if len(input) == 0 { cli_die_usage("no input file") }
+  if ninputs != 1 {
+    eprint("tokc: expected one input file, got ")
+    eprint(ninputs)
+    eprint("\n")
+    usage()
+  }
+  input_name = input
   if len(output) == 0 {
-    buf := alloc(u8, len(input) + 3)
+    // default base: input minus its extension (splitext)
     n := len(input)
-    for j in 0..n { buf[j] = input[j] }
-    if n > 4 && buf[n - 4] == '.' && buf[n - 3] == 't' &&
-       buf[n - 2] == 'o' && buf[n - 1] == 'k' {
-      buf[n - 3] = 's'
-      output = sub(buf, 0, n - 2)
-    } else {
-      buf[n] = '.'
-      buf[n + 1] = 's'
-      output = sub(buf, 0, n + 2)
+    cut := n
+    slash := 0 - 1
+    dot := 0 - 1
+    for j in 0..n {
+      if input[j] == '/' { slash = j }
+      if input[j] == '.' { dot = j }
     }
+    if dot > slash + 1 { cut = dot }
+    output = out_name(sub(input, 0, cut), target == 5)
+  } else {
+    output = out_name(output, target == 5)
   }
   src = readfile(input)
   if len(src) == 0 {
+    // missing vs empty is indistinguishable via readfile
     eprint("tokc: cannot read ")
     eprint(input)
-    eprint("\n")
+    eprint(" (missing or empty)\n")
     exit(1)
   }
   // modules: expand leading use lines (include-once, no cycles)
   main_idx := inc_add(path_norm(input))
+  if nstk >= 4096 { die(0, "use nested too deeply") }
   stk[nstk] = main_idx
   nstk += 1
   expand_use(src, path_dir(input))

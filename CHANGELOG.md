@@ -3,14 +3,278 @@
 Tok uses semantic versioning, bumped by stage/round: **patch**
 (0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
 features, **major** (x.0.0) for breaking changes. The family
-version is **0.3.0** (tok-lang, tok-js, tok-native-ide,
+version is **0.4.0** (tok-lang, tok-js, tok-native-ide,
 tok-web-ide), recorded in each repo's `VERSION` file — the
 single source of truth packaging and `--version` output are
 checked against (`tests/run_version.py`). tok-tools (0.4.0)
 and tok-ui (0.3.0) carry their own stage numbers and are
 never downgraded to match the family.
 
-## Unreleased
+## 0.4.0 — 2026-12-22
+
+- Semantics parity (rounds S+T judgment probes: 250
+  programs — evaluation order, loop/match/result/closure
+  capture semantics, globals/name clashes, arena/addr/host
+  builtins, big-aggregate ABI, `_` bindings — opt, x86-64
+  run + wasm byte parity, both compilers; 204 of them
+  again `--no-opt`; 15 `--lib`/`export fn` C-host cases).
+  No divergence found and no compiler change needed; slice
+  ordering and struct/enum/result equality still rejected
+  in both, pending Erin's decision. Regression tests in
+  `run_selfhost.py` (st/st-reject blocks, both compilers,
+  opt/no-opt).
+- Diagnostics/CLI parity (rounds Q+R probes: 198 invalid/
+  edge programs + 70 CLI flag cases, both compilers —
+  accept/reject, line number, exit code and crash-freedom
+  compared; slice ordering and struct/enum/result equality
+  still rejected in both, pending Erin's decision).
+  `tokc.tok` bad-`use`-line errors now carry the expanded
+  line number (matching `tokc.py`'s parse-error line, nested
+  `use` included), `use` cycles print the input filename and
+  the full chain (`tokc: FILE: use cycle: a -> b -> a`, was
+  `use cycle involving a` with no filename), and a missing
+  `use` file names the input file too. `--target ""` is an
+  unknown target in `tokc.tok` (it silently defaulted to
+  riscv64); an empty-string input argument is `no input
+  file`, exit 2, in both (`tokc.py` said `cannot read `,
+  exit 1; `-o ""` already meant "default" in both). A
+  zero-byte `use`d file is still accepted by `tokc.py` and
+  rejected by `tokc.tok` (readfile: empty is failure) — the
+  documented empty-file limitation. Regression tests in
+  `run_selfhost.py` (CLI + use-diagnostics blocks).
+- CLI/diagnostics parity (rounds O+P probes: 51 CLI cases,
+  101 semantics cases × opt/no-opt — every valid program ran
+  identically; all differences were wording). Both compilers
+  now accept `--help`/`-h` (usage to stdout, exit 0; it was an
+  unknown option in both). Usage errors name the problem on
+  stderr, exit 2, in both (`tokc.py` printed its long help to
+  *stdout* for a bad target / wrong file count; `tokc.tok`
+  printed generic usage for everything) — unknown option,
+  unknown target, missing `--target`/`-o`/`--arena-mib`
+  value, no/extra input file. The assembly-only self-hosted
+  compiler rejects `--exe`/`--elf`/`--link` by name instead
+  of generic usage. `tokc.tok` diagnostics now carry the
+  input filename like `tokc.py` (`tokc: FILE: line N: …`,
+  including the need-`!io`, type-mismatch and libm sites that
+  bypassed `die`), and name the variable/parameter in
+  unknown-variable, already-declared and duplicate-parameter
+  errors; `no main function` has no line part in either.
+  Empty input: `tokc.py` says `no main function`; `tokc.tok`
+  cannot tell missing from empty through `readfile` (empty
+  is failure by design), so it says `cannot read … (missing
+  or empty)` — same for an empty `use`d file. Slice ordering
+  and struct/enum/result equality stay rejected in both,
+  pending Erin's decision. Stale docs fixed: `tokc.py` help
+  no longer calls Windows/macOS unrun, and the book no
+  longer calls `arm64-macos` `tokc.py`-only. Regression
+  tests in `run_selfhost.py` (CLI block, both compilers).
+- Fix: `-o` means the same in both compilers, and an
+  unwritable output is a clean error in `tokc.py`. `-o` is a
+  base name (trailing `.elf`/`.exe`/`.s`/`.wasm` stripped,
+  `.s`/`.wasm` appended — `tokc.py`'s rule, already the
+  documented one); `tokc.tok` used the value verbatim, so
+  `-o hello` wrote `hello` there and `hello.s` in `tokc.py`
+  (and `-o hello.wasm` on wasm vs `-o hello`). Default output
+  is now input-minus-extension in both. `tokc.py` also
+  trace-backed when the output directory did not exist; it
+  now prints `tokc: cannot write …`, exit 1, matching
+  `tokc.tok`. Found by a CLI parity probe (53 cases; the
+  remaining differences are message wording and the
+  documented assembly-only `--exe`/`--link`); a 235-case
+  semantics/opt/wasm-parity probe the same round agreed
+  everywhere. Regression tests in `run_tests.py`/
+  `run_selfhost.py`, docs mirrored.
+- Fix: declared types past the hundredth work in `tokc.tok`.
+  Its type codes were `200 + index`, so struct/enum #101+
+  (closure environments count too) fell out of the aggregate
+  band and slice/result of them collided with other bands —
+  `alloc(S250, 2)` was rejected as indexing a non-slice
+  while `tokc.py` compiled it. Declared types are now
+  `1000 + index` (the full 1024 table) and slice/result of
+  a declared type interns as a composite type, like nested
+  slices. Found by a semantics/robustness parity probe
+  (454 cases); regression tests in all three suites.
+- Fix: compiler table overflows in `tokc.tok` are clean
+  errors, never `trap: index out of bounds`. Scope depth
+  (was 1024), live locals, parameters, captures/free
+  variables, match arms, loop labels, string literals,
+  fn-type parameters and `use` paths/files all trapped at
+  their pool sizes; pools are enlarged (locals/params/
+  fields/captures 32768, scopes/loops 16384, composites
+  32768) and every cap now dies with a `too many …` /
+  `… nested too deeply` message. Same probe.
+- Fix: parser nesting is capped at 4096 in both compilers
+  (`expression/blocks/type nested too deeply`). Past
+  ~25000 nested parens `tokc.tok`'s parser recursion
+  overflowed its 16 MiB BSS stack into the arena
+  (corruption, traps, segfault); `tokc.py` rejected ~80
+  parens on Python's recursion limit. `tokc.py` now raises
+  its limit and runs `main()` on a big-stack thread, and
+  its wasm `type_of` is memoised (long operator chains
+  were O(n²): 4000-term sum 54s → instant). Docs mirrored
+  (SPEC §11, both books, wiki).
+
+- Fix: `_` separators in float literals work everywhere in
+  both compilers, including before the `.`/`e` (`1_.5`,
+  `1_e5`, `1_000.5`). The float-printing prelude trigger
+  missed `1_.5`/`1_e5`, so `print(1_e5)` crashed `tokc.py`
+  (internal `KeyError`) and trapped `tokc.tok`; and
+  `tokc.tok` emitted `.double 1_000.5` verbatim, which the
+  assembler rejects, so any `_` float broke its native
+  output (wasm was fine). Trigger now scans the whole
+  digit run in both; `.double` emission strips `_`.
+  Found by a literals/operators parity probe; regression
+  tests in `run_tests.py`/`run_selfhost.py`/`run_wasm.py`,
+  docs mirrored (SPEC, both books, wiki).
+- Fix: a hex literal needs at least one digit after `0x`
+  in both compilers. `print(0x)`/`print(0x_)` silently
+  compiled to `0` in `tokc.tok` and crashed `tokc.py`
+  (internal `ValueError`); both now give the clean compile
+  error `hex literal needs at least one digit after 0x`.
+  Same probe (461 wasm-parity cases + 308 target-matrix
+  cases, the only mismatches); regression tests in
+  `run_tests.py`/`run_selfhost.py`, docs mirrored.
+- Fix: CLI/input errors in `tokc.py` are clean, never
+  tracebacks — `-o`/`--link` without a value (exit 2, like
+  `--target`), unreadable input file/directory (`tokc: cannot
+  read …`, exit 1, matching `tokc.tok`). Source is bytes in
+  both compilers: a raw non-UTF-8 byte in a string/comment
+  now round-trips in `tokc.py` (surrogateescape) exactly as
+  in `tokc.tok`, wasm byte-identical, instead of a
+  `UnicodeDecodeError`. Found by a CLI/target parity probe
+  (116 cases; the `--exe` riscv64 asymmetry is the
+  documented assembly-only `tokc.tok`).
+- Fix: identifiers, digits and char literals are ASCII in
+  `tokc.py` too (SPEC §2). It used Python `str.isalpha`/
+  `isdigit`, so `café := 1`, `print(٣)`, `print(1.٥)` and
+  `print('é')` compiled there and were rejected by
+  `tokc.tok`. All four are now compile errors in both;
+  non-ASCII in strings/comments stays UTF-8 bytes. Found by
+  a declaration/closure/struct parity probe (226 cases, the
+  only mismatches); regression tests in
+  `run_tests.py`/`run_selfhost.py`, docs mirrored (SPEC,
+  both books, wiki).
+
+- Fix: `%=` on `f64` is a compile error in both compilers
+  (`%= needs integers`), like binary `%`. It was accepted
+  everywhere before: `tokc.tok` emitted integer-mod code on
+  the float bits, `tokc.py` crashed with a bare `KeyError:
+  '%'` on x86-64/wasm and silently accepted on RISC-V.
+  Found by a compound-operator × type parity probe (the
+  other 49 combinations already agreed). Docs mirrored:
+  SPEC, both books, and the wiki now list the full compound
+  set `+= -= *= /= %=` (bitwise forms `i64` only) instead
+  of the stale pre-`/=`/`%=` lists. Regression tests in
+  `run_tests.py`/`run_selfhost.py`.
+- Fix: float-printing prelude trigger parity (both compilers).
+  `tokc.tok` injected the prelude on any bare math-builtin
+  name, so bench `loopsum`/`strscan` (loop variable `round`)
+  produced wasm ~1.3 KB larger than `tokc.py` — bench byte
+  parity broken. `tokc.py` had the mirror bug: its regex
+  required `(` right after optional whitespace, so a call
+  split by a comment (`sqrt // root` then `(2)`) got no
+  prelude and failed to link (`__tok_print_f64` undefined).
+  Both now trigger on exactly the same thing: an `f64` type,
+  a float literal, or a builtin call with only whitespace
+  and `//` comments between name and `(`. All eight bench
+  programs are wasm byte-identical between compilers again;
+  regression tests in `run_tests.py`/`run_wasm.py`.
+- Trailing commas (both compilers): every comma-separated
+  list now accepts one trailing comma — function/closure/
+  fn-type parameters, call arguments (direct, indirect,
+  variant payload, `alloc(T, n,)`), array elements, struct
+  literals, struct/enum declarations and match arms (the
+  last three already did). `f(a, b,)`, `[1, 2,]`, `P{x:1,}`
+  parse; a leading or doubled comma stays a compile error.
+  Parser-only: no AST or codegen change, bootstrap fixpoint
+  and wasm byte parity unchanged in kind.
+- Context-typed empty array literal (both compilers, all
+  targets incl. wasm): `[]` takes the slice type its context
+  expects — `f([])`, `ret []`, `xs = []`, `P{xs: []}`,
+  `E.V([])`, `ok([])`, `[[], [1]]` (leading empty row typed
+  by a sibling), `f([[], []])` for `[][]T`, match arms (from
+  the expected type or an earlier arm), and `xs == []` /
+  `"" == []`. It lowers exactly as `alloc(T, 0)`. With no
+  slice context (`x := []`, `len([])`, `print([])`,
+  `[] == []`) it stays a compile error naming the remedy,
+  and a non-empty literal still takes its first element's
+  type (`f([1, 2])` for `[]u8` remains an error).
+  `tokc.py` annotates the literal node with the context type
+  (mirroring `nty[]` in `tokc.tok`); wasm output
+  byte-identical between compilers, bootstrap fixpoint
+  byte-identical. `examples/empty-slices.tok`; tests in all
+  three suites.
+- Nested slices / string tables (both compilers, all targets
+  incl. wasm): `[][]T` at any depth — `["ada", "grace"]` is a
+  `[][]u8`, `[[1, 2], [3, 4, 5]]` a ragged matrix,
+  `alloc([]u8, n)` a runtime table (fresh elements are empty
+  slices). The inner slice is a 16-byte `(ptr, len)` element
+  copied by value; storage behind it is shared. Works as
+  parameter/return, global, struct field, enum/`!T` payload
+  (`![][]u8`), closure capture, `for`-in, `len`/`sub`/`addr`,
+  bounds-checked at every level. Equality/ordering on the
+  outer slice stay compile errors (scalar-element equality
+  only; inner slices compare as usual), and `[]!T` stays
+  rejected at every depth. `tokc.tok` interns the composite
+  type codes its arithmetic bands cannot encode (legacy
+  encodings unchanged); wasm output byte-identical between
+  compilers, bootstrap fixpoint byte-identical.
+  `examples/nested-slices.tok`; tests in all three suites.
+
+- Slice equality (both compilers, all targets incl. wasm):
+  `a == b` / `a != b` on same-type scalar-element slices
+  (`i64`/`i32`/`u8`/`bool`/`f64`), lengths first then
+  elementwise, first mismatch stops; strings compare
+  directly. `f64` elements are IEEE: NaN-containing slices
+  are unequal to everything including themselves, `-0.0`
+  equals `0.0`. Ordering/arithmetic on slices and equality
+  on struct/enum/fn-element slices remain compile errors
+  with named remedies. Wasm output byte-identical between
+  compilers; regression tests in `run_tests.py`/`run_wasm.py`.
+
+- Hex bit-pattern literals (Erin, 2026-12-22, both compilers):
+  a hex literal is a 64-bit pattern read as signed `i64`, so
+  `0xffffffffffffffff` is `-1` and `0x8000000000000000` is
+  `-9223372036854775808`; more than 16 significant hex digits
+  is a compile error. Decimal keeps the 2⁶³ magnitude cap.
+  Narrow contexts range-check the signed value
+  (`0xffffffff` = 4294967295 does not fit `i32`;
+  `i32(0xffffffff)` wraps explicitly). No binary literals
+  exist, so hex is the only bit-pattern spelling. Found
+  probing it: a hex literal adapting to `f64` emitted
+  `.double 0xffff...` from `tokc.tok`, which the assembler
+  reads as a huge float; the float pool now emits exact bits.
+- Fix: narrow literal overflow through a unary-minus chain
+  (both compilers). `u8(300)` wrapping to 44 is by design —
+  the explicit conversion is where wrapping is asked for, and
+  a bare `300` in a `u8` context was already rejected — but
+  `ret --300` from a `u8` function slipped past the fit check
+  (only a single minus was unwrapped) and returned 300.
+  Literal fit checks now evaluate the whole minus chain at
+  its true signed value in every context (return, argument,
+  assignment/compound, binary op, array/struct/enum/`ok`
+  payload, match arm). Same round: decimal literal magnitude
+  is capped at 2⁶³ in the lexer, so
+  `99999999999999999999` is a compile error instead of
+  silently wrapping (or emitting assembly
+  the assembler rejected), and bare `9223372036854775808` is
+  rejected in i64-default contexts (declaration, global,
+  `print`, binary/bitwise operands, array first element,
+  match arm, expression statement) and in `f64` contexts;
+  `-9223372036854775808` and explicit `i64(9223372036854775808)`
+  still work. Also fixed `tokc.py` crashing with an internal
+  error on a match whose later arm is an int literal adapting
+  to `f64` (`A => 1.5, B => 2`): it now converts, matching
+  `tokc.tok`. Regression tests in both suites; bootstrap
+  fixpoint unchanged in kind (B == C byte-identical).
+  Same round, found probing it: the optimiser inlined small
+  pure single-`ret` functions with a `u8`/`i32`/`f64`
+  parameter or return, and a substituted int literal lost
+  that type — `f(x:u8) -> u8 { ret x + 100 }` at `f(200)`
+  folded to 300 instead of 44, `f(x:f64) -> f64 { ret x }`
+  at `f(2)` printed `2` instead of `2.0`, optimised-only,
+  in both compilers (tokc.tok only on the arithmetic form).
+  Such functions no longer inline; opt and `--no-opt` agree.
 
 - Closures / fn values (both compilers, all targets incl.
   wasm): `cb: fn(i64,i64) -> i64`, `on_click: fn(i64) !io` —

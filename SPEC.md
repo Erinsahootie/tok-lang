@@ -108,14 +108,43 @@ ABI (§9), not via growing the language.
 - Comments: `//` to end of line. No block comments (one way).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else
   for in break continue true false extern export struct enum match`.
-- Integer literals: decimal or `0x` hex, `_` separators allowed.
+- Integer literals: decimal or `0x` hex, `_` separators allowed
+  (also in float literals, including before the `.`/`e`:
+  `1_000.5`, `1_.5`, `1_e5`). At least one hex digit must
+  follow `0x` — `0x` and `0x_` are compile errors, never 0.
   A literal is *untyped* until context gives it a type; it must fit
-  that type or compilation fails.
-- Char literals: `'a'`, `'\n'` — type `u8`.
+  that type or compilation fails. Decimal magnitude is capped at
+  2⁶³ (so `-9223372036854775808` lexes); a larger decimal literal
+  is a compile error, never a silent wrap. Bare
+  `9223372036854775808` fits no integer type and is rejected
+  wherever it lands (declaration, `print`, binary op, …); only
+  negated, or inside an explicit conversion such as
+  `i64(9223372036854775808)`, is it accepted. Hex is the one
+  exception (Erin, 2026-12-22): a hex literal is a 64-bit
+  pattern, up to `0xffffffffffffffff`, and its value is that
+  pattern read as signed `i64` — `0xffffffffffffffff` is `-1`,
+  `0x8000000000000000` is `-9223372036854775808` (negating it
+  overflows and is rejected), `0xffffffff` is `4294967295`.
+  Narrow contexts range-check that signed value, so
+  `0xffffffff` does not fit `i32`; write `i32(0xffffffff)` to
+  wrap explicitly. There are no binary literals, so hex is the
+  only bit-pattern spelling.
+- Char literals: `'a'`, `'\n'` — type `u8`, exactly one byte
+  (`'é'` is two UTF-8 bytes and an error; write the string `"é"`).
+  Identifiers and digits are ASCII only. Source is bytes:
+  non-ASCII text in strings/comments is UTF-8 bytes (`len`
+  counts bytes), and a raw non-UTF-8 byte there round-trips
+  unchanged in both compilers.
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \'` —
   type `[]u8`, length known at compile time, not NUL-terminated.
 - Statements need no terminator; `;` is accepted and ignored.
   Blocks are `{ ... }` and introduce a scope.
+- A trailing comma is allowed in every comma-separated list:
+  function/closure/fn-type parameters, call arguments (direct,
+  indirect, variant payload, `alloc(T, n,)`), array elements,
+  struct-literal fields, struct/enum declarations and match
+  arms — `f(a, b,)`, `[1, 2,]`, `P{x:1,}`. A leading or doubled
+  comma is still a compile error.
 
 ## 3. Types **[subset, except where marked]**
 
@@ -124,7 +153,7 @@ ABI (§9), not via growing the language.
 | `i64` `i32` | signed integers, two's complement |
 | `u8` | unsigned byte (also char/string element) |
 | `bool` | `true` / `false`, stored 0/1 |
-| `[]T` | slice: pointer + length, always together |
+| `[]T` | slice: pointer + length, always together; T may itself be a slice (`[][]u8` string table, any depth) |
 | `fn(T,…) -> R` / `fn(T) !io` | fn value (closure): code + env fat pointer, §6.3 |
 | `void` | no value (return type only; may be omitted) |
 | `f32` `f64` | **[spec]** IEEE floats |
@@ -186,7 +215,26 @@ the short-circuit logical operators on `bool`.
 - An untyped literal adapting to a narrow type must fit it,
   including negated literals and literals in binary operations:
   `ret -1` from a `u8` function and `x + 300` on a `u8` are
-  compile errors; write `u8(300)` to wrap explicitly.
+  compile errors; write `u8(300)` to wrap explicitly. That
+  explicit conversion is the one place a literal wraps:
+  `u8(300)` is 44 by design, because the conversion is written
+  out. A unary-minus chain is range-checked at its true signed
+  value, so `ret --300` from a `u8` function is the same error
+  as `ret 300` (and `ret --1` is fine: it is 1).
+- **Slice equality**: `a == b` / `a != b` on two slices of the
+  same scalar element type (`i64`/`i32`/`u8`/`bool`/`f64`, so
+  strings compare directly: `"tok" == name`). Lengths must
+  match, then elements compare pairwise, stopping at the first
+  mismatch — it is a loop, and costs like one. Both operands
+  are evaluated left to right before comparing. `f64`
+  elements use IEEE equality: a slice containing NaN is
+  unequal to everything, itself included, and `-0.0` equals
+  `0.0`. Empty slices are equal whatever their pointers.
+  Ordering (`<` etc.) and arithmetic on slices are compile
+  errors, as is equality on slices of structs/enums/fn values
+  or of slices (`[][]u8 == [][]u8` — aggregates have padding
+  and nested values, fn values have no equality; compare
+  fields/elements in a loop, inner slices compare as usual).
 - Indexing is bounds-checked; out of range (including negative)
   traps with `trap: index out of bounds`, exit 1. The optimiser
   removes a check only when it can prove the index in range
@@ -194,7 +242,35 @@ the short-circuit logical operators on `bool`.
   `for i in 0..len(xs)`).
 - Array literals `[1, 2, 3]` allocate in the arena and evaluate
   elements left to right. Element type is inferred from the first
-  element (integer literals default to `i64`).
+  element (integer literals default to `i64`); later elements must
+  match or adapt, so `[1, 2]` is `[]i64` even where `[]u8` is
+  expected. The **empty literal `[]` is context-typed**: it takes
+  the slice type its context expects — argument (`f([])`), `ret`,
+  assignment (variable, `xs[i]`, `p.field`), struct-literal field,
+  enum/`ok` payload, array element (`[[], [1]]`, a leading empty
+  row taking its type from a sibling row, and `f([[], []])` for
+  `[][]T`), match arm (from the expected type or an earlier arm),
+  and the other operand of `==`/`!=` (`xs == []`, `"" == []`).
+  It is exactly `alloc(T, 0)` for that `T`: length 0, indexing
+  traps, empty slices compare equal whatever their pointers.
+  With no slice context — `x := []`, `len([])`, `print([])`,
+  `for x in []`, `[] == []` — it remains a compile error
+  (`empty array literal has no element type here …`); write
+  `alloc(T, 0)` there. See `examples/empty-slices.tok`.
+- **Nested slices**: `[][]T` at any depth — `["ada", "grace"]`
+  is a `[][]u8` string table, `[[1, 2], [3, 4, 5]]` a matrix
+  whose rows may differ in length. An inner slice is an ordinary
+  16-byte `(ptr, len)` element (stride 16, alignment 8), copied
+  by value on index/`for`-in/assignment while the storage behind
+  it is shared, so `ys := xs; ys[0] = "z"` reseats a row for
+  both, and `xs[0][0] = 'A'` writes through to shared bytes
+  (never through a string literal — §7). Everything a slice can
+  do, a nested slice can: parameter/return (two registers),
+  global, struct field, enum/`!T` payload (`![][]u8`), closure
+  capture, `len`, `sub`, `addr(xs[i])`, bounds-checked indexing
+  at every level. `alloc([]u8, n)` builds a table at runtime;
+  fresh elements are empty slices. `[]!T` remains rejected at
+  every depth. See `examples/nested-slices.tok`.
 - Builtins: `print(x)` / `eprint(x)` for `i64`/`i32`/`u8`/`bool`/
   `[]u8` (no newline added; requires `!io`; on bare metal both go
   to the UART), `len(xs)`, `alloc(T, n)` (§7), `sub(xs, lo, hi)`
@@ -208,7 +284,9 @@ the short-circuit logical operators on `bool`.
 ```
 x := expr            declare (type inferred; literal -> i64)
 x = expr             assign (types must match exactly)
-x += expr            also -=  *=   (integers; xs[i] += expr,
+x += expr            also -=  *=  /=  %=   (numbers; %= is
+                     integers only, bitwise &= |= ^= <<= >>=
+                     is i64 only; xs[i] += expr,
                      p.field += expr too)
 match e { A(n) => { }, _ => { } }   statement form, §8
 if cond { } else if cond { } else { }
@@ -437,6 +515,11 @@ default 64, range 1..4096; anything else (missing, non-numeric,
 out of range) is a usage error, exit 2. It changes only the
 emitted arena reservation (`__arena: .skip N*1048576`); the
 default output is byte-for-byte what it was before the flag.
+`-o NAME` is a base name in both compilers: a trailing
+`.elf`/`.exe`/`.s`/`.wasm` is stripped and `.s` (`.wasm` on
+the wasm target) appended; with no `-o` the base is the input
+path minus its extension. Unwritable output is
+`tokc: cannot write …`, exit 1, in both.
 Embedders that outgrow 64 MiB — tok-js inside Pluto is the
 motivating case — compile with e.g. `--arena-mib 256`; small
 programs may shrink it. Note the arena is BSS: a larger arena
@@ -514,8 +597,8 @@ fn main() !io {
   for recursion: `struct Node { v:i64, next:[]Node }`).
   `alloc(Point, n)` and `[]Point` slices work as for scalars,
   with the struct size as the stride; `for p in xs` copies each
-  element. Array literals of structs/enums work; array literals
-  of slices are still nested slices and are rejected.
+  element. Array literals of structs/enums and of slices
+  (nested slices, §4) work.
 - **Enums** are tagged unions. Variants take at most one payload
   (scalar, slice, struct or enum) or none. Layout: `i64` tag at
   offset 0 (variants numbered in declaration order), payload at
@@ -576,7 +659,8 @@ fn main() !io {
   assemble with `-march=rv64imfd`). Literals `1.5`, `1e10`,
   `1.5e-3` (a `.` joins a number only if a digit follows, so
   `0..n` still lexes). `+ - * /`, comparisons, unary `-`,
-  `+= -= *=`; `%` on f64 is rejected. No implicit int/f64
+  `+= -= *= /=`; `%` and `%=` on f64 are rejected
+  (`%= needs integers`). No implicit int/f64
   mixing for variables; integer literals adapt in f64 context.
   Conversions are explicit: `f64(int)`, and `i64(f64)` /
   `i32(f64)` / `u8(f64)` truncating toward zero (out-of-range
@@ -676,7 +760,10 @@ Rules of the subset:
   trailing `[]u8` also works for a plain `char*` parameter
   (the extra length register is ignored; NUL-terminate the
   string yourself, e.g. `"hello\0"`). A slice in the middle
-  shifts later arguments, as C would see them.
+  shifts later arguments, as C would see them. A nested slice
+  crosses the same way: `[][]u8` is a pointer to an array of
+  `{const char* ptr; long len}` headers plus the row count —
+  declare that struct in C to read a string table.
 - The return type is scalar or `void`; returning a slice is a
   compile error (C's struct-return ABI differs). Return `i64`
   and use a buffer instead.
@@ -918,7 +1005,6 @@ could make inconsistently and a class of bugs that comes with it.
 In the spec but **not yet in the subset**: `ptr T`
 (pointers are `i64` + `addr()` today, §9),
 named arenas with free,
-nested slices (`[][]u8`),
 slices/arrays of `!T`, more than 6 (x86-64) / 8 (RISC-V)
 argument registers for Tok functions (extern calls spill to
 the stack, §9), variadic `extern fn` on
@@ -928,6 +1014,18 @@ C callbacks into Tok, WASI for the `wasm` target (hosts implement the `env` impo
 integer/bool/f64/slice/struct/enum/error-value/closure — enough to
 write real programs and a compiler for itself (see
 `examples/` and `tokc.tok`), not yet enough to write a kernel.
+
+Implementation limits (both compilers, clean compile errors —
+never a crash or trap): parser nesting (expressions, blocks
+and types along one path) is capped at 4096
+(`expression/blocks/type nested too deeply`); the self-hosted
+compiler's tables cap a program at 131072 tokens / AST nodes,
+1024 functions, 1024 declared types (struct/enum, closure
+environments included), 1024 globals, 1024 fn types and 4096
+`use` files, with larger pools for locals/parameters/fields/
+captures (32768) and scopes (16384) — `tokc.py` may accept
+programs past the table caps, but a program inside them
+compiles identically in both.
 
 ## 12. Token comparison
 

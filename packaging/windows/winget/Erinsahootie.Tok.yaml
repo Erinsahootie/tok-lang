@@ -8,7 +8,7 @@
 # `winget install --manifest` on a real Windows machine.
 # Binaries are unsigned — SmartScreen may warn.
 PackageIdentifier: Erinsahootie.Tok
-PackageVersion: 0.3.0 # keep in sync with ../../VERSION
+PackageVersion: 0.4.0 # keep in sync with ../../VERSION
 PackageLocale: en-US
 Publisher: Erin
 PublisherUrl: https://github.com/Erinsahootie

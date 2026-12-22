@@ -14,8 +14,18 @@
 If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is
 smaller than the spec — its DO NOT EMIT list is load-bearing:
-no nested slices,
-imports, or implicit conversions. Closures/fn values exist:
+no imports or implicit conversions. Nested slices exist:
+`[][]u8` string tables / ragged matrices at any depth,
+`["ada","grace"]`, `alloc([]u8, n)` (fresh rows empty);
+inner slice is a 16-byte (ptr,len) element copied by value,
+storage shared; outer-slice equality/ordering rejected,
+`[]!T` rejected at every depth. Empty literal `[]` is
+context-typed: `f([])`, `ret []`, `xs = []`, `P{xs: []}`,
+`ok([])`, `[[], [1]]`, match arm, `xs == []` take the expected
+slice type (lowers as `alloc(T, 0)`); no context (`x := []`,
+`len([])`) is an error — write `alloc(T, 0)`. Trailing commas
+allowed in every comma list (`f(a, b,)`, `[1, 2,]`).
+Closures/fn values exist:
 `cb: fn(i64) -> i64`, `on_click: fn(i64) !io`, fat pointer
 (code, env) like a slice; inline `fn(x:i64) -> i64 { ret x + k }`
 captures by value into an arena env (read-only captures, shared
@@ -25,7 +35,10 @@ strictly invariant, no fn equality, no self-recursive closure,
 fn values banned in extern/export signatures (SPEC §6.3). Bitwise/shift
 (`& | ^ ~ << >>`, compound forms too) are i64-only, Rust-like
 precedence (bitwise above comparison), `>>` arithmetic, shift
-count masked & 63. Types i64/i32/u8/bool/
+count masked & 63. Slice equality `a == b`/`!=` on
+scalar-element slices (strings included), elementwise, f64
+IEEE (NaN unequal to itself); no slice ordering, no
+struct/enum/fn-element equality. Types i64/i32/u8/bool/
 []T plus structs/enums with exhaustive match (C layout, value copies); one `for` loop; overflow wraps; bounds/div-zero trap; `!io`
 effects; arena alloc + arena_mark/arena_reset (arena 64 MiB
 default, `--arena-mib N` 1..4096 both compilers); x86-64

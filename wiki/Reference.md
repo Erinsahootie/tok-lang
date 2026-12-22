@@ -74,7 +74,8 @@ Conversions are explicit: `i64(x)`, `i32(x)`, `u8(x)`.
 `|`, `^`, `&`, `<< >>`, `+ -`, `* / %`, unary `- ! ~`, indexing
 `xs[i]`, field `p.x`, calls. Bitwise/shift are i64-only, `>>`
 arithmetic, shift count masked `& 63`.
-Compound assignment: `+= -= *= &= |= ^= <<= >>=` (including
+Compound assignment: `+= -= *= /= %= &= |= ^= <<= >>=` (`%=`
+integers only; bitwise forms i64 only; including
 `xs[i] += v`, `p.x += v`).
 
 ## Builtins
@@ -114,7 +115,8 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   include-once, cycles are compile errors, paths relative to the
   importing file. Error values `!T` with context-typed
   `ok(v)`/`err(code)`, postfix `?` propagation, exhaustive
-  `match Ok/Err`; no `[]!T`. Floats `f64`: literals `1.5`/`1e10`,
+  `match Ok/Err`; no `[]!T`. Floats `f64`: literals `1.5`/`1e10`
+  (`_` separators allowed, incl. `1_.5`/`1_e5`; `0x` needs a digit),
   integer literals adapt in f64 context, explicit conversions,
   IEEE division by zero, print fixed-6-trimmed/scientific.
 - At most 8 (RISC-V) / 6 (x86-64 targets) argument registers for
@@ -122,12 +124,23 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   ≤16-byte struct/enum takes two, larger aggregates a hidden
   pointer (+1 sret for large returns). Compile error, checked
   before optimisation.
-- No nested slices (`[][]u8` is rejected).
+- Nested slices work at any depth (`[][]u8` string table,
+  `alloc([]u8, n)`); outer-slice equality/ordering and
+  `[]!T` are rejected.
+- Empty literal `[]` is context-typed (`f([])`, `ret []`,
+  assignment, field/payload/element/match-arm/`==` operand);
+  no slice context is a compile error — write `alloc(T, 0)`.
+- Trailing commas allowed in every comma-separated list.
 - Arena 64 MiB by default (`--arena-mib N`, 1..4096, both
   compilers), stack 16 MiB, allocation 16-byte aligned.
   `arena_mark`/`arena_reset` reclaim scratch space (SPEC §7);
   allocating in a loop without reset leaks to exhaustion.
 - Names starting `__` are reserved. Builtin names cannot be redefined.
+- Parser nesting (expressions/blocks/types along one path) is
+  capped at 4096 in both compilers (`… nested too deeply`);
+  the self-hosted compiler also caps tokens/AST nodes at
+  131072 and functions/declared types/globals/fn types at
+  1024 each — always a clean compile error, never a crash.
 
 ## Optimiser (default on)
 

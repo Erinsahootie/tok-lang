@@ -53,7 +53,8 @@ never beats defined: no UB tricks.
 
 Raw pointers
 (`ptr T`),
-nested slices, slices/arrays of `!T`, and named arenas with free.
+slices/arrays of `!T`, and named arenas with free. Nested
+slices (`[][]u8` string tables) have landed.
 These are designed in `SPEC.md` and flagged **[spec]** there.
 The implemented subset is multi-file (`use "file.tok"`),
 integer/bool/f64/slice plus structs/enums/`match`, error values

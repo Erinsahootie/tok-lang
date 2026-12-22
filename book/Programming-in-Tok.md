@@ -376,11 +376,26 @@ programs, including, as we will see, a compiler for Tok itself.
 
 Integer literals are decimal (`42`), hexadecimal with a `0x` prefix
 (`0xFF`), and may contain `_` separators for readability
-(`1_000_000`). A literal is *untyped* until context gives it a type:
+(`1_000_000`) — as may float literals, even before the `.` or `e`
+(`1_000.5`, `1_.5`, `1_e5`). At least one hex digit must follow
+`0x`: `0x` on its own is a compile error, never a silent zero. A literal is *untyped* until context gives it a type:
 in `x := 5`, the literal becomes an `i64`, because that is the default.
 In a place that expects a `u8`, the same literal becomes a `u8` — as
 long as it fits. If it does not fit, compilation fails; Tok never
-silently chops a literal down to size.
+silently chops a literal down to size. That includes the extremes:
+a decimal literal's magnitude is capped at 2⁶³, so
+`99999999999999999999` is a compile error rather than quietly
+wrapping, and bare `9223372036854775808` fits no integer type —
+it is accepted only negated, as `-9223372036854775808`, or inside
+an explicit conversion. Hex literals are the exception: they are
+64-bit patterns read as signed `i64`, so `0xffffffffffffffff` is
+`-1` (all bits set), `0x8000000000000000` is
+`-9223372036854775808`, and `0xffffffff` is `4294967295` — which
+does not fit an `i32`; write `i32(0xffffffff)` if wrapping is what
+you mean. Tok has no binary literals, so hex is the only
+bit-pattern spelling. A chain of minus signs is judged at its true value:
+`--300` is 300, so it is rejected in a `u8` context exactly like
+`300`, while `--1` is simply 1.
 
 Character literals use single quotes and have type `u8`: `'a'` is the
 byte value of the letter a. Escapes work as you would expect: `'\n'`
@@ -522,8 +537,9 @@ flag := true    // fragment: flag is bool
 Assignment uses plain `=`, and the types must match exactly — you
 cannot assign a `u8` to an `i64` variable, for the same
 no-implicit-conversion reason as before. Compound assignment `+=`,
-`-=`, and `*=` work on integers, including on slice elements:
-`xs[i] += 1`. There is no `++`: `i += 1` says exactly when the
+`-=`, `*=`, `/=`, and `%=` work on numbers (`%=` is integers only,
+like `%`; the bitwise forms `&= |= ^= <<= >>=` are `i64` only),
+including on slice elements and fields: `xs[i] += 1`. There is no `++`: `i += 1` says exactly when the
 increment happens and works the same everywhere.
 
 Assigning to a name that was never declared is a compile error
@@ -745,7 +761,13 @@ A hundred thousand nested ordinary calls would need a hundred thousand
 stack frames; as a tail call it needs one. (The stack is 16 MiB, so
 even ordinary recursion can go quite deep — a compiler compiling
 itself needs both a generous stack and a generous arena — but tail
-calls remove the limit entirely for the accumulator pattern.) Note
+calls remove the limit entirely for the accumulator pattern.)
+Source nesting is a different limit: both compilers cap parser
+nesting (expressions, blocks and types along one path) at 4096
+with a clean `… nested too deeply` error, and the self-hosted
+compiler's tables cap tokens/AST nodes at 131072 and
+functions/declared types/globals/fn types at 1024 each — always
+a compile error, never a crash. Note
 that tail-call optimisation is part of the optimiser; with `--no-opt`
 the same program uses a frame per call. The *result* is identical
 either way, which is the optimiser's standing promise.
@@ -1080,11 +1102,15 @@ assembly len=8 vowels=2
 ```
 
 Comparing a byte with a character literal, `c == 'a'`, is the everyday
-way to test characters. Comparing two whole strings with `==` is not
-allowed — the compiler says `== cannot compare []u8` — because
-comparing slices byte-by-byte is a loop, and Tok prefers that you
-write the loop (or a helper function) and see the cost. Chapter 15
-shows the idiom.
+way to test characters. Comparing two whole strings with `==` works:
+`"tok" == word` checks the lengths, then compares byte by
+byte, stopping at the first mismatch. It is a loop under the
+hood and costs like one — Tok just spells it `==` now.
+Slice equality covers any scalar element type (`[]i64`,
+`[]f64`, `[]bool`, …); `f64` elements follow IEEE rules, so
+a slice containing NaN is unequal even to itself. Ordering
+(`"a" < "b"`) and slices of structs/enums do not compare —
+Chapter 15 shows the loop those still need.
 
 ### sub: views into a slice
 
@@ -1302,9 +1328,35 @@ ylbmessa
 the elements left to right. The element type is inferred from the
 first element, with integer literals defaulting to `i64`; so `[1, 2,
 3]` is a `[]i64`, `['h', 'i']` is a `[]u8` (and prints as `hi`). A literal of strings
-would be a slice of slices, and nested slices like
-`[][]u8` are not in the subset yet — Chapter 15 shows how to live
-without them using parallel arrays and offset/length pairs.
+is a slice of slices: `["ada", "grace"]` has type `[][]u8`, a
+string table. Nested slices work at any depth — `[[1, 2],
+[3, 4, 5]]` is a matrix whose rows may differ in length, and
+`alloc([]u8, n)` builds a table at run time whose fresh rows
+are empty slices until you assign them. Each inner slice is a
+16-byte `(ptr, len)` element, copied by value when you index,
+iterate or assign it, while the bytes behind it stay shared:
+reseating `table[0]` changes that row for everyone holding the
+table, and `table[0][0] = 'A'` writes through to the shared
+storage (never do that through a string literal — literals are
+read-only). Indexing is bounds-checked at every level, and a
+table can travel anywhere a slice can: parameter, return,
+global, struct field, enum or `!T` payload, closure capture.
+What a table cannot do is compare as a whole: `xs == ys` on
+`[][]u8` is a compile error, because slice equality is for
+scalar elements; compare row by row, where `xs[0] == "ada"`
+works as usual. `examples/nested-slices.tok` shows the shape.
+
+The empty literal `[]` has no element to infer from, so it takes
+its type from its context: `f([])` where `f` wants a `[]i64`,
+`ret []` from a function returning `[]u8`, `xs = []`, a struct
+field, an `ok([])` payload, an element of a table (`[[], [1]]`),
+a match arm, or the other side of `xs == []` all work, and each
+means exactly `alloc(T, 0)` for the expected `T`. Where nothing
+supplies a type — `x := []`, `len([])` — it is a compile error,
+and `alloc(T, 0)` is the spelling that names the type itself.
+`examples/empty-slices.tok` shows the shapes. A trailing comma
+is allowed in every comma-separated list (`[1, 2,]`, `f(a, b,)`,
+`P{x:1,}`), which keeps multi-line lists easy to edit.
 
 Array literals are the quick way to get a small, writable list.
 `alloc` is the way to get a big one, or one whose size is only known
@@ -1652,10 +1704,10 @@ tokc: bad.tok: line 1: x already declared in this scope
 ```
 
 ```
-fn main() !io { print("a" == "a") }
+fn main() !io { print("a" < "b") }
 ```
 ```
-tokc: bad.tok: line 1: == cannot compare []u8
+tokc: bad.tok: line 1: < cannot compare []u8 (slice equality is == and != only; no ordering)
 ```
 
 The pattern to notice: each message says what is wrong and, where
@@ -1831,8 +1883,9 @@ Three honest qualifications. First, the self-hosted compiler is
 assembly-only: it has no `--exe`/`--elf` flag, so you assemble and link its
 output with `clang` and `ld` as in the commands above. Second, it
 implements the same optimiser list, float register allocation
-included; determinism is what makes the fixpoint byte-identical. Third, it does not emit `arm64-macos` yet:
-that target is `tokc.py`-only in this stage.
+included; determinism is what makes the fixpoint byte-identical. Third, `arm64-macos` is cross-built and verified
+(file/lipo, ad-hoc signature, version) but has not yet run on
+Apple Silicon — neither compiler claims that proof.
 
 And the bare-metal coda from Chapter 10: the RISC-V build of the
 compiler runs in risky, finds no filesystem and no arguments there,
@@ -1844,8 +1897,7 @@ subset is small, but it is not a toy.
 
 ## Chapter 15: Patterns and idioms
 
-Tok's subset has no nested slices and no error type.
-Real programs — including the compiler — still get written, using a
+Real programs — including the compiler — get written using a
 handful of patterns that are worth learning as vocabulary. Each one is
 simple; together they cover most of what the missing features would
 have done.
@@ -1909,8 +1961,10 @@ ada grace edsger
 This is exactly how a compiler stores identifiers: one buffer of
 source text, and every name a pair of integers. It is compact, it
 never copies, and comparing two names is comparing lengths and then
-bytes. Which brings us to the string-equality helper promised in
-Chapter 7:
+bytes — which is exactly what slice `==` does, so
+`sub(buf, offs[i], offs[i] + lens[i]) == "ada"` just works.
+The helper below is the same comparison written out, for the
+cases `==` does not cover (struct/enum elements, ordering):
 
 ```tok
 fn equal(a:[]u8, b:[]u8) -> bool {
@@ -2068,9 +2122,10 @@ arithmetic. The error message tells you which conversion to write.
 
 **Literals that do not fit.** An untyped literal adapts to its
 context, but only if it fits. A literal too big for a `u8` in a `u8`
-context fails compilation rather than truncating. `u8(300)` as an
-explicit conversion truncates to 44 — the difference is that you
-wrote the conversion, so you meant it.
+context fails compilation rather than truncating — and `--300`
+counts as 300, not as a loophole. `u8(300)` as an explicit
+conversion truncates to 44 — the difference is that you wrote the
+conversion, so you meant it.
 
 **Argument register limits.** Six registers on x86-64, eight on
 RISC-V, slices count double. A function with too many parameters is
@@ -2393,7 +2448,7 @@ fn        := ("extern"|"export")? "fn" name "(" params? ")" ("->" type)? ("!io")
 params    := name ":" type ("," name ":" type)*
 type      := "i64" | "i32" | "u8" | "bool" | name | "[]" type
 stmt      := name ":=" expr
-           | lvalue ("=" | "+=" | "-=" | "*=") expr
+           | lvalue ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") expr
            | "if" expr block ("else" "if" expr block)* ("else" block)?
            | "for" name "in" expr ".." expr block
            | "for" name "in" expr block
@@ -2421,8 +2476,12 @@ literal   := integer | char | string | "true" | "false"
 Keywords: `fn ret if else for in break continue true false extern export struct enum match`
 (`extern` declares a C function; `export` exposes a Tok function to a
 C/Rust host under `--lib`, SPEC §9).
-Identifiers are `[A-Za-z_][A-Za-z0-9_]*`; names beginning `__` are
-reserved for the runtime.
+Identifiers are `[A-Za-z_][A-Za-z0-9_]*` (ASCII only, digits
+too; a char literal is exactly one byte, so `'é'` is an error —
+write the string `"é"`); names beginning `__` are
+reserved for the runtime. Source is bytes: non-ASCII text in
+strings/comments is UTF-8 bytes, and a raw non-UTF-8 byte there
+round-trips unchanged in both compilers.
 
 ## Appendix C: Operator precedence
 
@@ -2477,9 +2536,10 @@ Without `--exe`/`--elf`, only assembly is written and no assembler or linker
 is needed — just Python 3. The compiler reports what it wrote and its
 size. Compile errors exit with code 1 and name the file and line;
 usage errors (unknown option, wrong number of files) exit with code
-2. The self-hosted compiler, `tokc.tok`, accepts the same source and
-target flags except `arm64-macos` (which it does not emit yet) but is
-assembly-only: assemble and link its output with `clang` and `ld`
+2 and name the problem on stderr; `--help`/`-h` prints usage to
+stdout and exits 0, in both compilers. The self-hosted compiler, `tokc.tok`, accepts the same source and
+target flags (all seven targets, `arm64-macos` included) but is
+assembly-only (`--exe`/`--elf`/`--link` are rejected by name): assemble and link its output with `clang` and `ld`
 yourself (Chapter 14).
 
 ---

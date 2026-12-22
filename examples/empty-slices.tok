@@ -1,0 +1,49 @@
+// Context-typed empty array literal: [] takes the slice
+// type its context expects — argument, ret, assignment,
+// struct field, payload, element, match arm, == operand.
+// With no context (x := []) it is still an error; write
+// alloc(T, 0) there. Trailing commas are allowed in every
+// comma list, so multi-line lists diff cleanly.
+
+struct Bag {
+  items: []i64,
+  label: []u8,
+}
+
+fn count(xs: []i64,) -> i64 {
+  ret len(xs)
+}
+
+fn nothing() -> []u8 {
+  ret []
+}
+
+fn main() !io {
+  print(count([]))
+  print(" ")
+  print(len(nothing()))
+  print(" ")
+
+  xs := [
+    1,
+    2,
+    3,
+  ]
+  xs = []
+  print(xs == [])
+  print(" ")
+  print("" == [])
+  print(" ")
+
+  bag := Bag{
+    items: [],
+    label: [],
+  }
+  print(len(bag.items) + len(bag.label))
+  print(" ")
+
+  // a leading empty row takes its type from a sibling row
+  rows := [[], [1, 2], []]
+  print(len(rows[0]) + len(rows[1]) + len(rows[2]))
+  print("\n")
+}

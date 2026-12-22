@@ -87,6 +87,8 @@ EXPECTED = {
     "strings": None, "structs": "home 7 21\n",
     "floats": None, "errors": None,
     "closures": "clicks=1\nclicks=3\n16 6\n115\n",
+    "nested-slices": "edsger 3\n15\nhi ell\n",
+    "empty-slices": "0 0 true true 0 2\n",
 }
 for name in EXPECTED:
     src = os.path.join(ROOT, "examples", name + ".tok")
@@ -138,6 +140,31 @@ for compiler in ("py", "tok"):
               "-9223372036854775808 3.75\n"
               "true\nfile-body-42 12\nerr=1\n",
               f"exit {code} out {out!r} err {err!r}")
+
+# ---- `_` float literals (incl. before `.`/`e`) print via
+# ---- the prelude and assemble (no verbatim `.double 1_e5`);
+# ---- `0x` with no digits is a clean error, both compilers
+float_us = os.path.join(TMP, "float-underscore.tok")
+open(float_us, "w").write(
+    'fn main() !io { print(1_e5); print(" "); print(1_.5);'
+    ' print(" "); print(1_000.5); print("\\n") }')
+for compiler in ("py", "tok"):
+    base, r = build(float_us, f"float-us-{compiler}", compiler)
+    check(f"build/float-underscore/{compiler}",
+          base is not None, r.stderr)
+    if base:
+        code, out, err = run_elf(base + ".elf", cwd=TMP)
+        check(f"float-underscore/{compiler}",
+              code == 0 and out == "100000.0 1.5 1000.5\n",
+              f"exit {code} out {out!r} err {err!r}")
+hex_bare = os.path.join(TMP, "hex-bare.tok")
+open(hex_bare, "w").write("fn main() !io { print(0x__) }")
+for compiler in ("py", "tok"):
+    base, r = build(hex_bare, f"hex-bare-{compiler}", compiler)
+    check(f"err/hex-no-digits/{compiler}",
+          base is None and
+          "hex literal needs at least one digit" in r.stderr,
+          f"base={base} stderr={r.stderr!r}")
 
 # ---- traps exit 1 with message, not ebreak
 for name, src, msg in (

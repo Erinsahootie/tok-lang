@@ -10,10 +10,9 @@ Targets (--target NAME, default riscv64):
     x86_64         x86-64 Linux ELF, native (proven; alias
                    x86_64-linux)
     x86_64-windows Windows x86-64 PE32+ .exe, Win32 I/O, no CRT
-                   (cross-assembled+linked; not yet run on real
-                   Windows)
-    x86_64-macos   macOS x86-64 Mach-O, libSystem (cross-linked;
-                   not yet run on a real Mac)
+                   (proven on GitHub's Windows runner)
+    x86_64-macos   macOS x86-64 Mach-O, libSystem (proven on
+                   GitHub's Intel macOS runner)
     arm64-macos    macOS arm64 Mach-O, libSystem, ad-hoc signed
                    (both compilers; cross-linked, not run on
                    real hardware)
@@ -35,6 +34,8 @@ Targets (--target NAME, default riscv64):
     --no-avx2 forces the SSE2 2-lane vector path on x86-64
         (default: AVX2 4-lane behind runtime cpuid/xgetbv
         dispatch for trips of 16+, SSE2 otherwise)
+    --help / -h prints this text; --version prints the version
+        (both compilers; usage errors go to stderr, exit 2)
 
 Assembly carries the source line above each block. Design notes
 live in SPEC.md. One readable pass per stage: lex -> parse ->
@@ -42,7 +43,7 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.3.0"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.4.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
@@ -55,6 +56,13 @@ ESC = {"n":"\n","t":"\t","r":"\r","0":"\0","\\":"\\",'"':'"',"'":"'"}
 class Err(Exception):
     def __init__(self, msg, line=None):
         super().__init__(f"line {line}: {msg}" if line else msg)
+
+def _enc(s):
+    # Source is bytes (tokc.tok lexes bytes): non-UTF-8 bytes
+    # in strings/comments round-trip via surrogateescape, so
+    # both compilers accept the same files and emit the same
+    # string bytes. Identifiers/digits stay ASCII (lex).
+    return s.encode("utf-8","surrogateescape")
 
 class Tok:
     __slots__=("kind","val","line")
@@ -70,36 +78,53 @@ def lex(src):
         if src.startswith("//",i):
             while i<n and src[i]!="\n": i+=1
             continue
-        if c.isalpha() or c=="_":
+        if c.isascii() and (c.isalpha() or c=="_"):
             j=i
-            while j<n and (src[j].isalnum() or src[j]=="_"): j+=1
+            while j<n and src[j].isascii() and \
+                    (src[j].isalnum() or src[j]=="_"): j+=1
             w=src[i:j]
             toks.append(Tok("kw" if w in KEYWORDS else "id",w,line)); i=j; continue
-        if c.isdigit():
+        if c in "0123456789":
             j=i
             if src.startswith("0x",i):
                 j=i+2
                 while j<n and (src[j] in "0123456789abcdefABCDEF_"): j+=1
+                if not src[i+2:j].replace("_",""):
+                    raise Err("hex literal needs at least one "
+                              "digit after 0x",line)
                 v=int(src[i:j].replace("_",""),16)
+                # hex is a 64-bit pattern: 0xffff... is -1,
+                # 0x8000... is -9223372036854775808 (Erin
+                # 2026-12-22). Decimal keeps the 2^63 cap.
+                if v>2**64-1:
+                    raise Err("integer literal too large (hex max "
+                              "0xffffffffffffffff, a 64-bit "
+                              "pattern)",line)
+                if v>=2**63: v-=2**64
                 toks.append(Tok("int",v,line)); i=j; continue
-            while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
+            while j<n and (src[j] in "0123456789" or src[j]=="_"): j+=1
             is_float=False
             # 1.5 / 1e10 / 1.5e-3; a '.' only joins if a digit
             # follows, so 0..n ranges and field access still lex
-            if j+1<n and src[j]=="." and src[j+1].isdigit():
+            if j+1<n and src[j]=="." and src[j+1] in "0123456789":
                 is_float=True; j+=1
-                while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
+                while j<n and (src[j] in "0123456789" or src[j]=="_"): j+=1
             if j<n and src[j] in "eE":
                 k=j+1
                 if k<n and src[k] in "+-": k+=1
-                if k<n and src[k].isdigit():
+                if k<n and src[k] in "0123456789":
                     is_float=True; j=k
-                    while j<n and (src[j].isdigit() or src[j]=="_"): j+=1
+                    while j<n and (src[j] in "0123456789" or src[j]=="_"): j+=1
             text=src[i:j].replace("_","")
             if is_float:
                 toks.append(Tok("float",(float(text),text),line))
             else:
-                toks.append(Tok("int",int(text),line))
+                v=int(text)
+                if v>2**63:
+                    raise Err("integer literal too large (max "
+                              "magnitude 9223372036854775808, "
+                              "for -9223372036854775808)",line)
+                toks.append(Tok("int",v,line))
             i=j; continue
         if c=='"':
             j=i+1; out=[]
@@ -119,7 +144,8 @@ def lex(src):
                     raise Err("bad char literal",line)
                 v=ord(ESC[src[i+2]]); i+=4
             else:
-                if src[i+2]!="'": raise Err("char literal is one character",line)
+                if src[i+2]!="'" or ord(src[i+1])>127:
+                    raise Err("char literal is one character",line)
                 v=ord(src[i+1]); i+=3
             toks.append(Tok("char",v,line)); continue
         three=src[i:i+3]
@@ -141,6 +167,7 @@ def lex(src):
 class Parser:
     def __init__(s,toks,src_lines):
         s.toks=toks; s.i=0; s.lines=src_lines; s.closure_n=0
+        s.depth=0  # shared parser nesting cap (both compilers)
         s.fn_sig_order=[]  # fn types in intern order (wasm parity)
     def peek(s,k=0): return s.toks[min(s.i+k,len(s.toks)-1)]
     def peek_is(s,*vals):
@@ -196,6 +223,16 @@ class Parser:
         return (kw.val,kw.line,name,members)
 
     def parse_type(s):
+        # Parser recursion cap, mirrored in tokc.tok (whose
+        # 16 MiB BSS stack corrupts the arena past it): 4096
+        # nested parse_expr/parse_stmt/parse_type frames
+        # along one path, then a clean error in both.
+        s.depth+=1
+        if s.depth>4096:
+            raise Err("type nested too deeply",s.peek().line)
+        try: return s.parse_type_inner()
+        finally: s.depth-=1
+    def parse_type_inner(s):
         if s.accept("!"):
             inner=s.parse_type()
             if inner.startswith("!"):
@@ -205,8 +242,6 @@ class Parser:
         if s.accept("["):
             s.expect("]")
             et=s.parse_type()
-            if et.startswith("[]"):
-                raise Err("nested slices are not in the subset",s.peek().line)
             if et.startswith("!"):
                 raise Err("slice of !T is not in the subset",s.peek().line)
             return "[]"+et
@@ -218,6 +253,7 @@ class Parser:
                     pts.append(s.parse_type())
                     if s.accept(")"): break
                     s.expect(",")
+                    if s.accept(")"): break  # trailing comma
             ret="void"
             if s.accept("->"):
                 ret="void" if s.peek().val=="void" and \
@@ -246,6 +282,7 @@ class Parser:
                 params.append((p,s.parse_type()))
                 if s.accept(")"): break
                 s.expect(",")
+                if s.accept(")"): break  # trailing comma
         ret="void"
         if s.accept("->"): ret=s.parse_type()
         io=False
@@ -271,6 +308,12 @@ class Parser:
         return stmts
 
     def parse_stmt(s):
+        s.depth+=1
+        if s.depth>4096:
+            raise Err("blocks nested too deeply",s.peek().line)
+        try: return s.parse_stmt_inner()
+        finally: s.depth-=1
+    def parse_stmt_inner(s):
         t=s.peek()
         if t.kind=="kw" and t.val=="ret":
             s.next()
@@ -312,7 +355,13 @@ class Parser:
         return ("expr",t.line,e)
 
     # expressions, lowest to highest precedence
-    def parse_expr(s): return s.parse_or()
+    def parse_expr(s):
+        s.depth+=1
+        if s.depth>4096:
+            raise Err("expression nested too deeply",
+                      s.peek().line)
+        try: return s.parse_or()
+        finally: s.depth-=1
     def parse_or(s):
         e=s.parse_and()
         while s.accept("||"): e=("bin",e[1],"||",e,s.parse_and())
@@ -378,6 +427,7 @@ class Parser:
                             args.append(s.parse_expr())
                             if s.accept(")"): break
                             s.expect(",")
+                            if s.accept(")"): break  # trailing comma
                     e=("dotcall",e[1],e,f.val,args)
                 else:
                     e=("field",e[1],e,f.val)
@@ -390,6 +440,7 @@ class Parser:
                         args.append(s.parse_expr())
                         if s.accept(")"): break
                         s.expect(",")
+                        if s.accept(")"): break  # trailing comma
                 e=("icall",e[1],e,args)
                 continue
             break
@@ -435,6 +486,7 @@ class Parser:
                     params.append((pn,pt))
                     if s.accept(")"): break
                     s.expect(",")
+                    if s.accept(")"): break  # trailing comma
             ret=None
             if s.accept("->"):
                 ret="void" if s.peek().val=="void" and \
@@ -458,7 +510,11 @@ class Parser:
                     elems.append(s.parse_expr())
                     if s.accept("]"): break
                     s.expect(",")
-            return ("array",t.line,elems)
+                    if s.accept("]"): break  # trailing comma
+            # [None] is the checker-filled type slot: an empty
+            # literal's slice type comes from its context
+            # (fits), like nty[] in tokc.tok
+            return ("array",t.line,elems,[None])
         if t.kind=="id":
             # struct literal Name{field: expr, ...} (lookahead so a
             # following block is never swallowed)
@@ -473,10 +529,12 @@ class Parser:
                     if s.accept("}"): break
                 return ("structlit",t.line,t.val,fields)
             if s.accept("("):
-                if t.val=="alloc" and s.peek_is("fn"):
-                    # alloc(fn(i64) -> i64, n): slice of fn values
+                if t.val=="alloc" and (s.peek_is("fn") or s.peek_is("[")):
+                    # alloc(fn(i64) -> i64, n) / alloc([]u8, n):
+                    # slice of fn values / nested slices
                     fty=s.parse_type(); s.expect(",")
-                    cnt=s.parse_expr(); s.expect(")")
+                    cnt=s.parse_expr(); s.accept(",")
+                    s.expect(")")
                     return ("call",t.line,t.val,
                             [("typename",t.line,fty),cnt])
                 args=[]
@@ -485,6 +543,7 @@ class Parser:
                         args.append(s.parse_expr())
                         if s.accept(")"): break
                         s.expect(",")
+                        if s.accept(")"): break  # trailing comma
                 return ("call",t.line,t.val,args)
             return ("var",t.line,t.val)
         raise Err(f"unexpected {t.val!r}",t.line)
@@ -639,8 +698,6 @@ def build_types(fns):
                 raise Err("!void is not a type",line)
             known(result_inner(t),line); return
         if is_slice(t):
-            if is_slice(elem(t)):
-                raise Err("nested slices are not in the subset",line)
             known(elem(t),line); return
         if is_fn(t):
             pts,ret,_=fn_sig(t)
@@ -802,7 +859,8 @@ class Checker:
                           f"pass the fn value to itself as an "
                           f"argument",g[1])
             ty=s.expr(g[3])
-            if ty=="int": ty="i64"
+            if ty=="int":
+                s._literal_fits("i64",g[3],g[1]); ty="i64"
             if ty=="void": raise Err("cannot store void",g[1])
             s.global_types[g[2]]=ty
         for f in list(s.fns.values()):
@@ -833,8 +891,51 @@ class Checker:
         for st in stmts: s.stmt(st)
         s.scopes.pop()
 
+    def _litval(s,expr):
+        """Signed value of an int literal through a unary-minus
+        chain, else None. --300 is 300: each minus flips the sign,
+        so a narrow context range-checks the true value; wrapping
+        happens only via an explicit conversion, u8(300)."""
+        sign=1; e=expr
+        while e[0]=="un" and e[2]=="-": sign=-sign; e=e[3]
+        return sign*e[2] if e[0]=="int" else None
+
+    def _has_empty_array(s,e):
+        """An empty array literal nested in an array/match
+        expression: its type must come from the context
+        (expected type, sibling element, earlier match arm,
+        other equality operand), never from itself."""
+        if e[0]=="array":
+            return not e[2] or any(s._has_empty_array(x)
+                                   for x in e[2])
+        if e[0]=="match":
+            return any(not arm[3] and s._has_empty_array(arm[2])
+                       for arm in e[3])
+        return False
     def fits(s,ty,expr,line,what):
-        """expr type must equal ty; untyped int literal may adapt if in range."""
+        """expr type must equal ty; untyped int literal may adapt if in range.
+        An empty array literal takes ty when ty is a slice:
+        f([]), ret [], xs = [], P{xs: []}, E.V([]), ok([])."""
+        if expr[0]=="array" and not expr[2]:
+            if not is_slice(ty):
+                raise Err(f"{what}: empty array literal is not "
+                          f"{ty} (it needs a slice type; write "
+                          f"alloc(T, 0) for a typed empty slice)",
+                          line)
+            expr[3][0]=ty
+            return ty
+        if expr[0]=="array" and is_slice(ty) and \
+           s._has_empty_array(expr):
+            # nested empties take the outer context elementwise:
+            # f([[], []]) for [][]T. A non-empty literal with no
+            # empty inside keeps its first-element type, so
+            # f([1, 2]) for []u8 stays an error.
+            for x in expr[2]:
+                s.fits(elem(ty),x,line,"array element")
+            expr[3][0]=ty
+            return ty
+        if expr[0]=="match" and s._has_empty_array(expr):
+            return s.match(expr,expected=ty)
         if expr[0]=="closure":
             if not is_fn(ty):
                 raise Err(f"{what}: closure is not {ty}",line)
@@ -850,12 +951,15 @@ class Checker:
             return ty
         t=s.expr(expr)
         if t=="int":
-            if ty=="f64": return ty  # literal adapts: f(2) for f64
+            v=s._litval(expr)
+            if ty=="f64":
+                # literal adapts: f(2) for f64; +2^63 has no i64
+                # value to convert from, write a float literal
+                if v is not None and not -2**63<=v<2**63:
+                    raise Err(f"{what}: {v} does not fit in i64 "
+                              f"(write a float literal)",line)
+                return ty
             if ty not in INTS: raise Err(f"{what}: integer literal is not {ty}",line)
-            v=None
-            if expr[0]=="int": v=expr[2]
-            elif expr[0]=="un" and expr[2]=="-" and expr[3][0]=="int":
-                v=-expr[3][2]
             if v is not None:
                 lo,hi=RANGES[ty]
                 if not lo<=v<=hi:
@@ -873,11 +977,13 @@ class Checker:
         return ty
 
     def _literal_fits(s,ty,expr,line):
-        v=None
-        if expr[0]=="int": v=expr[2]
-        elif expr[0]=="un" and expr[2]=="-" and expr[3][0]=="int":
-            v=-expr[3][2]
+        v=s._litval(expr)
         if v is not None:
+            if ty=="f64":
+                if not -2**63<=v<2**63:
+                    raise Err(f"{v} does not fit in i64 "
+                              f"(write a float literal)",line)
+                return
             lo,hi=RANGES[ty]
             if not lo<=v<=hi:
                 raise Err(f"{v} does not fit in {ty} "
@@ -888,8 +994,6 @@ class Checker:
         if is_result(t):
             s._known(result_inner(t),line); return
         if is_slice(t):
-            if is_slice(elem(t)):
-                raise Err("nested slices are not in the subset",line)
             s._known(elem(t),line); return
         if is_fn(t):
             pts,ret,_=fn_sig(t)
@@ -916,7 +1020,8 @@ class Checker:
                           f"pass the fn value to itself as an "
                           f"argument",line)
             ty=s.expr(st[3])
-            if ty=="int": ty="i64"
+            if ty=="int":
+                s._literal_fits("i64",st[3],line); ty="i64"
             if ty=="void": raise Err("cannot store void",line)
             if st[2] in s.scopes[-1]:
                 raise Err(f"{st[2]} already declared in this scope",line)
@@ -940,6 +1045,8 @@ class Checker:
                     if ty!="i64":
                         raise Err(f"{op} needs i64, got {ty} "
                                   f"(bitwise is i64-only; write i64(x))",line)
+                elif op=="%=" and ty=="f64":
+                    raise Err("%= needs integers, got f64",line)
                 elif ty not in INTS and ty!="f64": raise Err(f"{op} needs a number, got {ty}",line)
                 s.fits(ty,val,line,"assignment")
             return
@@ -981,10 +1088,12 @@ class Checker:
         if tag=="expr":
             if st[2][0]=="match":
                 s.match(st[2],statement=True); return
-            s.expr(st[2]); return
+            if s.expr(st[2])=="int":
+                s._literal_fits("i64",st[2],line)
+            return
         raise Err(f"internal: bad statement {tag}",line)
 
-    def match(s,e,statement=False):
+    def match(s,e,statement=False,expected=None):
         line,scrut,arms=e[1],e[2],e[3]
         st=s.expr(scrut)
         if st not in s.types or s.types[st]["kind"]!="enum":
@@ -1024,12 +1133,24 @@ class Checker:
             else:
                 if statement:
                     bt=s.expr(body)
+                    if bt=="int":
+                        s._literal_fits("i64",body,line)
+                elif expected is not None:
+                    # ret/argument match: the expected type is
+                    # the context for an empty-literal arm
+                    bt=s.fits(expected,body,line,"match arm")
+                    result=expected
                 elif body[0]=="closure" and result is not None \
                         and is_fn(result):
+                    bt=s.fits(result,body,line,"match arm")
+                elif result is not None and \
+                        s._has_empty_array(body):
                     bt=s.fits(result,body,line,"match arm")
                 else:
                     bt=s.expr(body)
                     if result is None:
+                        if bt=="int":
+                            s._literal_fits("i64",body,line)
                         result="i64" if bt=="int" else bt
                     elif bt=="int":
                         if result not in INTS and result!="f64":
@@ -1302,15 +1423,32 @@ class Checker:
                 raise Err(f"calling a {ct}, not a fn value",line)
             return s._check_indirect(ct,e[3],line)
         if tag=="array":
-            if not e[2]: raise Err("empty array literal has no element type",line)
-            t=s.expr(e[2][0])
+            if not e[2]:
+                raise Err("empty array literal has no element "
+                          "type here (it needs a slice context: "
+                          "argument, ret, assignment, field, "
+                          "payload, element, match arm or == "
+                          "operand; or write alloc(T, 0))",line)
+            # [[], [1]]: a leading empty element takes its
+            # type from the first sibling without one
+            first=0
+            if s._has_empty_array(e[2][0]):
+                sib=[i for i,x in enumerate(e[2])
+                     if not s._has_empty_array(x)]
+                if not sib:
+                    raise Err("empty array literal has no "
+                              "element type here (it needs a "
+                              "slice context; or write "
+                              "alloc(T, 0))",line)
+                first=sib[0]
+            t=s.expr(e[2][first])
             if is_result(t):
                 raise Err("array of !T is not in the subset",line)
-            if is_slice(t):
-                raise Err("nested slices are not in the subset "
-                          "(array of slices)",line)
-            if t=="int": t="i64"
-            for x in e[2][1:]: s.fits(t,x,line,"array element")
+            if t=="int":
+                s._literal_fits("i64",e[2][first],line); t="i64"
+            for i,x in enumerate(e[2]):
+                if i!=first: s.fits(t,x,line,"array element")
+            e[3][0]="[]"+t
             return "[]"+t
         if tag=="field":
             base,name=e[2],e[3]
@@ -1401,7 +1539,8 @@ class Checker:
                 if t not in ("i64","i32","f64"): raise Err(f"- needs i64/i32/f64, got {t}",line)
                 return t
             if e[2]=="~":
-                if t=="int": return "int"
+                if t=="int":
+                    s._literal_fits("i64",e[3],line); return "int"
                 if t!="i64":
                     raise Err(f"~ needs i64, got {t} "
                               f"(bitwise is i64-only; write i64(x))",line)
@@ -1414,7 +1553,19 @@ class Checker:
                 if s.expr(e[3])!="bool" or s.expr(e[4])!="bool":
                     raise Err(f"{op} needs bool operands",line)
                 return "bool"
-            lt,rt=s.expr(e[3]),s.expr(e[4])
+            if op in ("==","!=") and \
+               s._has_empty_array(e[3]) != \
+               s._has_empty_array(e[4]):
+                # xs == [] / [] == xs: the typed operand is
+                # the empty literal's context
+                if s._has_empty_array(e[3]):
+                    rt=s.expr(e[4]); lt=s.fits(rt,e[3],line,
+                                               "comparison")
+                else:
+                    lt=s.expr(e[3]); rt=s.fits(lt,e[4],line,
+                                               "comparison")
+            else:
+                lt,rt=s.expr(e[3]),s.expr(e[4])
             if is_fn(lt) or is_fn(rt):
                 if op in ("==","!="):
                     raise Err("fn values cannot be compared with "
@@ -1429,14 +1580,20 @@ class Checker:
                 if lt not in ("i64","int") or rt not in ("i64","int"):
                     raise Err(f"{op} needs i64 operands, got {lt} and {rt} "
                               f"(bitwise is i64-only; write i64(x))",line)
+                if lt=="int": s._literal_fits("i64",e[3],line)
+                if rt=="int": s._literal_fits("i64",e[4],line)
                 return "i64"
             if lt=="int" and rt in INTS:
                 s._literal_fits(rt,e[3],line); lt=rt
             if rt=="int" and lt in INTS:
                 s._literal_fits(lt,e[4],line); rt=lt
-            if lt=="int" and rt=="f64": lt=rt
-            if rt=="int" and lt=="f64": rt=lt
-            if lt=="int" and rt=="int": lt=rt="i64"
+            if lt=="int" and rt=="f64":
+                s._literal_fits("i64",e[3],line); lt=rt
+            if rt=="int" and lt=="f64":
+                s._literal_fits("i64",e[4],line); rt=lt
+            if lt=="int" and rt=="int":
+                s._literal_fits("i64",e[3],line)
+                s._literal_fits("i64",e[4],line); lt=rt="i64"
             if lt!=rt:
                 raise Err(f"{op}: {lt} and {rt} differ "
                           f"(no implicit conversion; write {lt}(x))",line)
@@ -1446,6 +1603,20 @@ class Checker:
                 if lt not in INTS and lt!="f64":
                     raise Err(f"{op} needs numbers, got {lt}",line)
                 return lt
+            if is_slice(lt):
+                # slice equality: == / != only, scalar elements,
+                # elementwise (lengths first). Aggregates would
+                # need fieldwise semantics (padding, nested
+                # slices, fn fields), so they stay rejected.
+                if op not in ("==","!="):
+                    raise Err(f"{op} cannot compare {lt} "
+                              f"(slice equality is == and != only; "
+                              f"no ordering)",line)
+                if elem(lt) not in SCALARS:
+                    raise Err(f"slice equality needs scalar "
+                              f"elements, got {lt} (compare "
+                              f"fields/elements in a loop)",line)
+                return "bool"
             if lt not in INTS and lt not in ("bool","f64"):
                 raise Err(f"{op} cannot compare {lt}",line)
             return "bool"
@@ -1491,7 +1662,7 @@ class Checker:
                     args[0][2] not in s.types):
                     raise Err("alloc is written alloc(T, n), T = "
                               "i64/i32/u8/bool/f64, a struct/enum, "
-                              "or fn(...) for fn values",line)
+                              "[]T, or fn(...) for fn values",line)
                 s.fits("i64",args[1],line,"alloc count")
                 return "[]"+args[0][2]
             if name=="arena_mark":
@@ -1509,6 +1680,7 @@ class Checker:
                 t=s.expr(args[0])
                 if t not in INTS and t not in ("bool","[]u8","int","f64"):
                     raise Err(f"{name} cannot print {t}",line)
+                if t=="int": s._literal_fits("i64",args[0],line)
                 return "void"
             if name in ("ok","err"):
                 raise Err(f"{name}(x) needs a !T context "
@@ -2501,6 +2673,7 @@ class Gen:
         if tag=="closure": return s.closures[e[2]]["ty"]
         if tag=="icall": return fn_sig(s.type_of(e[2],env))[1]
         if tag=="array":
+            if not e[2]: return e[3][0] or "[]i64"
             t=s.type_of(e[2][0],env); return "[]"+("i64" if t=="int" else t)
         if tag=="index": return elem(s.type_of(e[2],env))
         if tag=="field":
@@ -2610,7 +2783,7 @@ class Gen:
         t.e(rodata)
         for i,(txt) in enumerate(s.strings):
             t.e(f".Lstr{i}:")
-            bs=txt.encode()
+            bs=_enc(txt)
             t.e("  .byte "+",".join(str(b) for b in bs) if bs else "  .byte 0")
         for i,bits in enumerate(s.fconsts):
             if bits in (-9223372036854775808,9223372036854775807):
@@ -3821,6 +3994,7 @@ class Gen:
     def gen_match(s,e):
         t=s.t; line,scrut,arms=e[1],e[2],e[3]
         st=s.type_of(scrut,s.env)
+        result_ty=s.type_of(e,s.env)
         info=s.types[st]; variants=dict(info["members"])
         s.expr(scrut)                # enum ptr
         tmp=s.temp_slots[id(e)]; t.store_local(tmp)
@@ -3861,7 +4035,9 @@ class Gen:
             if is_block:
                 s.block(body)
             else:
-                s.expr(body)
+                # int literal arm adapting to an f64 match needs
+                # the want, or its bits land as a denormal
+                s.expr(body,"f64" if result_ty=="f64" else None)
             s.scopes.pop(); s.env=saved
             t.jmp(lend); t.label(lnext)
         t.label(lend)
@@ -4033,6 +4209,104 @@ class Gen:
         if op in ("+","-","*","/","%"): s.wrap(ty)
 
 
+    def slice_eq(s,e,op,ty):
+        """a == b / a != b on scalar-element slices: lengths
+        first, then elementwise, stopping at the first
+        mismatch. f64 elements use IEEE equality, so a slice
+        containing NaN is unequal to everything (itself
+        included) and -0.0 equals 0.0. Both operands are
+        evaluated left to right before any comparison."""
+        t=s.t; et=elem(ty); es=s.esize(et)
+        eqv=1 if op=="==" else 0
+        s.expr(e[3],ty); t.push(); t.push2()
+        s.expr(e[4],ty)
+        lloop=s.new_label("seq"); lne=s.new_label("seqne")
+        lend=s.new_label("seqend")
+        if t.arch=="x86":
+            # rax/rdx = right ptr/len; pop left len, ptr
+            t.pop("rcx"); t.pop("rsi")
+            t.e("  mov rdi, rax")
+            t.e("  cmp rdx, rcx"); t.e(f"  jne {lne}")
+            t.e("  xor r8, r8")
+            t.label(lloop)
+            t.e("  cmp r8, rdx"); t.e(f"  jae {lend}")
+            if et=="f64":
+                t.e("  movsd xmm0, [rsi+r8*8]")
+                t.e("  ucomisd xmm0, [rdi+r8*8]")
+                t.e(f"  jp {lne}"); t.e(f"  jne {lne}")
+            elif es==8:
+                t.e("  mov rax, [rsi+r8*8]")
+                t.e("  cmp rax, [rdi+r8*8]"); t.e(f"  jne {lne}")
+            elif es==4:
+                t.e("  mov eax, [rsi+r8*4]")
+                t.e("  cmp eax, [rdi+r8*4]"); t.e(f"  jne {lne}")
+            else:
+                t.e("  movzx eax, byte ptr [rsi+r8]")
+                t.e("  cmp al, byte ptr [rdi+r8]")
+                t.e(f"  jne {lne}")
+            t.e("  inc r8"); t.e(f"  jmp {lloop}")
+            t.label(lne); t.e(f"  mov rax, {1-eqv}")
+            t.e(f"  jmp {lend}x")
+            t.label(lend); t.e(f"  mov rax, {eqv}")
+            t.label(lend+"x")
+        elif t.arch=="arm64":
+            # x0/x1 = right ptr/len; pop left len, ptr
+            t.pop("x3"); t.pop("x2")
+            t.e("  cmp x1, x3"); t.e(f"  b.ne {lne}")
+            t.e("  mov x4, #0")
+            t.label(lloop)
+            t.e("  cmp x4, x1"); t.e(f"  b.hs {lend}")
+            sh={8:3,4:2,1:0}[es]
+            ls=f", lsl #{sh}" if sh else ""
+            if et=="f64":
+                t.e(f"  ldr d0, [x2, x4{ls}]")
+                t.e(f"  ldr d1, [x0, x4{ls}]")
+                t.e("  fcmp d0, d1")
+            elif es==8:
+                t.e(f"  ldr x5, [x2, x4{ls}]")
+                t.e(f"  ldr x6, [x0, x4{ls}]")
+                t.e("  cmp x5, x6")
+            elif es==4:
+                t.e(f"  ldr w5, [x2, x4{ls}]")
+                t.e(f"  ldr w6, [x0, x4{ls}]")
+                t.e("  cmp w5, w6")
+            else:
+                t.e("  ldrb w5, [x2, x4]")
+                t.e("  ldrb w6, [x0, x4]")
+                t.e("  cmp w5, w6")
+            t.e(f"  b.ne {lne}")
+            t.e("  add x4, x4, #1"); t.e(f"  b {lloop}")
+            t.label(lne); t.const_reg("x0",1-eqv)
+            t.e(f"  b {lend}x")
+            t.label(lend); t.const_reg("x0",eqv)
+            t.label(lend+"x")
+        else:  # riscv
+            # a0/a1 = right ptr/len; pop left len, ptr.
+            # Direct branches: every target is a few insns away.
+            t.pop("t2"); t.pop("t0")
+            t.e("  mv t1, a0")
+            t.e(f"  bne a1, t2, {lne}")
+            t.e("  li t3, 0")
+            t.label(lloop)
+            t.e(f"  bgeu t3, a1, {lend}")
+            if es==8: t.e("  slli t4, t3, 3")
+            elif es==4: t.e("  slli t4, t3, 2")
+            else: t.e("  mv t4, t3")
+            t.e("  add t5, t0, t4"); t.e("  add t6, t1, t4")
+            if et=="f64":
+                t.e("  fld fa0, 0(t5)"); t.e("  fld fa1, 0(t6)")
+                t.e("  feq.d t5, fa0, fa1")
+                t.e(f"  beqz t5, {lne}")
+            else:
+                ld={8:"ld",4:"lw",1:"lbu"}[es]
+                t.e(f"  {ld} t5, 0(t5)"); t.e(f"  {ld} t6, 0(t6)")
+                t.e(f"  bne t5, t6, {lne}")
+            t.e("  addi t3, t3, 1"); t.jmp(lloop)
+            t.label(lne); t.e(f"  li a0, {1-eqv}")
+            t.jmp(lend+"x")
+            t.label(lend); t.e(f"  li a0, {eqv}")
+            t.label(lend+"x")
+
     def load_code_ptr(s,label):
         """primary = address of label (fn value code word)"""
         t=s.t
@@ -4153,14 +4427,14 @@ class Gen:
             if e[2] not in s.strings: s.strings.append(e[2])
             i=s.strings.index(e[2])
             if t.arch=="riscv":
-                t.e(f"  la a0, .Lstr{i}"); t.e(f"  li a1, {len(e[2].encode())}")
+                t.e(f"  la a0, .Lstr{i}"); t.e(f"  li a1, {len(_enc(e[2]))}")
             elif t.arch=="arm64":
                 t.e(f"  adrp x0, .Lstr{i}@PAGE")
                 t.e(f"  add x0, x0, .Lstr{i}@PAGEOFF")
-                t.const_reg("x1",len(e[2].encode()))
+                t.const_reg("x1",len(_enc(e[2])))
             else:
                 t.e(f"  lea rax, [rip+.Lstr{i}]")
-                t.e(f"  mov rdx, {len(e[2].encode())}")
+                t.e(f"  mov rdx, {len(_enc(e[2]))}")
             return
         if tag=="var":
             if e[2] not in s.env and e[2] in s.wrappers:
@@ -4493,6 +4767,8 @@ class Gen:
                             t.e(f"  {m}.d fa0, fa1, {rf}")
                         t.e("  fmv.x.d a0, fa0")
                     return
+            if is_slice(ty):
+                s.slice_eq(e,op,ty); return
             s.expr(e[3],ty); t.push()
             s.expr(e[4],ty)
             s.binop(op,ty)
@@ -6150,6 +6426,11 @@ class WasmGen:
         s.globals=[f for f in fns if f[0]=="global"]
         s.global_types={}
         s.scopes=[]
+        # type_of memo by node identity (like float_slots):
+        # a node always sits in the same lexical scope, and
+        # expr() asks for subtree types at every level, so
+        # without this a long operator chain is O(n^2)
+        s._type_cache={}
         for g in s.globals:
             ty=s.type_of(g[3])
             s.global_types[g[2]]="i64" if ty=="int" else ty
@@ -6277,6 +6558,12 @@ class WasmGen:
             if name in sc: return sc[name][1]
         return s.global_types[name]
     def type_of(s,e):
+        r=s._type_cache.get(id(e))
+        if r is None:
+            r=s._type_of(e)
+            s._type_cache[id(e)]=r
+        return r
+    def _type_of(s,e):
         tag=e[0]
         if tag=="int": return "int"
         if tag=="float": return "f64"
@@ -6290,6 +6577,7 @@ class WasmGen:
         if tag=="closure": return s.closures[e[2]]["ty"]
         if tag=="icall": return fn_sig(s.type_of(e[2]))[1]
         if tag=="array":
+            if not e[2]: return e[3][0] or "[]i64"
             t=s.type_of(e[2][0])
             return "[]"+("i64" if t=="int" else t)
         if tag=="index": return elem(s.type_of(e[2]))
@@ -7021,7 +7309,7 @@ class WasmGen:
             return
         if tag=="char": s.const_i64(e[2]); return
         if tag=="bool": s.const_i64(1 if e[2] else 0); return
-        if tag=="str": s.push_str(e[2].encode()); return
+        if tag=="str": s.push_str(_enc(e[2])); return
         if tag=="var":
             loc=s.lookup_local(e[2])
             if loc: s.load_local_value(loc[0],loc[1])
@@ -7158,6 +7446,8 @@ class WasmGen:
             lt,rt=s.type_of(e[3]),s.type_of(e[4])
             ty=rt if lt=="int" else lt
             if ty=="int": ty="i64"
+            if is_slice(ty):
+                s.slice_eq(e,op,ty); return
             s.expr(e[3],ty); s.expr(e[4],ty)
             s.binop(op,ty)
             return
@@ -7190,6 +7480,45 @@ class WasmGen:
             s.call_expr(e,want)
             return
         raise Err(f"internal: bad expr {tag}",e[1])
+    def slice_eq(s,e,op,ty):
+        # scalar-element slice equality, byte-mirrored in
+        # tokc.tok w_slice_eq: lengths first, elementwise,
+        # f64 IEEE (NaN unequal, -0.0 == 0.0)
+        et=elem(ty)
+        ptl=s.scratch_i(); lnl=s.scratch_i()
+        s.expr(e[3],ty); s.set_local(lnl); s.set_local(ptl)
+        ptr=s.scratch_i(); lnr=s.scratch_i()
+        s.expr(e[4],ty); s.set_local(lnr); s.set_local(ptr)
+        idx=s.scratch_i(); res=s.scratch_i()
+        s.const_i64(1); s.set_local(res)
+        s.get_local(lnl); s.get_local(lnr); s.e(0x52)
+        s.e(0x04,0x40); s.depth+=1
+        s.const_i64(0); s.set_local(res)
+        s.e(0x05)
+        s.const_i64(0); s.set_local(idx)
+        s.e(0x02,0x40); s.depth+=1; brk=s.depth
+        s.e(0x03,0x40); s.depth+=1; top=s.depth
+        s.get_local(idx); s.get_local(lnl); s.e(0x5a)
+        s.e(0x0d); s.eu(s.depth-brk)
+        for pt in (ptl,ptr):
+            s.get_local(pt); s.get_local(idx)
+            s.const_i64(s.esize(et)); s.e(0x7e); s.e(0x7c)
+            s.load_at(et)
+        s.e(0x62 if et=="f64" else 0x52)
+        s.e(0x04,0x40); s.depth+=1
+        s.const_i64(0); s.set_local(res)
+        s.e(0x0c); s.eu(s.depth-brk)
+        s.e(0x0b); s.depth-=1
+        s.get_local(idx); s.const_i64(1); s.e(0x7c)
+        s.set_local(idx)
+        s.e(0x0c); s.eu(s.depth-top)
+        s.e(0x0b); s.depth-=1
+        s.e(0x0b); s.depth-=1
+        s.e(0x0b); s.depth-=1
+        s.get_local(res)
+        if op=="!=":
+            s.e(0x50); s.extend_u()
+        s.release_i(6)
     def indirect_call(s,callee,sig,args):
         # callee -> (code=table index, env); stack for
         # call_indirect: sret?, env, args..., table index (i32)
@@ -7684,9 +8013,11 @@ def expand_uses(src,base_dir=".",seen=None,stack=None,name="<main>"):
                 out.append(f'// use "{m.group(1)}" (already included)')
                 continue
             try:
-                text=open(path).read()
+                text=open(path,encoding="utf-8",errors="surrogateescape").read()
             except OSError:
-                raise Err(f'use: cannot read {path} (from {name})')
+                raise Err(f'use: cannot read {path}' +
+                          ('' if name=="<main>"
+                           else f' (from {name})'))
             seen.add(path)
             out.append(f'// ---- use "{m.group(1)}" ({path})')
             out.append(expand_uses(text,os.path.dirname(path) or ".",
@@ -7783,13 +8114,43 @@ def _inject_libm(fns,target_name,lib):
     return fns
 
 def _needs_float_prelude(src):
-    return re.search(r"\bf64\b|\d\.\d|\d[eE][+-]?\d"
-                     r"|\b(?:sqrt|fabs|floor|ceil|round|trunc|fmin|fmax"
-                     r"|sin|cos|tan|asin|acos|atan|atan2|exp|log|log2"
-                     r"|log10|pow|hypot)\s*\(",src) is not None
+    # mirrors tokc.tok needs_float_prelude exactly: an f64 type,
+    # a float literal, or a math-builtin CALL. The builtin name
+    # alone is not enough (bench loopsum/strscan use `round` as
+    # a loop variable; injecting there broke wasm byte parity),
+    # and whitespace/`//` comments may sit between name and `(`,
+    # exactly as the lexer skips them (`sqrt //c\n (2)` is a call).
+    # `_` separators may sit before the `.`/`e` (`1_.5`,
+    # `1_e5` lex as floats too), so the digit run includes them
+    if re.search(r"\bf64\b|\d[0-9_]*\.\d|\d[0-9_]*[eE][+-]?\d",src):
+        return True
+    for m in re.finditer(
+            r"\b(?:sqrt|fabs|floor|ceil|round|trunc|fmin|fmax"
+            r"|sin|cos|tan|asin|acos|atan2|atan|exp|log10|log2"
+            r"|log|pow|hypot)\b",src):
+        k=m.end()
+        while k<len(src):
+            if src[k] in " \t\r\n":
+                k+=1; continue
+            if src.startswith("//",k):
+                nl=src.find("\n",k)
+                k=len(src) if nl<0 else nl
+                continue
+            break
+        if k<len(src) and src[k]=="(":
+            return True
+    return False
 
 def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
                    arena_mib=64,avx2=True):
+    # Parser nesting is capped at 4096 in both compilers, but
+    # each level is ~13 Python frames and deep operator
+    # chains recurse in check/emit, so the default limit
+    # (1000) rejects programs tokc.tok accepts. Raise it
+    # (never lower a host's higher limit); main() also runs
+    # on a big-stack thread.
+    if sys.getrecursionlimit()<1000000:
+        sys.setrecursionlimit(1000000)
     if type(arena_mib) is not int or not 1<=arena_mib<=4096:
         raise Err("--arena-mib needs an integer 1..4096")
     src=expand_uses(src,base_dir)
@@ -7884,7 +8245,7 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
     SDK route) / libNAME.tbd if present in the working directory.
     """
     obj=asm_path+".o"
-    asm=open(asm_path).read()
+    asm=open(asm_path,encoding="utf-8",errors="surrogateescape").read()
     if target_name=="riscv64":
         subprocess.run([_tool("clang"),"--target=riscv64",
                         "-march=rv64imfd","-mabi=lp64","-c",asm_path,
@@ -8009,6 +8370,8 @@ def main(argv):
         a=argv[i]
         if a=="--version":
             print(f"tokc {VERSION}"); return 0
+        if a in ("--help","-h"):
+            print(__doc__); return 0
         if a=="--target":
             if i+1>=len(argv):
                 print("tokc: --target needs a value",file=sys.stderr)
@@ -8028,8 +8391,13 @@ def main(argv):
         elif a=="--no-opt": opt=False
         elif a=="--no-avx2": avx2=False
         elif a=="--lib": lib=True
-        elif a=="-o": out=argv[i+1]; i+=1
-        elif a=="--link": libs.append(argv[i+1]); i+=1
+        elif a in ("-o","--link"):
+            if i+1>=len(argv):
+                print(f"tokc: {a} needs a value",file=sys.stderr)
+                return 2
+            if a=="-o": out=argv[i+1]
+            else: libs.append(argv[i+1])
+            i+=1
         elif a.startswith("-"):
             print(f"tokc: unknown option {a}",file=sys.stderr); return 2
         else: args.append(a)
@@ -8042,10 +8410,23 @@ def main(argv):
         print("tokc: --target wasm emits a .wasm module; "
               "--exe/--link do not apply (docs/WASM.md)",
               file=sys.stderr); return 2
-    if len(args)!=1 or target not in TARGETS:
-        print(__doc__); return 2
+    if target not in TARGETS:
+        print(f"tokc: unknown target {target}",file=sys.stderr)
+        print(__doc__,file=sys.stderr); return 2
+    if len(args)!=1 or not args[0]:
+        # an empty-string argument is no input file, matching
+        # tokc.tok (and -o "" meaning "default" in both)
+        print("tokc: no input file" if len(args)<=1 else
+              f"tokc: expected one input file, got {len(args)}",
+              file=sys.stderr)
+        print(__doc__,file=sys.stderr); return 2
     src_path=args[0]
-    src=open(src_path).read()
+    try:
+        src=open(src_path,encoding="utf-8",
+                 errors="surrogateescape").read()
+    except OSError:
+        print(f"tokc: cannot read {src_path}",file=sys.stderr)
+        return 1
     try:
         asm=compile_source(src,target,opt=opt,lib=lib,
                            arena_mib=arena_mib,avx2=avx2,
@@ -8064,10 +8445,20 @@ def main(argv):
             base=base[:-len(ext)]; break
     if target=="wasm":
         wasm_path=base+".wasm"
-        open(wasm_path,"wb").write(asm)
+        try:
+            open(wasm_path,"wb").write(asm)
+        except OSError:
+            print(f"tokc: cannot write {wasm_path}",
+                  file=sys.stderr); return 1
         print(f"wrote {wasm_path} ({len(asm)} bytes, {target})")
         return 0
-    asm_path=base+".s"; open(asm_path,"w").write(asm)
+    asm_path=base+".s"
+    try:
+        open(asm_path,"w",encoding="utf-8",
+             errors="surrogateescape").write(asm)
+    except OSError:
+        print(f"tokc: cannot write {asm_path}",
+              file=sys.stderr); return 1
     print(f"wrote {asm_path} ({len(asm)} bytes, {target})")
     if exe:
         if target=="x86_64-windows": exe_path=base+".exe"
@@ -8145,10 +8536,16 @@ def optimise(fns,closures=None,wrappers=None,indirect_ids=None):
                 e[0] in ("structlit","dotcall","field","match") or
                 any(has_agg(x) for x in e[2:]))
         types=build_types(fns)
+        # never inline a u8/i32/f64 parameter or return: a
+        # substituted int literal loses that type, so folding
+        # f(x:u8)->u8 { ret x + 100 } at f(200) gave 300, not
+        # 44, optimised-only (same trap as u8(x) folding above)
         if not has_call(body) and not reads_global(body) and \
            not has_agg(body) and not is_agg(f[4],types) and \
            not contains_fn(f[4]) and \
-           not any(is_agg(pt,types) or contains_fn(pt)
+           f[4] not in ("u8","i32","f64") and \
+           not any(is_agg(pt,types) or contains_fn(pt) or
+                   pt in ("u8","i32","f64")
                    for _,pt in f[3]):
             inline[f[2]]=f
 
@@ -8167,7 +8564,7 @@ def optimise(fns,closures=None,wrappers=None,indirect_ids=None):
         if tag=="call":
             e=(e[0],e[1],e[2],[expr(a) for a in e[3]])
             if e[2]=="len" and e[3][0][0]=="str":
-                return ("int",e[1],len(e[3][0][2].encode()))
+                return ("int",e[1],len(_enc(e[3][0][2])))
             if e[2]=="len" and e[3][0][0]=="array":
                 return ("int",e[1],len(e[3][0][2]))
             if e[2]=="i64" and e[3][0][0]=="int":
@@ -8189,7 +8586,7 @@ def optimise(fns,closures=None,wrappers=None,indirect_ids=None):
             # narrow wrapping would be lost optimised-only
             return e
         if tag=="array":
-            return (e[0],e[1],[expr(x) for x in e[2]])
+            return (e[0],e[1],[expr(x) for x in e[2]],list(e[3]))
         if tag=="index":
             return (e[0],e[1],expr(e[2]),expr(e[3]))
         if tag=="field":
@@ -8380,4 +8777,20 @@ def peephole(lines,target_name):
     return lines
 
 if __name__=="__main__":
-    sys.exit(main(sys.argv))
+    # Deep nesting (parens, operator chains, nested blocks)
+    # recurses per level in lex/parse/check/emit; the default
+    # recursion limit rejected ~80 nested parens that tokc.tok
+    # accepts. Run on a big-stack thread with a raised limit;
+    # the RecursionError handler in main() still turns truly
+    # absurd nesting into a clean error, never a traceback.
+    sys.setrecursionlimit(1000000)
+    try:
+        import threading
+        threading.stack_size(256*1024*1024)
+        _result=[]
+        _t=threading.Thread(
+            target=lambda: _result.append(main(sys.argv)))
+        _t.start(); _t.join()
+        sys.exit(_result[0])
+    except (ValueError, RuntimeError, OverflowError):
+        sys.exit(main(sys.argv))
