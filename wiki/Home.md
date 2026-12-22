@@ -40,7 +40,7 @@ fn main() !io {
 | `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Both compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
 | `x86_64-macos` | Both compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); v0.2.0 arm64 tarball **cross-built on an Intel CI runner**, verified (file/lipo, ad-hoc signature, version) but **not executed** — no Apple Silicon proof yet. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`); v0.2.0 arm64 tarball **cross-built on an Intel CI runner**, verified (file/lipo, ad-hoc signature, version) but **not executed** — no Apple Silicon proof yet. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 `--exe` builds an executable too (`--elf` is kept as an alias);
 without it you get assembly only. On a real Mac with Xcode clang
@@ -79,11 +79,12 @@ structs/enums with exhaustive `match`, error values (`!T`,
 `ok`/`err`, `?`), multi-file modules (leading `use "file.tok"`),
 one global arena with `arena_mark`/`arena_reset` reclaim, and
 `extern fn` C interop (including f64 per platform ABI) — all in
-both compilers, except `arm64-macos` codegen, which is
-`tokc.py`-only in this stage (`tokc.tok` does not emit arm64 yet).
+both compilers, `arm64-macos` codegen included.
 Raw pointers and named arenas are
 designed in the specification but **not yet implemented** — see
 [[FAQ]]. Twin goals: fewest tokens, fastest compiled code;
 `bench/` measures both against C `clang -O2` and clang still
-wins the races (no vectoriser yet) while Tok wins tokens. What is implemented is enough to
+wins the races overall while Tok wins tokens (vectorisation:
+AVX2 4-lane behind runtime dispatch, SSE2 2-lane fallback, for
+proven map/fill/i64-sum idioms). What is implemented is enough to
 write real programs, including a compiler for Tok itself.

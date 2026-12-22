@@ -81,14 +81,14 @@ Clone the repository, then from its root:
 | `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** — `tokc.tok` does not emit arm64 yet. The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`). The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
 an alias for it. Without either flag, only assembly (`.s`) is
 written. Honest status: only `riscv64` and `x86_64` (Linux) are
 proven by running; the Windows and macOS targets are
 proven on GitHub's Windows/Intel-macOS runners (v0.2.0 release
-smoke); `arm64-macos` is `tokc.py`-only, cross-built and verified
+smoke); `arm64-macos` is emitted by both compilers, cross-built and verified
 but not executed.
 
 Cross-compiling notes: on a real Mac with Xcode clang, the emitted
@@ -132,8 +132,8 @@ python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello
 python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello
 python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello
 # -> ./hello (Mach-O, libSystem); run it on a Mac.
-#    arm64-macos is tokc.py-only for now (tokc.tok emits no arm64),
-#    ad-hoc signed so it runs locally; distributing to other Macs
+#    arm64-macos is emitted by both compilers, ad-hoc signed
+#    so it runs locally; distributing to other Macs
 #    needs Developer ID signing + notarisation, or users
 #    right-click-open / xattr -dr com.apple.quarantine it.
 #    On a real Mac with Xcode clang, clang hello.s -o hello works too.

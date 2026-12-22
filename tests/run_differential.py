@@ -24,8 +24,8 @@ def check(name, cond, detail=""):
     else:
         failed += 1; failures.append(f"{name}: {detail}")
 
-def run_src(src, target, opt, tag):
-    asm = tokc.compile_source(src, target, opt=opt)
+def run_src(src, target, opt, tag, avx2=True):
+    asm = tokc.compile_source(src, target, opt=opt, avx2=avx2)
     base = os.path.join(TMP, tag)
     open(base + ".s", "w").write(asm)
     tokc.build_elf(base + ".s", base + ".elf", target)
@@ -88,8 +88,11 @@ corpus += [(f"gen{i}", s) for i, s in enumerate(generated())]
 # vectorisation idioms (bench/VECTORISATION.md): opt must agree
 # with --no-opt on map/fill/copy/sum, remainders (odd lengths),
 # overlapping sub() views (scalar fallback), short src (trap),
-# in-place ops, and f64 reduction (never vectorised: order kept)
-for n in (0, 1, 2, 3, 7, 64):
+# in-place ops, and f64 reduction (never vectorised: order kept).
+# Lengths cross the AVX2 dispatch threshold (n>=16) and every
+# 4->2->1 remainder class; vec-* cases also run --no-avx2 (SSE2
+# path) and must agree with both (see the corpus loop below).
+for n in (0, 1, 2, 3, 15, 16, 17, 18, 19, 20, 21, 31, 33):
     corpus.append((f"vec-map{n}",
         f"fn main() !io {{ a := alloc(f64, {n}); b := alloc(f64, {n});"
         f" for i in 0..len(a) {{ a[i] = 1.5 }}"
@@ -101,7 +104,7 @@ for n in (0, 1, 2, 3, 7, 64):
         f" for i in 0..len(c) {{ c[i] = i * 3 - 1 }}"
         f" s := 5; for i in 0..len(c) {{ s += c[i] }}"
         f" print(s); print(\"\\n\") }}"))
-for n in (0, 1, 2, 3, 7, 64):
+for n in (0, 1, 2, 3, 15, 16, 17, 18, 19, 20, 21, 31, 33):
     corpus.append((f"vec-bitand{n}",
         f"fn main() !io {{ a := alloc(i64, {n}); b := alloc(i64, {n});"
         f" for i in 0..len(a) {{ a[i] = i * 37 - 50 }}"
@@ -170,6 +173,58 @@ corpus += [
      " a[0] = 1e16; a[1] = 1.0; a[2] = -1e16; a[3] = 1.0;"
      " s := 0.0; for i in 0..len(a) { s += a[i] }"
      " print(s); print(\"\\n\") }"),
+    # AVX2-sized (n>=16) versions: shifted overlap must still
+    # fall back to scalar, exact overlap/prescale/swap/two-src
+    # take the 4-lane path with 4->2->1 remainder (33 = 8*4+1)
+    ("vec-overlap-fwd33",
+     "fn main() !io { c := alloc(i64, 34);"
+     " for i in 0..len(c) { c[i] = i }"
+     " d := sub(c, 1, 34);"
+     " for i in 0..len(d) { d[i] = c[i] + 100 }"
+     " s := 0; for i in 0..len(c) { s += c[i] * (i + 1) }"
+     " print(s); print(\"\\n\") }"),
+    ("vec-overlap-back33",
+     "fn main() !io { c := alloc(i64, 34);"
+     " for i in 0..len(c) { c[i] = i }"
+     " d := sub(c, 0, 33); e := sub(c, 1, 34);"
+     " for i in 0..len(d) { d[i] = e[i] + 100 }"
+     " s := 0; for i in 0..len(c) { s += c[i] * (i + 1) }"
+     " print(s); print(\"\\n\") }"),
+    ("vec-inplace33",
+     "fn main() !io { a := alloc(f64, 33);"
+     " for i in 0..len(a) { a[i] = 2.0 }"
+     " for i in 0..len(a) { a[i] *= a[i] }"
+     " for i in 0..len(a) { a[i] = 10.0 - a[i] }"
+     " s := 0.0; for i in 0..len(a) { s += a[i] }"
+     " print(s); print(\"\\n\") }"),
+    ("vec-prescale33",
+     "fn main() !io { a := alloc(f64, 33); b := alloc(f64, 33);"
+     " for i in 0..len(a) { a[i] = f64(i) * 0.5 }"
+     " for i in 0..len(b) { b[i] = 1.25 }"
+     " for i in 0..len(a) { a[i] = a[i] * 0.5 + b[i] }"
+     " for i in 0..len(a) { a[i] = a[i] * 2.0 - b[i] }"
+     " s := 0.0; for i in 0..len(a) { s += a[i] }"
+     " print(s); print(\"\\n\") }"),
+    ("vec-two-src33",
+     "fn main() !io { a := alloc(i64, 33); b := alloc(i64, 33);"
+     " d := alloc(i64, 33);"
+     " for i in 0..len(a) { a[i] = i }"
+     " for i in 0..len(b) { b[i] = i * 10 }"
+     " for i in 0..len(d) { d[i] = b[i] - a[i] }"
+     " for i in 0..len(d) { d[i] = 1000 - d[i] }"
+     " s := 0; for i in 0..len(d) { s += d[i] }"
+     " print(s); print(\"\\n\") }"),
+    ("vec-bitxor33",
+     "fn main() !io { a := alloc(i64, 33); b := alloc(i64, 33);"
+     " for i in 0..len(a) { a[i] = i * 37 - 50 }"
+     " for i in 0..len(b) { b[i] = a[i] ^ 0x5a }"
+     " for i in 0..len(a) { a[i] ^= b[i] }"
+     " s := 0; for i in 0..len(a) { s += a[i] }"
+     " print(s); print(\"\\n\") }"),
+    ("vec-short-src-trap33",
+     "fn main() !io { a := alloc(i64, 33); b := alloc(i64, 20);"
+     " for i in 0..len(a) { a[i] = b[i] + 1 }"
+     " print(a[0]); print(\"\\n\") }"),
 ]
 
 for idx, (name, src) in enumerate(corpus):
@@ -177,6 +232,11 @@ for idx, (name, src) in enumerate(corpus):
         o = run_src(src, "x86_64", True, f"d{idx}o")
         n = run_src(src, "x86_64", False, f"d{idx}n")
         check(f"diff-x86/{name}", o == n, f"opt={o} noopt={n}")
+        if name.startswith("vec-"):
+            # SSE2-only path must agree with AVX2 dispatch + scalar
+            s = run_src(src, "x86_64", True, f"d{idx}s", avx2=False)
+            check(f"diff-x86-noavx2/{name}", s == n,
+                  f"noavx2={s} noopt={n}")
     except Exception as ex:
         check(f"diff-x86/{name}", False, str(ex)[:200])
     if idx % 4 == 0:  # RISC-V subset (emulator is slower)

@@ -8,7 +8,7 @@ import stubs), and the result checked for the right executable
 format (PE32+ / Mach-O, arm64 ad-hoc code signature present).
 Extern-fn and host-builtin programs are cross-linked too, and the
 self-hosted compiler (built here) must emit Windows/macOS x86-64
-assembly that also assembles and links.
+and macOS arm64 assembly that also assembles and links.
 
 Honest scope: this proves cross-assembly and linking in a Linux
 sandbox. Nothing here runs on real Windows or macOS hardware;
@@ -216,15 +216,17 @@ for target, want, unwanted in (
     except Exception as ex:
         check(f"regression/{target}", False, str(ex)[:300])
 
-# self-hosted compiler emits Windows/macOS x86-64 assembly that
-# assembles and links (arm64-macos is tokc.py only, by design)
+# self-hosted compiler emits Windows/macOS x86-64 and macOS
+# arm64 assembly that assembles and links (both compilers emit
+# arm64-macos; cross-built only, never run here)
 a_elf = os.path.join(TMP, "A.elf")
 r = run([sys.executable, os.path.join(ROOT, "tokc.py"),
          os.path.join(ROOT, "tokc.tok"), "--target", "x86_64",
          "--exe", "-o", a_elf])
 check("selfhost/stage0", r.returncode == 0, r.stderr[-300:])
 if r.returncode == 0:
-    for target in ("x86_64-windows", "x86_64-macos"):
+    for target in ("x86_64-windows", "x86_64-macos",
+                   "arm64-macos"):
         for name in ("hello", "structs"):
             asm = os.path.join(TMP, f"self-{name}-{target}.s")
             r = run([a_elf, os.path.join(ROOT, "examples",
@@ -236,7 +238,10 @@ if r.returncode == 0:
                 try:
                     tokc.build_exe(asm, exe, target)
                     ok = is_pe(exe) if "windows" in target \
-                        else is_macho(exe)
+                        else is_macho(
+                            exe, arm=target == "arm64-macos")
+                    if target == "arm64-macos":
+                        ok = ok and has_codesig(exe)
                 except Exception as ex:
                     ok = False; r = type("R", (), {"stderr": str(ex)})()
             check(f"selfhost/{name}/{target}", ok, r.stderr[-300:])
@@ -257,6 +262,29 @@ if r.returncode == 0:
               "call _readdir$INODE64" in asm)
     else:
         check("regression/selfhost", False, r.stderr[-300:])
+    # self-hosted compiler, arm64-macos: plain _lstat (no
+    # $INODE64), // comments, no backslash in comment lines
+    reg_asm = os.path.join(TMP, "reg-self-arm64.s")
+    r = run([a_elf, reg_src, "--target", "arm64-macos",
+             "-o", reg_asm])
+    if r.returncode == 0:
+        asm = open(reg_asm).read()
+        bad = [l for l in asm.splitlines()
+               if (l.startswith("#") or l.startswith("//"))
+               and "\\" in l]
+        check("regression/selfhost-arm64-comment-backslash",
+              not bad, f"comment lines with backslash: {bad[:2]}")
+        check("regression/selfhost-arm64-inode64",
+              "bl _lstat\n" in asm and "$INODE64" not in asm)
+        exe = reg_asm + ".bin"
+        try:
+            tokc.build_exe(reg_asm, exe, "arm64-macos")
+            check("selfhost/reg/arm64-macos",
+                  is_macho(exe, arm=True) and has_codesig(exe))
+        except Exception as ex:
+            check("selfhost/reg/arm64-macos", False, str(ex)[:300])
+    else:
+        check("regression/selfhost-arm64", False, r.stderr[-300:])
 
 # Regression: first real-Windows run (release run #4) --
 # tokc.exe --version printed usage. __win_init compacts the
@@ -401,6 +429,25 @@ for target, triple, extra in (
               r.stderr[:200])
     except Exception as ex:
         check(f"lib-assemble/{target}", False, str(ex)[:200])
+
+# self-hosted compiler --lib arm64-macos assembles too
+if os.path.exists(a_elf):
+    lib_src = os.path.join(TMP, "lib-self.tok")
+    open(lib_src, "w").write(LIB_SRC)
+    lib_asm = os.path.join(TMP, "lib-self-arm64.s")
+    r = run([a_elf, lib_src, "--target", "arm64-macos", "--lib",
+             "-o", lib_asm])
+    ok = r.returncode == 0
+    if ok:
+        asm = open(lib_asm).read()
+        ok = ".globl _tok_init" in asm and ".globl _bump" in asm
+        r2 = run(["clang", "--target=arm64-apple-darwin", "-c",
+                  lib_asm, "-o", lib_asm + ".o"])
+        ok = ok and r2.returncode == 0
+        if r2.returncode != 0:
+            r = r2
+    check("lib-assemble/selfhost-arm64-macos", ok,
+          r.stderr[-300:])
 
 print(f"{passed} passed, {failed} failed")
 for f in failures: print("FAIL", f)

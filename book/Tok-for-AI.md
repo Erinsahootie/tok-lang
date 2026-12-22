@@ -3,8 +3,8 @@
 Tok is a one-file systems language for an AI author: few tokens, one way to
 do each thing, no implicit conversions, no undefined behaviour, effects in
 signatures, predictable source-annotated assembly. This file describes the
-**implemented subset** (`tokc.py` and self-hosted `tokc.tok` — except
-`arm64-macos` codegen, `tokc.py`-only in this stage), not future
+**implemented subset** (`tokc.py` and self-hosted `tokc.tok`,
+both emitting every target including `arm64-macos`), not future
 design. Every ```tok block below is a complete program; plain fences are
 fragments. Generate only what this file marks implemented.
 
@@ -39,7 +39,7 @@ python3 tokc.py prog.tok --arena-mib 256         # 256 MiB arena (default 64, 1.
 | `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Both compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows**. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
 | `x86_64-macos` | Both compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`); cross-assembled + linked in the sandbox, ad-hoc signed by lld, **not run on real hardware**. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 | `wasm` | Both compilers, **byte-identical modules**. WebAssembly binary (`.wasm`) with a small `env` host-import contract (print/exit/files/argv; WASI is a later stage, not faked) — see `docs/WASM.md`. No optimiser/dead-code elimination on this target; `--arena-mib` capped at 1024. **Proven in the sandbox** under Node and the tok-wasm JIT + interpreter fallback (`tests/run_wasm.py` 154/0: native vs Node vs tok-JIT vs fallback identical observables, py/tok byte parity; `tokc.tok` compiled to wasm recompiles itself byte-identically under Node). Known tok-JIT issue: `memory.grow` to ~1 MiB+ traps there (Node fine) — sieve/tokc.wasm under tok-JIT are blocked on that, direction-1 follow-up. | `python3 tokc.py examples/hello.tok --target wasm -o hello.wasm` then `node tests/wasm_host.js hello.wasm` |
 
 `--exe` builds an executable; `--elf` is kept as an alias. `-o` strips
@@ -57,8 +57,8 @@ right-click-open / `xattr -dr com.apple.quarantine`). Compile errors:
 exits 2. Same source, all targets, unless §9/§10 says otherwise —
 but only `riscv64`, `riscv64-linux` (bundled emulator;
 QEMU/hardware owed) and `x86_64` Linux are proven by running;
-Windows/macOS are cross-assembled+linked only, and `arm64-macos` is
-`tokc.py`-only (`tokc.tok` does not emit arm64 yet). Default to
+Windows/macOS are cross-assembled+linked only (`arm64-macos`
+included, emitted by both compilers). Default to
 writing code valid everywhere: that means the x86-64
 argument-register budget (6) even when targeting RISC-V (8).
 
@@ -118,7 +118,7 @@ string building via arena buffer (§13).
 > variadic externs are NOT supported on
 > `arm64-macos` (non-variadic fine).
 > **Update — `export fn` + `--lib` is implemented** (both
-> compilers, arm64 tokc.py-only; SPEC §9). Emit it when a
+> compilers, arm64 included; SPEC §9). Emit it when a
 > C/Rust host must call Tok: `export fn bump() -> i64 { ... }`
 > compiled `--lib` = no entry point, no `main` required,
 > `tok_init` + one C-ABI wrapper per export (verbatim symbol,
@@ -696,8 +696,8 @@ in order).
   (MSVC `ml64` rejects GAS Intel syntax); unsigned `.exe` may
   trigger SmartScreen.
 - macOS x86-64 + arm64: Mach-O, libSystem (`write`/`exit`/stdio file
-  I/O), `_main` entry. x86-64: both compilers. arm64: `tokc.py`
-  ONLY (`tokc.tok` emits no arm64 yet), ad-hoc signature from lld,
+  I/O), `_main` entry. Both compilers, x86-64 and arm64 alike;
+  arm64 ad-hoc signature from lld,
   variadic `extern fn` unsupported. Both cross-assembled+linked in
   sandbox (clang + ld64.lld + generated `libSystem.tbd` stub), NOT
   run on a real Mac. Real Mac + Xcode clang: `clang hello.s -o
@@ -753,10 +753,12 @@ fixpoint byte-identical — §15).
   calls where the ABI makes them caller-saved; pure `f64`
   arithmetic trees (no calls in the tree) evaluate in float temp
   registers. Declare hot floats early; keep call-free arithmetic
-  in one expression. Vectorisation: x86-64 SSE2 2-lane for
-  proven `0..len(x)` map/fill/copy and i64 sum idioms, runtime
-  overlap/length guards with scalar fallback; f64 reductions
-  never reassociated (SPEC §10, bench/VECTORISATION.md).
+  in one expression. Vectorisation: x86-64 AVX2 4-lane behind
+  runtime cpuid/xgetbv dispatch (trip >= 16) with SSE2 2-lane
+  fallback (`--no-avx2` forces SSE2) for proven `0..len(x)`
+  map/fill/copy and i64 sum idioms, runtime overlap/length
+  guards with scalar fallback; f64 reductions never
+  reassociated, no FMA (SPEC §10, bench/VECTORISATION.md).
 - Tail calls (§6) and peephole cleanup (push/pop pairs, self-moves,
   jump-to-next-label).
 - Defined behaviour is preserved: a folded expression traps exactly when
@@ -1008,7 +1010,7 @@ It implements the same subset, checker, and headline optimisations
 minus inlining, register allocation, and peephole (§11), emits
 assembly only (no `--exe`/`--elf`; assemble/link with clang+ld /
 lld-link / ld64.lld), and takes
-`tokc prog.tok [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--lib] [--arena-mib N] [-o out.s]`
+`tokc prog.tok [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos] [--no-opt] [--no-avx2] [--lib] [--arena-mib N] [-o out.s]`
 (usage error: message on stderr, exit 2; its RISC-V build in risky has
 no filesystem/argv, so it prints usage and exits 2 — self-hosting runs
 natively). Bootstrap proof: stage 0 `tokc.py` compiles `tokc.tok` to

@@ -7,14 +7,16 @@ machine-readable version is *Tok for AI* in `book/`.
 ## Compiler
 
 ```
-python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [-o OUT]
+python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [--no-avx2] [-o OUT]
 ```
 
 Default target is `riscv64`; default output is assembly beside
 the source. `--exe` also assembles/links an executable (`--elf` is
 kept as an alias): RISC-V clang + ld.lld, x86-64 Linux clang + ld,
 Windows clang + lld-link, macOS clang + ld64.lld. `--no-opt`
-selects the naive reference mapping. Exit codes: 0 success, 1
+selects the naive reference mapping. `--no-avx2` forces SSE2
+2-lane vectorisation on x86-64 (default AVX2 4-lane behind
+runtime cpuid/xgetbv dispatch for trips of 16+). Exit codes: 0 success, 1
 compile error (message on stderr), 2 usage error.
 
 | Target (`--target`) | Status / proven where | Build + run |
@@ -23,14 +25,14 @@ compile error (message on stderr), 2 usage error.
 | `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** — `tokc.tok` does not emit arm64 yet. The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`). The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
 an alias for it. Without either flag, only assembly (`.s`) is
 written. Honest status: only `riscv64` and `x86_64` (Linux) are
 proven by running; the Windows and macOS targets are
 proven on GitHub's Windows/Intel-macOS runners (v0.2.0 release
-smoke); `arm64-macos` is `tokc.py`-only, cross-built and verified
+smoke); `arm64-macos` is emitted by both compilers, cross-built and verified
 but not executed.
 
 Cross-compiling notes: on a real Mac with Xcode clang, the emitted
@@ -49,8 +51,8 @@ live in `kernel32.dll`/`msvcrt.dll`. macOS targets link libSystem
 `extern fn` is not supported on `arm64-macos`.
 
 The self-hosted compiler (`tokc.tok`, see [[Self-Hosting]])
-accepts the same target flags except `--exe`/`--elf` — and except
-`arm64-macos`, which it does not emit yet (`tokc.py` only).
+accepts the same target flags except `--exe`/`--elf`,
+`arm64-macos` included.
 
 ## Types
 

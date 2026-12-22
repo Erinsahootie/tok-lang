@@ -10,6 +10,35 @@ checked against (`tests/run_version.py`). tok-tools (0.4.0)
 and tok-ui (0.3.0) carry their own stage numbers and are
 never downgraded to match the family.
 
+## Unreleased
+
+- `arm64-macos` codegen in the self-hosted compiler: `tokc.tok`
+  gains `--target arm64-macos` (target 6) matching `tokc.py`'s
+  Arm64 backend — AAPCS64 x0/x1, args x0-x7, x29 frame,
+  callee-saved x19-x24 register locals, no f64 register locals,
+  16-aligned push/pop, `movz`/`movk` constants, adrp/@PAGE
+  globals, extern ABI incl. f64 d-registers and stack args,
+  `--lib` export wrappers, libSystem runtime with `_main`.
+  Both compilers now emit every target; arm64 remains
+  cross-assembled/linked only (Mach-O arm64, ad-hoc signed),
+  not executed on Apple Silicon, and variadic `extern fn`
+  remains unsupported there. Also fixed `tokc.py`'s arm64
+  `_main` storing argc through an unset register (`__argc`
+  address now loaded with adrp/add first, as `tokc.tok` emits).
+
+- AVX2 vectorisation (both compilers, x86-64): proven
+  map/fill/copy + i64 sum idioms lower to a 4-lane AVX2 loop
+  when runtime dispatch (`cpuid` max-leaf ≥ 7, leaf 1
+  OSXSAVE+AVX, `xgetbv` XCR0 xmm+ymm, leaf 7 EBX AVX2) proves
+  CPU+OS ymm support and the trip is 16+, after the existing
+  length/overlap guards; remainder cascades 4 → SSE2 pair →
+  scalar tail, `vzeroupper` on every AVX2 exit, no FMA, f64
+  reductions still never reassociated. `--no-avx2` forces the
+  SSE2 2-lane path (byte-identical to the pre-AVX2 emission).
+  Proofs/design: bench/VECTORISATION.md §7–§8; differential
+  coverage at lengths 0,1,2,3,15–21,31,33 (opt vs `--no-avx2`
+  vs `--no-opt`).
+
 ## 0.3.0 — 2026-12-21
 
 Family minor bump (bigger features since 0.2.0: riscv64-linux

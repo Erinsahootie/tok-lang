@@ -27,7 +27,7 @@ kept as an alias; assembly-only is the default):
 | `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Implemented in **both** compilers; cross-assembled + linked in the Linux sandbox (clang + lld-link), **not yet run on real Windows** (no Wine in the sandbox). PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; cross-assembled + linked in the sandbox (clang + ld64.lld + a generated `libSystem.tbd` stub), **not run on a real Mac**. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** in this stage — `tokc.tok` does not emit arm64 yet. Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`). Cross-assembled + linked in the sandbox (ad-hoc code signature from lld), **not run on real hardware**. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 | `wasm` | Both compilers, **byte-identical modules**. WebAssembly binary (`.wasm`) with a small `env` host-import contract (print/exit/files/argv; WASI is a later stage, not faked) — see `docs/WASM.md`. No optimiser/dead-code elimination on this target; `--arena-mib` capped at 1024. **Proven in the sandbox** under Node and the tok-wasm JIT + interpreter fallback (`tests/run_wasm.py` 154/0: native vs Node vs tok-JIT vs fallback identical observables, py/tok byte parity; `tokc.tok` compiled to wasm recompiles itself byte-identically under Node). Known tok-JIT issue: `memory.grow` to ~1 MiB+ traps there (Node fine) — sieve/tokc.wasm under tok-JIT are blocked on that, direction-1 follow-up. | `python3 tokc.py examples/hello.tok --target wasm -o hello.wasm` then `node tests/wasm_host.js hello.wasm` |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
@@ -36,8 +36,7 @@ written. Honest status: `riscv64`, `x86_64` (Linux) and
 `riscv64-linux` (bundled emulator; QEMU/hardware proof owed)
 are proven by running; the Windows and macOS targets are
 cross-assembled and linked but have not yet run on real Windows or
-a real Mac, and `arm64-macos` is `tokc.py`-only for now
-(`tokc.tok` does not emit arm64 yet).
+a real Mac, and `arm64-macos` is emitted by both compilers.
 
 Cross-compiling notes: on a real Mac with Xcode clang, the emitted
 `.s` also assembles directly with `clang hello.s -o hello`. On
@@ -57,12 +56,12 @@ Nothing is silently absent: §11 lists every gap.
 assembly fixpoint (stage-1 and stage-2 output hash equal; see
 README and `tests/run_selfhost.py`). The Tok compiler implements
 the same subset, checker and headline optimisations (§10), emits
-assembly for every target except `arm64-macos`, and byte-identical `.wasm` for `wasm` (docs/WASM.md) — that codegen is
-`tokc.py`-only in this stage and `tokc.tok` does not emit arm64
-yet, so compiler parity does not cover it — and is assembly-only
+assembly for every target including `arm64-macos`, and
+byte-identical `.wasm` for `wasm` (docs/WASM.md) — and is
+assembly-only
 (no `--exe`/`--elf`; use clang+ld, lld-link for Windows,
 ld64.lld/Xcode clang for macOS). It does inlining, register allocation and peephole cleanup,
-toward `tokc.py` parity (arm64 codegen remains `tokc.py`-only).
+toward `tokc.py` parity.
 
 ## 1. Goals and non-goals
 
@@ -79,7 +78,8 @@ Twin goals, in order:
    runs the same programs in Tok and C (`clang -O2`) and reports
    tokens-to-write beside seconds-to-run (see README). Tok does
    not beat clang -O2 across the board yet — vectorisation is
-   SSE2 2-lane for proven idioms only (below);
+   AVX2 4-lane (runtime dispatch) / SSE2 2-lane for proven
+   idioms only (below);
    f64 locals/temps now live in float registers (below), which
    brought the float kernels to parity in `bench/` — and the
    table says so.
@@ -175,7 +175,8 @@ the short-circuit logical operators on `bool`.
   bitwise/shift expressions, applies identities that keep
   evaluation of the other side (`x & -1`, `x | 0`, `x ^ 0`,
   `x << 0`, `~~x`), and vectorises proven i64 `& | ^`
-  elementwise maps (SSE2 `pand`/`por`/`pxor`, §10); shifts
+  elementwise maps (`pand`/`por`/`pxor`, AVX2 `vpand`/`vpor`/
+  `vpxor` when dispatched, §10); shifts
   stay scalar.
 - An untyped literal adapting to a narrow type must fit it,
   including negated literals and literals in binary operations:
@@ -557,8 +558,7 @@ extern fn abs(x:i32) -> i32
 
 `extern fn` declares a C function with no Tok body (an optional
 `;` may follow). It is implemented in both compilers, with the
-bootstrap fixpoint intact (except `arm64-macos` codegen, which
-is `tokc.py`-only in this stage). Tok already uses the platform C
+bootstrap fixpoint intact. Tok already uses the platform C
 calling convention, so the call is direct: arguments in
 `a0`–`a7` (RISC-V) / `rdi rsi rdx rcx r8 r9` (x86-64 Linux and
 macOS), extra arguments on the stack per the C ABI (up to 16
@@ -643,8 +643,7 @@ export fn sum_bytes(xs:[]u8) -> i64 {
 }
 ```
 
-Compile with `--lib` (both compilers; `arm64-macos` is
-`tokc.py`-only as usual):
+Compile with `--lib` (both compilers, every target):
 
 ```
 python3 tokc.py lib.tok --target x86_64 --lib -o lib
@@ -704,7 +703,7 @@ as `_start` would.
 
 The `wasm` target is not assembly: both compilers emit byte-identical `.wasm` modules (value/memory/host mapping in `docs/WASM.md`), with no optimiser, no dead-code elimination and no tail calls in this stage; `--arena-mib` is capped at 1024 there. The guarantees below are the native assembly targets.
 
-All native targets, optimised or not (arm64 via `tokc.py` only):
+All native targets, optimised or not (both compilers):
 
 - Source lines appear as comments above the code they produced.
   Optimisations that remove code say so in a comment
@@ -759,16 +758,21 @@ All native targets, optimised or not (arm64 via `tokc.py` only):
   `sqrt`/`fabs`/`fmin`/`fmax` calls are part of a pure tree
   (in-register); floor/ceil/round/trunc and comparisons and
   impure trees (other calls, `match`, conversions) keep the
-  generic path, so NaN/flag semantics live in one place. `arm64-macos` (`tokc.py`-only) keeps f64 as bits in
+  generic path, so NaN/flag semantics live in one place. `arm64-macos` keeps f64 as bits in
   integer registers for now. No reassociation is ever done:
   floating-point results are bit-identical optimised or not.
 - Vectorisation (optimised, x86-64 only, both compilers):
   proven loop idioms over `0..len(x)` — elementwise map/fill/
   copy for `[]i64`/`[]f64` (`+`/`-`, plus f64 `*` and scaled
   `a[i] = b[i] * c +/- d[i]` with separate mul/add, no FMA)
-  and i64 sum reduction — lower to SSE2 2-lane packed ops
-  (architectural baseline, no cpuid) with unaligned loads/
-  stores and a scalar remainder. Runtime length, extent-
+  and i64 sum reduction — lower to packed ops with unaligned
+  loads/stores: AVX2 4-lane when runtime dispatch (`cpuid`
+  max-leaf ≥ 7, leaf 1 OSXSAVE+AVX, `xgetbv` XCR0 xmm+ymm bits,
+  leaf 7 EBX AVX2) proves CPU+OS ymm support and the trip is
+  16+, else SSE2 2-lane (architectural baseline, no cpuid);
+  `--no-avx2` (both compilers) forces the SSE2 path. Remainder
+  cascades AVX2 4 → SSE2 2 → scalar 1, with `vzeroupper` on
+  every AVX2 exit before legacy SSE/scalar code. Runtime length, extent-
   wraparound and overlap checks gate the vector path before
   the first store; shifted-overlap `sub()` views, short
   sources and tiny trips fall back to the scalar loop
@@ -777,10 +781,10 @@ All native targets, optimised or not (arm64 via `tokc.py` only):
   Exact-overlap (in-place) maps are safe and vectorise.
   Deliberately not vectorised: f64 reductions/dot (FP
   reassociation is not licensed — order is preserved),
-  i64 multiply maps (no packed 64-bit multiply in SSE2),
+  i64 multiply maps (no packed 64×64 multiply in SSE2/AVX2),
   and everything on RISC-V (`rv64imfd`, no V assumed) and
-  arm64 (NEON is future work). AVX2 is future work behind a
-  runtime cpuid check.
+  arm64 (NEON is future work). No FMA contraction in the AVX2
+  path: prescale multiply and add/sub stay separate.
 - Runtime: RISC-V output is a bare-metal ELF for risky
   (`--system`): entry at `0x80000000`, UART at `0x10000000`, halt
   via `ebreak` with `a0=0xdead`, exit code in `a1`. x86-64 Linux
@@ -825,8 +829,7 @@ named arenas with free,
 nested slices (`[][]u8`),
 slices/arrays of `!T`, more than 6 (x86-64) / 8 (RISC-V)
 argument registers for Tok functions (extern calls spill to
-the stack, §9), `arm64-macos` codegen in `tokc.tok`
-(`tokc.py`-only in this stage), variadic `extern fn` on
+the stack, §9), variadic `extern fn` on
 `arm64-macos`, a run of the Windows/macOS targets on real
 hardware (cross-built only so far), string interpolation,
 C callbacks into Tok, WASI for the `wasm` target (hosts implement the `env` import contract in `docs/WASM.md` for now), a `.wat` dump, optimiser/dead-code elimination/tail calls on `wasm`. The subset is multi-file (`use`, §6.2),

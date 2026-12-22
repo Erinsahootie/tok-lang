@@ -3,10 +3,8 @@
 Tok's compiler exists twice: `tokc.py` (Python, the bootstrap)
 and `tokc.tok` — the full compiler written in Tok itself: lexer,
 parser, checker, optimiser, and code generators for RISC-V,
-x86-64 Linux, x86-64 Windows, and x86-64 macOS — every target
-except `arm64-macos`, which is `tokc.py`-only in this stage
-(`tokc.tok` does not emit arm64 yet, so compiler parity does not
-cover that target) — emitting source-annotated assembly. No
+x86-64 Linux, x86-64 Windows, x86-64 macOS, and arm64 macOS —
+every target — emitting source-annotated assembly. No
 special-casing its own source, no embedded output, no calling
 Python. Data structures are parallel arena arrays; names are
 (offset, length) pairs into the source.
@@ -19,7 +17,7 @@ Python. Data structures are parallel arena arrays; names are
 | `x86_64` (alias `x86_64-linux`) | **Proven** natively on Linux, incl. Joel's box (static ELF, no libc unless `extern fn`). Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Both compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 I/O, no CRT. | `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`, run on Windows |
 | `x86_64-macos` | Both compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** (`tokc.tok` does not emit arm64 yet); v0.2.0 arm64 tarball **cross-built on an Intel CI runner**, verified (file/lipo, ad-hoc signature, version) but **not executed** — no Apple Silicon proof yet. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`); v0.2.0 arm64 tarball **cross-built on an Intel CI runner**, verified (file/lipo, ad-hoc signature, version) but **not executed** — no Apple Silicon proof yet. No variadic `extern fn` on this target. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 
 The self-hosted compiler emits assembly only (no `--exe`/`--elf`);
 `--exe` above is `tokc.py` assembling+linking for you. The
@@ -65,9 +63,9 @@ allocation, or peephole cleanup, so its output is slower on hot
 loops than the Python compiler's. It is deterministic, which is
 what makes the fixpoint exact. It emits assembly only (no
 `--exe`/`--elf`); assemble/link with clang + ld (lld-link for
-Windows, ld64.lld / Xcode clang for macOS). And the one parity
-exception, plainly: `arm64-macos` codegen is in `tokc.py` only —
-`tokc.tok` does not emit arm64 yet.
+Windows, ld64.lld / Xcode clang for macOS). No parity
+exceptions: `arm64-macos` codegen is in both compilers
+(cross-built/verified only, not executed yet).
 
 The proof is a test suite: `python3 tests/run_selfhost.py`
 (67 checks: fixpoint, examples compiled by the self-hosted

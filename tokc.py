@@ -15,8 +15,8 @@ Targets (--target NAME, default riscv64):
     x86_64-macos   macOS x86-64 Mach-O, libSystem (cross-linked;
                    not yet run on a real Mac)
     arm64-macos    macOS arm64 Mach-O, libSystem, ad-hoc signed
-                   (tokc.py only; tokc.tok does not emit arm64
-                   yet; cross-linked, not run on real hardware)
+                   (both compilers; cross-linked, not run on
+                   real hardware)
     wasm           WebAssembly module (.wasm bytes, both
                    compilers byte-identical; env host contract
                    in docs/WASM.md)
@@ -32,6 +32,9 @@ Targets (--target NAME, default riscv64):
         for a C/Rust host to link)
     --arena-mib N sizes the BSS bump arena in MiB (default 64,
         1..4096; embedders such as tok-js in Pluto raise it)
+    --no-avx2 forces the SSE2 2-lane vector path on x86-64
+        (default: AVX2 4-lane behind runtime cpuid/xgetbv
+        dispatch for trips of 16+, SSE2 otherwise)
 
 Assembly carries the source line above each block. Design notes
 live in SPEC.md. One readable pass per stage: lex -> parse ->
@@ -1271,8 +1274,8 @@ class Arm64(Target):
     # macOS arm64 (Apple Silicon), AAPCS64. Primary x0, secondary
     # x1 (slice = x0,x1), args x0-x7, frame x29, callee-saved
     # x19-x24 hold register locals. sp stays 16-byte aligned:
-    # every push/pop moves it by 16. tokc.py only for now; the
-    # self-hosted compiler does not emit arm64 yet (see SPEC).
+    # every push/pop moves it by 16. Both compilers emit it
+    # (tokc.tok target 6); cross-built, not executed yet.
     name="arm64-macos"; arch="arm64"; os="macos"
     argregs=[f"x{i}" for i in range(8)]
     def comment(s,text): s.e(f"// {text}")
@@ -1350,8 +1353,8 @@ def make_target(name):
 
 class Gen:
     def __init__(s,fns,target,src_lines,opt=True,lib=False,
-                 arena_mib=64):
-        s.lib=lib; s.arena_mib=arena_mib
+                 arena_mib=64,avx2=True):
+        s.lib=lib; s.arena_mib=arena_mib; s.avx2=avx2
         s.exports=[f for f in fns if f[0]=="fn" and len(f)>7 and f[7]]
         s.opt=opt; s.proven=[]
         s.types=build_types(fns)
@@ -1864,8 +1867,8 @@ class Gen:
     # callee-saved) also saves/restores them in the prologue.
     # RISC-V: fs0-fs7, callee-saved in lp64d, saved/restored in
     # the prologue, no call spill needed. arm64-macos keeps f64
-    # as bits in GPRs for now (tokc.py-only target; stated in
-    # SPEC). A scalar local's address is never taken (addr()
+    # as bits in GPRs (no f64 register locals; stated in SPEC).
+    # A scalar local's address is never taken (addr()
     # rejects scalars), so an f-register local cannot be aliased.
     FREG={"riscv":[f"fs{i}" for i in range(8)],
           "x86":[f"xmm{i}" for i in range(8,16)],
@@ -2435,7 +2438,9 @@ class Gen:
         for st in stmts: s.stmt(st)
         s.scopes.pop(); s.env=saved
 
-    # ---- vectorisation (x86-64 SSE2, 2 lanes; bench/VECTORISATION.md)
+    # ---- vectorisation (x86-64 AVX2 4 lanes behind runtime
+    # cpuid/xgetbv dispatch for n>=16, SSE2 2 lanes otherwise;
+    # --no-avx2 forces SSE2; bench/VECTORISATION.md)
     # Only proven idioms: elementwise map/fill/copy and i64 sum
     # reduction over 0..len(x). Runtime length + overlap checks
     # gate the vector path; any doubt falls back to the scalar
@@ -2563,8 +2568,14 @@ class Gen:
 
     def emit_vec(s,pat,var_off,hi_off,lscalar,lend):
         t=s.t; et=pat["et"]
-        t.comment("vectorised loop (SSE2 2-lane); runtime "
-                  "length/overlap checks, scalar fallback")
+        if s.avx2:
+            t.comment("vectorised loop (AVX2 4-lane if CPU/OS "
+                      "support it and n>=16, else SSE2 2-lane); "
+                      "runtime length/overlap checks, scalar "
+                      "fallback")
+        else:
+            t.comment("vectorised loop (SSE2 2-lane); runtime "
+                      "length/overlap checks, scalar fallback")
         t.e(f"  mov rdx, [rbp{hi_off:+d}]")   # n
         t.e("  cmp rdx, 2"); t.e(f"  jl {lscalar}")
         t.e("  mov rax, 1152921504606846976")
@@ -2600,7 +2611,85 @@ class Gen:
             t.e("  mov r9, rax")
             t.e("  movq xmm2, rax")
             t.e("  shufpd xmm2, xmm2, 0")
+        # AVX2 4-lane path (bench/VECTORISATION.md): taken only
+        # for n>=16 (cpuid cost) after every guard above has
+        # passed, and only if runtime dispatch proves CPU+OS
+        # ymm support. Dispatch runs before any AVX instruction;
+        # cpuid clobbers rax/rbx/rcx/rdx and xgetbv rax/rdx, so
+        # rbx (callee-saved) and rdx (n) are pushed/popped around
+        # it; slice ptrs rsi/rdi/r8, scalar r9/xmm2 are untouched
+        # by both instructions. Remainder cascades AVX 4 -> the
+        # SSE2 pair loop below -> scalar tail; vzeroupper on the
+        # AVX exit before any legacy SSE/scalar code. No FMA:
+        # prescale multiply and add/sub stay separate, exactly
+        # as scalar rounding requires.
+        lsse=lavxno=lavx=lavxrem=None
+        if s.avx2:
+            lsse=s.new_label("vecsse"); lavxno=s.new_label("vecavxno")
+            lavx=s.new_label("vecavx"); lavxrem=s.new_label("vecavxrem")
         lvec=s.new_label("vec"); lrem=s.new_label("vecrem")
+        if s.avx2:
+            t.e("  cmp rdx, 16"); t.e(f"  jl {lsse}")
+            t.e("  push rbx"); t.e("  push rdx")
+            t.e("  xor eax, eax"); t.e("  cpuid")
+            t.e("  cmp eax, 7"); t.e(f"  jb {lavxno}")
+            t.e("  mov eax, 1"); t.e("  cpuid")
+            # ECX OSXSAVE(27) + AVX(28) both required
+            t.e("  and ecx, 402653184")
+            t.e("  cmp ecx, 402653184"); t.e(f"  jne {lavxno}")
+            t.e("  xor ecx, ecx"); t.e("  xgetbv")
+            # XCR0 bits 1 (xmm) + 2 (ymm): OS saves ymm state
+            t.e("  and eax, 6"); t.e("  cmp eax, 6")
+            t.e(f"  jne {lavxno}")
+            t.e("  mov eax, 7"); t.e("  xor ecx, ecx"); t.e("  cpuid")
+            # EBX AVX2(5)
+            t.e("  test ebx, 32"); t.e(f"  jz {lavxno}")
+            t.e("  pop rdx"); t.e("  pop rbx")
+            if pat.get("scalar") is not None:
+                t.e("  vbroadcastsd ymm2, xmm2")
+            t.e("  xor rcx, rcx")
+            t.e("  mov r10, rdx"); t.e("  and r10, -4")
+            if pat["kind"]=="sum": t.e("  vpxor ymm0, ymm0, ymm0")
+            t.label(lavx)
+            t.e("  cmp rcx, r10"); t.e(f"  jae {lavxrem}")
+            if pat["kind"]=="sum":
+                t.e("  vmovupd ymm1, [rdi+rcx*8]")
+                t.e("  vpaddq ymm0, ymm0, ymm1")
+            else:
+                if pat["src"]:
+                    t.e("  vmovupd ymm0, [rdi+rcx*8]")
+                else:
+                    t.e("  vmovaps ymm0, ymm2")
+                if pat.get("prescale"):
+                    t.e("  vmulpd ymm0, ymm0, ymm2")
+                if pat["op"]:
+                    if pat.get("src2"):
+                        t.e("  vmovupd ymm1, [r8+rcx*8]"); rhs="ymm1"
+                    else:
+                        rhs="ymm2"
+                    if et=="f64":
+                        m={"+":"vaddpd","-":"vsubpd",
+                           "*":"vmulpd"}[pat["op"]]
+                    else:
+                        m={"+":"vpaddq","-":"vpsubq","&":"vpand",
+                           "|":"vpor","^":"vpxor"}[pat["op"]]
+                    if pat["swap"]:
+                        t.e(f"  {m} ymm1, ymm2, ymm0")
+                        t.e("  vmovaps ymm0, ymm1")
+                    else:
+                        t.e(f"  {m} ymm0, ymm0, {rhs}")
+                t.e("  vmovupd [rsi+rcx*8], ymm0")
+            t.e("  add rcx, 4"); t.e(f"  jmp {lavx}")
+            t.label(lavxrem)
+            if pat["kind"]=="sum":
+                t.e("  vextracti128 xmm1, ymm0, 1")
+                t.e("  vpaddq xmm0, xmm0, xmm1")
+            t.e("  vzeroupper")
+            t.e("  mov r10, rdx"); t.e("  and r10, -2")
+            t.e(f"  jmp {lvec}")
+            t.label(lavxno)
+            t.e("  pop rdx"); t.e("  pop rbx")
+            t.label(lsse)
         t.e("  xor rcx, rcx")
         t.e("  mov r10, rdx"); t.e("  and r10, -2")
         if pat["kind"]=="sum": t.e("  pxor xmm0, xmm0")
@@ -5137,6 +5226,8 @@ class Gen:
         t.comment("runtime: _main, libSystem write/stdio, arena, traps")
         if not s.lib:
             t.label("_main")
+            t.e("  adrp x2, __argc@PAGE")
+            t.e("  add x2, x2, __argc@PAGEOFF")
             t.e("  str x0, [x2]")
             t.e("  adrp x2, __argv@PAGE"); t.e("  add x2, x2, __argv@PAGEOFF")
             t.e("  str x1, [x2]")
@@ -6884,7 +6975,7 @@ def _needs_float_prelude(src):
                      r"|log10|pow|hypot)\s*\(",src) is not None
 
 def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
-                   arena_mib=64):
+                   arena_mib=64,avx2=True):
     if type(arena_mib) is not int or not 1<=arena_mib<=4096:
         raise Err("--arena-mib needs an integer 1..4096")
     src=expand_uses(src,base_dir)
@@ -6917,7 +7008,7 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
         return WasmGen(fns,lib=lib,arena_mib=arena_mib).generate()
     if opt: fns=optimise(fns)
     return Gen(fns,tgt,lines,opt=opt,lib=lib,
-               arena_mib=arena_mib).generate()
+               arena_mib=arena_mib,avx2=avx2).generate()
 
 def _tool(name):
     import shutil, glob
@@ -7061,7 +7152,7 @@ def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
 
 def main(argv):
     args=[]; target="riscv64"; exe=False; out=None; opt=True; libs=[]
-    lib=False; arena_mib=64
+    lib=False; arena_mib=64; avx2=True
     i=1
     while i<len(argv):
         a=argv[i]
@@ -7084,6 +7175,7 @@ def main(argv):
             arena_mib=int(v); i+=2; continue
         if a in ("--exe","--elf"): exe=True
         elif a=="--no-opt": opt=False
+        elif a=="--no-avx2": avx2=False
         elif a=="--lib": lib=True
         elif a=="-o": out=argv[i+1]; i+=1
         elif a=="--link": libs.append(argv[i+1]); i+=1
@@ -7105,7 +7197,7 @@ def main(argv):
     src=open(src_path).read()
     try:
         asm=compile_source(src,target,opt=opt,lib=lib,
-                           arena_mib=arena_mib,
+                           arena_mib=arena_mib,avx2=avx2,
                            base_dir=os.path.dirname(src_path) or ".")
     except Err as ex:
         print(f"tokc: {src_path}: {ex}",file=sys.stderr); return 1

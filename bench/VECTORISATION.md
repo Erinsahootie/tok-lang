@@ -1,6 +1,8 @@
-# Vectorisation — Stage A: proofs and design
+# Vectorisation — proofs and design (SSE2 + AVX2)
 
-Status: legality contract for the first vectoriser. This document is
+Status: legality contract for the vectoriser (Stage A SSE2
+2-lane, plus the AVX2 4-lane lowering behind runtime dispatch,
+§7). This document is
 the proof obligation; code that cannot discharge a condition here
 must emit the scalar loop. Nothing here changes the language:
 optimised output stays bit-identical to `--no-opt` (SPEC §10),
@@ -11,7 +13,9 @@ Vectorisation is an optimisation, never a semantics change, and
 ## 1. Scope: three kernels, one target
 
 Stage A recognises exactly three loop shapes, over 8-byte elements
-(`f64`, `i64`), and lowers them only on x86-64 (SSE2, 2 lanes).
+(`f64`, `i64`), and lowers them only on x86-64: AVX2 4 lanes
+when runtime dispatch proves CPU+OS support and the trip is
+16+, SSE2 2 lanes otherwise (§7; `--no-avx2` forces SSE2).
 Every other target, shape, or element type stays scalar.
 
 | Kernel | Shape | Lane op |
@@ -51,9 +55,9 @@ them is simply not a candidate:
   can reach `acc`. A sum has no stores at all, hence no aliasing
   question (§2) and no bounds question beyond its own slice (§3).
 
-Explicit non-goals for Stage A: f64 reductions and dot products
-(§5 — reassociation is not licensed), AVX2 / RISC-V V / NEON
-lowering (§7 — dispatch design only), masked or predicated tails,
+Explicit non-goals: f64 reductions and dot products
+(§5 — reassociation is not licensed), RISC-V V / NEON
+lowering (§7), masked or predicated tails,
 SLP, loop interchange, outer-loop vectorisation, and any
 fast-math-style flag. `bench/dot.tok` is the negative control: it
 must stay scalar. `bench/vec.tok` is the positive control: f64
@@ -311,9 +315,12 @@ inputs — including NaN propagation, infinities, signed zeros and
 denormals (both forms obey the same MXCSR; Tok's runtime does not
 set FTZ/DAZ, and even if an extern call did, scalar and packed SSE
 are affected identically, so the equivalence survives). There is
-no FMA in SSE2, so no contraction can sneak in; the AVX2 stage
-(§7) must likewise emit separate multiply and add, never `vfmadd`,
-unless the language licenses contraction. The only reordering is
+no FMA in SSE2, so no contraction can sneak in; the AVX2
+lowering (§7) likewise emits separate `vmulpd` and
+`vaddpd`/`vsubpd`, never `vfmadd`, unless the language licenses
+contraction. Packed AVX2 ops are per-lane IEEE-754 / mod-2^64
+exactly as their SSE2 forms, so §5–§6 carry over lane-for-lane
+at width 4. The only reordering is
 *across* elements — lane `i+1` computed before element `i` is
 stored — which §6 shows is unobservable under the §4 conditions.
 
@@ -376,7 +383,7 @@ code stores some elements and then traps differently.
 
 | Target | Stage A | Future |
 |---|---|---|
-| x86-64 (Linux/Windows/macOS) | SSE2, 2×i64/f64 lanes, no feature test | AVX2 behind runtime `cpuid` |
+| x86-64 (Linux/Windows/macOS) | SSE2, 2×i64/f64 lanes, no feature test; AVX2 4 lanes behind runtime `cpuid`/`xgetbv` dispatch, n≥16 | — |
 | RISC-V (`rv64imfd`) | scalar | V extension, if/when targeted |
 | arm64 (`arm64-macos`, `tokc.py`-only) | scalar | NEON, 2 lanes |
 
@@ -391,17 +398,42 @@ code stores some elements and then traps differently.
   never the `xmm8`–`xmm15` float-local registers (SPEC §10); the
   loop contains no calls, so no spill interaction arises on SysV,
   Win64, or macOS.
-- **AVX2 is a runtime decision, never a compile-host assumption.**
-  A future stage emits both an AVX2 loop (4 lanes, `vmovupd`,
-  `vaddpd`, `vpaddq`, …) and the SSE2 loop, selecting once per
-  kernel entry (or caching the decision) via `cpuid`: leaf 1
-  AVX + OSXSAVE, `xgetbv` XCR0 bits 1–2 (OS saves xmm+ymm state),
-  leaf 7 subleaf 0 EBX bit 5 (AVX2). All three are required;
-  AVX2 silicon under an OS that does not save ymm state must take
-  the SSE2 path. The AVX2 loop ends with `vzeroupper` before any
-  scalar/SSE code or call. Remainder cascades 4 → 2 → 1 (§8). No
-  FMA (§5) without a separate FMA `cpuid` bit *and* a language
-  licence for contraction, which does not exist.
+- **AVX2 is a runtime decision, never a compile-host assumption**
+  (implemented, both compilers; `--no-avx2` forces the SSE2 path
+  for bench/differential). Per kernel entry, after every §4 guard
+  has passed and only when `n >= 16` (below that the `cpuid` cost
+  is not worth paying; the SSE2 loop runs unchanged), dispatch
+  runs before any AVX instruction is executed:
+  1. `cpuid` leaf 0: max basic leaf `>= 7` (unsigned), so leaf 7
+     exists;
+  2. `cpuid` leaf 1: ECX OSXSAVE (bit 27) **and** AVX (bit 28) —
+     OSXSAVE is what licenses executing `xgetbv` at all;
+  3. `xgetbv` XCR0 bits 1 (xmm) and 2 (ymm) both set — the OS
+     saves/restores ymm state; AVX2 silicon under an OS that does
+     not must take the SSE2 path;
+  4. `cpuid` leaf 7 subleaf 0: EBX AVX2 (bit 5).
+  Any check failing branches to the SSE2 loop with no AVX
+  instruction executed. `cpuid` clobbers `rax`/`rbx`/`rcx`/`rdx`
+  and `xgetbv` clobbers `rax`/`rdx`; dispatch therefore pushes
+  `rbx` (callee-saved) and `rdx` (the trip count `n`) and pops
+  them on both exits. The slice pointers (`rsi`/`rdi`/`r8`), the
+  scalar bits (`r9`) and its SSE2 splat (`xmm2`) are untouched by
+  both instructions, so no other live register needs saving.
+  The AVX2 loop uses `ymm0`/`ymm1`/`ymm2` only: `vmovupd`
+  unaligned loads/stores (same alignment argument as §8),
+  `vaddpd`/`vsubpd`/`vmulpd`, `vpaddq`/`vpsubq`/`vpand`/`vpor`/
+  `vpxor`, scalar splat via `vbroadcastsd ymm2, xmm2` from the
+  existing SSE2 splat (whose low 128 bits survive for the SSE2
+  remainder), swapped subtraction as 3-operand VEX
+  (`vsubpd ymm1, ymm2, ymm0`), prescale as a separate `vmulpd`
+  before the add/sub — no FMA (§5). The i64 sum accumulates in
+  `ymm0`, then `vextracti128 xmm1, ymm0, 1` + `vpaddq xmm0, xmm0,
+  xmm1` folds the upper pair into the SSE2 accumulator (ring
+  associativity, §6, at width 4). Every exit from the AVX2 path
+  executes `vzeroupper` before legacy SSE, scalar code, any call
+  or return, so no AVX/SSE transition penalty or dirty-upper
+  state leaks; the dispatch-failure exit never touched ymm state
+  and needs none. Remainder cascades 4 → 2 → 1 (§8).
 - **RISC-V: V is not assumed.** Tok emits `rv64imfd` (SPEC §10);
   the risky emulator target and the profile Tok targets do not
   include the V extension, so Stage A RISC-V output is scalar,
@@ -430,12 +462,19 @@ stage2 assembly diff or a self-host failure.
 
 ## 8. Remainder and alignment
 
-**Remainder.** Write `n = 2q + r`, `r ∈ {0, 1}`. The vector loop
-covers chunks `i = 0, 2, ..., 2q-2`; if `r = 1`, one scalar
-iteration handles `i = 2q = n-1`, entered with the same registers
-the scalar loop would have. §6's induction covers the chunks; the
-remainder iteration is literally scalar code, so the composition
-is exact for every `n`, including the `n < 2` all-scalar case.
+**Remainder.** SSE2 path: write `n = 2q + r`, `r ∈ {0, 1}`. The
+vector loop covers chunks `i = 0, 2, ..., 2q-2`; if `r = 1`, one
+scalar iteration handles `i = 2q = n-1`, entered with the same
+registers the scalar loop would have. AVX2 path cascades
+4 → 2 → 1: the 4-lane loop covers `i = 0, 4, ..., 4⌊n/4⌋-4`,
+`vzeroupper`, then the existing SSE2 pair loop covers a
+remaining pair if `n mod 4 >= 2`, then the same scalar tail for
+a final odd element (for the sum, the folded `xmm0` accumulator
+feeds the SSE2 pair and the existing horizontal combine). §6's
+induction covers the chunks at either width; the remainder
+iterations are literally the SSE2/scalar code, so the
+composition is exact for every `n`, including the `n < 2`
+all-scalar case and the `n < 16` SSE2-only case.
 No masked loads, no overlapping final chunk (the "store the last
 16 bytes again" trick would re-store element `n-2` — harmless for
 fill, wrong for a map whose source is the destination, and a
@@ -466,7 +505,7 @@ forms. So every source slice is loaded with `movupd`/`movdqu` into
 a register first and arithmetic is register-to-register; a pooled
 broadcast constant may be a memory operand only if the pool entry
 is 16-byte aligned. (VEX-encoded AVX forms lift this restriction,
-one more reason the AVX2 stage is a separate lowering.) Broadcast
+the AVX2 lowering uses register operands throughout too.) Broadcast
 constants (fill value, invariant scalar) are splatted once before
 the loop — `movsd` + `shufpd` for f64, `movq` + `pshufd` for i64,
 or a 16-byte-aligned pooled constant as a memory operand.
@@ -499,6 +538,9 @@ Differential, optimised vs `--no-opt`, identical stdout and exit
 code (and identical trap message where applicable):
 
 - Trip counts 0, 1, 2, 3, odd/even, large; negative bound `0..n`.
+  AVX2 threshold/remainders: 15, 16, 17, 18, 19, 20, 21, 31, 33,
+  each opt (AVX2 dispatch) vs `--no-avx2` (SSE2) vs `--no-opt`
+  identical (`tests/run_differential.py` vec-* cases).
 - Exact overlap in-place map; shifted `sub` overlap both
   directions (must take scalar path — check the assembly comment);
   disjoint `sub` windows of one allocation (may vectorise).

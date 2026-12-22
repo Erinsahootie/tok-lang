@@ -42,7 +42,7 @@ release workflow from the v0.3.0 tag.
 - **Targets, honestly:** x86-64 Linux and RISC-V bare-metal are
   **proven by running**, and Windows x86-64 + macOS x86-64 are
   **proven on GitHub's Windows/Intel-macOS runners** (v0.2.0
-  release smoke, both compilers). macOS arm64 is `tokc.py`-only;
+  release smoke, both compilers). macOS arm64 is emitted by both compilers;
   its v0.2.0 tarball was cross-built on an Intel runner and
   verified (file/lipo, ad-hoc signature, version) but **not
   executed** — no Apple Silicon proof yet. `wasm` is proven in the sandbox under Node and the tok-wasm JIT/interpreter (both compilers byte-identical; `docs/WASM.md`). Binaries are unsigned
@@ -71,8 +71,10 @@ release workflow from the v0.3.0 tag.
   (both compilers, opt/`--no-opt`); tok-tools integration
   196/196, MCP 77/77. Main language suite needs the risky
   emulator present for its bare-RISC-V cases.
-- **Next:** AVX2 vectorisation behind cpuid (SSE2 2-lane landed;
-  Tok writes in fewer tokens than C in our benchmarks and the
+- **Next:** wider vectorisation stages (AVX2 4-lane behind
+  runtime cpuid/xgetbv dispatch landed, SSE2 2-lane fallback,
+  `--no-avx2` forces SSE2; Tok writes in fewer tokens than C in
+  our benchmarks and the
   float kernels are now at parity with clang `-O2` within
   noise, but clang still wins the integer/scan races —
   fastest is the goal, not a claim),
@@ -167,7 +169,7 @@ build script: [`packaging/`](packaging/README.md).
 | `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
-| `arm64-macos` | **`tokc.py` only** — `tokc.tok` does not emit arm64 yet. The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
+| `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`). The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
 | `wasm` | Both compilers, **byte-identical modules**. WebAssembly binary (`.wasm`) with a small `env` host-import contract (print/exit/files/argv; WASI is a later stage, not faked) — see `docs/WASM.md`. No optimiser/dead-code elimination on this target; `--arena-mib` capped at 1024. **Proven in the sandbox** under Node and the tok-wasm JIT + interpreter fallback (`tests/run_wasm.py` 154/0: native vs Node vs tok-JIT vs fallback identical observables, py/tok byte parity; `tokc.tok` compiled to wasm recompiles itself byte-identically under Node). Known tok-JIT issue: `memory.grow` to ~1 MiB+ traps there (Node fine) — sieve/tokc.wasm under tok-JIT are blocked on that, direction-1 follow-up. | `python3 tokc.py examples/hello.tok --target wasm -o hello.wasm` then `node tests/wasm_host.js hello.wasm` |
 
 `--exe` builds an executable as well as assembly; `--elf` is kept as
@@ -177,7 +179,7 @@ written. Honest status: `riscv64`, `riscv64-linux`
 `x86_64-windows` and `x86_64-macos` are proven by running (the
 last two on GitHub's Windows/Intel-macOS runners, v0.2.0 release
 smoke — not on Erin's/Joel's own hardware, and unsigned/not
-notarised). `arm64-macos` is `tokc.py`-only, cross-built and
+notarised). `arm64-macos` is emitted by both compilers, cross-built and
 verified but not executed.
 
 Cross-compiling notes: on a real Mac with Xcode clang, the emitted
@@ -221,16 +223,15 @@ and `clang` + `ld64.lld` for macOS cross-builds; assembly-only
 mode needs neither. Windows/macOS examples:
 `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello`
 (→ `hello.exe`), `--target x86_64-macos --exe -o hello`, and
-`--target arm64-macos --exe -o hello` (`tokc.py` only).
+`--target arm64-macos --exe -o hello`.
 
 ## Contributing and licence
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) — note the compiler
 exists twice (`tokc.py` and self-hosted `tokc.tok`), and a
 language change must land in both with the bootstrap fixpoint
-intact — with one current exception: `arm64-macos` codegen exists
-in `tokc.py` only in this stage (`tokc.tok` does not emit arm64
-yet), so compiler parity does not cover that target. Tok is released under the [MIT licence](LICENSE).
+intact — no exceptions: both compilers emit every target,
+including `arm64-macos`. Tok is released under the [MIT licence](LICENSE).
 
 ## The language in one screen
 
@@ -291,10 +292,12 @@ locals and loop variables in callee-saved registers, float
 register allocation (first eight `f64` locals/params in
 `xmm8`–`xmm15` / `fs0`–`fs7`, pure float arithmetic trees in
 float temp registers, pooled float literals), tail calls,
-peephole cleanup, and SSE2 2-lane vectorisation of proven
-`0..len(x)` map/fill/copy + i64 sum idioms on x86-64 (runtime
-length/overlap guards, scalar fallback; f64 reductions never
-reassociated — SPEC §10, bench/VECTORISATION.md). Optimised assembly stays source-annotated and
+peephole cleanup, and vectorisation of proven `0..len(x)`
+map/fill/copy + i64 sum idioms on x86-64 — AVX2 4-lane behind
+runtime cpuid/xgetbv dispatch for trips of 16+, SSE2 2-lane
+otherwise (`--no-avx2` forces SSE2; runtime length/overlap
+guards, scalar fallback; f64 reductions never reassociated, no
+FMA — SPEC §10, bench/VECTORISATION.md). Optimised assembly stays source-annotated and
 comments say what was removed and why.
 
 `examples/bench.tok`, same source and output: x86-64 native
@@ -308,8 +311,7 @@ checker, optimiser (folding, dead functions/branches, strength
 reduction, provable bounds-check removal, register allocation
 incl. float registers, inlining, peephole, tail calls), and
 codegen for every
-target except `arm64-macos` (that one is `tokc.py`-only in this
-stage; `tokc.tok` does not emit arm64 yet). It emits assembly
+target, including `arm64-macos`. It emits assembly
 only; assemble/link with clang+ld as
 above. Bootstrap proof, exact commands:
 
@@ -370,11 +372,14 @@ Float register allocation took floatloop 0.655 s → 0.161 s,
 dot 0.134 s → 0.034 s and mandel 0.327 s → 0.151 s (before/
 after, same sandbox): the float kernels are now at parity
 with clang -O2 within run-to-run noise, while clang still
-wins dot and the scan race. SSE2 vectorisation landed for
-proven map/fill/i64-sum idioms (new vec kernel 0.088 s
-no-opt -> 0.016 s, C -O2 0.008 s; loopsum 0.075 s vs C
-0.044 s) — clang's AVX2/FMA/reassociation still wins where
-Tok's proofs stop. "Fastest" is the goal the
+wins dot and the scan race. Vectorisation landed for proven
+map/fill/i64-sum idioms (vec kernel 0.088 s no-opt -> 0.016 s
+SSE2, C -O2 0.008 s; loopsum 0.075 s vs C 0.044 s); the AVX2
+4-lane path (runtime dispatch, n>=16) narrows the vec gap
+further in the sandbox (median-of-5 ~8.6–11.0 ms vs SSE2
+~11.2–11.3 ms, clang -O2 ~5.6–5.9 ms, clang -O2 -mavx2
+~4.7–4.8 ms, noisy shared CPU) — clang's FMA/reassociation
+still wins where Tok's proofs stop. "Fastest" is the goal the
 optimiser is built toward, not a claim these numbers support
 across the board.
 
@@ -399,9 +404,9 @@ inlining, register allocation and peephole cleanup toward
 Target honesty: Windows and macOS x86-64 are proven on GitHub's
 Windows/Intel-macOS runners (v0.2.0 release smoke; unsigned/not
 notarised, not yet run on Erin's/Joel's hardware).
-`arm64-macos` is `tokc.py`-only, cross-built on an Intel runner
-and verified but not executed (`tokc.tok` does not emit arm64
-yet; variadic `extern fn` is also unsupported there).
+`arm64-macos` is emitted by both compilers, cross-built on an
+Intel runner and verified but not executed (variadic
+`extern fn` is also unsupported there).
 
 ## IDEs
 
