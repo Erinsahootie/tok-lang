@@ -1,4 +1,4 @@
-# Tok -> WebAssembly (`--target wasm`) — design + host contract
+# Tok -> WebAssembly (`--target wasm` / `wasm-wasi`) — design + host contract
 
 Stage 1 (2026-12-18, Erin: "Both directions" — tok-wasm JIT
 consumes `.wasm`; this target produces it). Both compilers
@@ -13,11 +13,12 @@ section instead).
 
 ```sh
 python3 tokc.py prog.tok --target wasm        # -> prog.wasm
+python3 tokc.py prog.tok --target wasm-wasi   # -> prog.wasm (WASI)
 python3 tokc.py prog.tok --target wasm -o out.wasm
 python3 tokc.py lib.tok  --target wasm --lib  # library module
 ```
 
-`--exe`/`--link` with `wasm` are usage errors. `--arena-mib N`
+`--exe`/`--link` with `wasm`/`wasm-wasi` are usage errors. `--arena-mib N`
 works as on other targets except `N > 1024` is a compile
 error (wasm32 linear memory).
 
@@ -130,8 +131,8 @@ import per declared `extern fn` under `env.<name>` with the
 value mapping above (slice = ptr+len words, scalar/void
 return; narrow returns re-wrapped). An `extern fn` named
 like a runtime import is a compile error. Pointers/lengths
-are i64 byte offsets into the exported memory. WASI is a
-later stage; nothing here pretends to be WASI.
+are i64 byte offsets into the exported memory. On the plain `wasm` target nothing here pretends to
+be WASI; `--target wasm-wasi` is the WASI form (below).
 
 | Import | Signature | Meaning |
 |---|---|---|
@@ -154,9 +155,37 @@ native semantics. A reference host (Node + tok-js) is
 differential suite (native x86-64 vs Node vs tok-wasm JIT
 vs tok-wasm interpreter fallback).
 
+## WASI (`--target wasm-wasi`, stage 2, 2026-12-23)
+
+Same module, same value/memory mapping, but the nine `env`
+runtime imports are replaced by in-module wrapper functions
+implementing that contract over eight
+`wasi_snapshot_preview1` imports (`fd_write`, `proc_exit`,
+`args_sizes_get`, `args_get`, `path_open`, `fd_read`,
+`fd_close`, `fd_seek`), so any WASI host (wasmtime, Node
+`node:wasi`, browsers with a WASI shim) runs it with no
+Tok-specific host code. `_start` is the WASI entry; `main`
+and `tok_init` stay exported. Declared `extern fn`s still
+import from `env`. Files resolve under the host's first
+preopen (fd 3): `readfile`/`writefile` paths are relative
+to it, and the host decides what that directory is.
+Float literals are parsed in-module on this target (decimal
+accumulate + scale by powers of ten, exponent capped):
+not correctly rounded, so a literal can differ by an ulp
+from the native/`env` parse — printing is unaffected for
+ordinary literals. The argv block lives in the arena, so
+an `arena_reset` to a mark taken before the first
+`nargs`/`arg` call can clobber argv strings. Reference
+host: `tests/wasm_wasi_host.js` (preopen `/` ->
+`$TOK_WASI_PREOPEN` or `.`); differential suite
+`tests/run_wasi.py` (native vs Node WASI identical
+stdout/stderr/exit, py/tok byte parity, incl. the CHIP-8
+emulator example `examples/chip8.tok`).
+
 ## Honest partials (stage 1)
 
-- No WASI yet; hosts implement the `env` table above.
+- `wasm` target: hosts implement the `env` table above;
+  `wasm-wasi` needs only a WASI host (above).
 - No optimiser, no dead-function/import elimination, no
   tail calls, no `.wat` dump.
 - `--arena-mib` capped at 1024 on this target.

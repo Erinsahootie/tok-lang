@@ -1,0 +1,161 @@
+// chip8.tok — a CHIP-8 emulator core in Tok, headless.
+// Same source runs native, --target wasm (env host) and
+// --target wasm-wasi (WASI host): print/eprint/args/files
+// come from the target runtime, the CPU is plain Tok.
+// state: [pc, i, sp, delay, sound, rng]; keys: 16 bytes.
+mem := alloc(u8, 4096)
+v := alloc(u8, 16)
+stack := alloc(i64, 16)
+fb := alloc(u8, 64 * 32)
+keys := alloc(u8, 16)
+st := alloc(i64, 6)
+fn step() {
+  op := i64(mem[st[0]]) << 8 | i64(mem[st[0] + 1])
+  st[0] += 2
+  x := (op >> 8) & 15
+  y := (op >> 4) & 15
+  n := op & 15
+  kk := op & 255
+  nnn := op & 4095
+  hi := op >> 12
+  if hi == 0 {
+    if op == 0x00e0 {
+      for i in 0..len(fb) { fb[i] = 0 }
+    } else if op == 0x00ee {
+      st[2] -= 1
+      st[0] = stack[st[2]]
+    }
+    ret
+  }
+  if hi == 1 { st[0] = nnn; ret }
+  if hi == 2 {
+    stack[st[2]] = st[0]
+    st[2] += 1
+    st[0] = nnn
+    ret
+  }
+  if hi == 3 {
+    if i64(v[x]) == kk { st[0] += 2 }
+    ret
+  }
+  if hi == 4 {
+    if i64(v[x]) != kk { st[0] += 2 }
+    ret
+  }
+  if hi == 5 {
+    if v[x] == v[y] { st[0] += 2 }
+    ret
+  }
+  if hi == 6 { v[x] = u8(kk); ret }
+  if hi == 7 { v[x] = u8(i64(v[x]) + kk); ret }
+  if hi == 8 {
+    a := i64(v[x])
+    b := i64(v[y])
+    if n == 0 { v[x] = v[y] }
+    else if n == 1 { v[x] = u8(a | b) }
+    else if n == 2 { v[x] = u8(a & b) }
+    else if n == 3 { v[x] = u8(a ^ b) }
+    else if n == 4 {
+      v[15] = u8((a + b) >> 8)
+      v[x] = u8(a + b)
+    } else if n == 5 {
+      if a >= b { v[15] = 1 } else { v[15] = 0 }
+      v[x] = u8(a - b)
+    } else if n == 6 {
+      v[15] = u8(a & 1)
+      v[x] = u8(a >> 1)
+    } else if n == 7 {
+      if b >= a { v[15] = 1 } else { v[15] = 0 }
+      v[x] = u8(b - a)
+    } else if n == 14 {
+      v[15] = u8((a >> 7) & 1)
+      v[x] = u8(a << 1)
+    }
+    ret
+  }
+  if hi == 9 {
+    if v[x] != v[y] { st[0] += 2 }
+    ret
+  }
+  if hi == 10 { st[1] = nnn; ret }
+  if hi == 11 { st[0] = nnn + i64(v[0]); ret }
+  if hi == 12 {
+    st[5] = (st[5] * 1103515245 + 12345) & 2147483647
+    v[x] = u8((st[5] >> 16) & kk)
+    ret
+  }
+  if hi == 13 {
+    v[15] = 0
+    for row in 0..n {
+      bits := i64(mem[st[1] + row])
+      for col in 0..8 {
+        if bits & (128 >> col) != 0 {
+          px := (i64(v[x]) + col) % 64
+          py := (i64(v[y]) + row) % 32
+          at := py * 64 + px
+          if fb[at] != 0 { v[15] = 1 }
+          fb[at] = u8(i64(fb[at]) ^ 1)
+        }
+      }
+    }
+    ret
+  }
+  if hi == 14 {
+    down := keys[i64(v[x]) & 15] != 0
+    if kk == 0x9e && down { st[0] += 2 }
+    if kk == 0xa1 && !down { st[0] += 2 }
+    ret
+  }
+  // hi == 15, Fx..
+  if kk == 0x07 { v[x] = u8(st[3]) }
+  else if kk == 0x0a {
+    got := 0 - 1
+    for i in 0..16 {
+      if keys[i] != 0 { got = i }
+    }
+    if got < 0 { st[0] -= 2 } else { v[x] = u8(got) }
+  } else if kk == 0x15 { st[3] = i64(v[x]) }
+  else if kk == 0x18 { st[4] = i64(v[x]) }
+  else if kk == 0x1e { st[1] += i64(v[x]) }
+  else if kk == 0x29 { st[1] = i64(v[x]) & 15 * 5 }
+  else if kk == 0x33 {
+    mem[st[1]] = u8(i64(v[x]) / 100)
+    mem[st[1] + 1] = u8(i64(v[x]) / 10 % 10)
+    mem[st[1] + 2] = u8(i64(v[x]) % 10)
+  } else if kk == 0x55 {
+    for i in 0..x + 1 { mem[st[1] + i] = v[i] }
+  } else if kk == 0x65 {
+    for i in 0..x + 1 { v[i] = mem[st[1] + i] }
+  }
+}
+fn main() !io {
+  // font for digit 0 at 0x000
+  font := [0xf0, 0x90, 0x90, 0x90, 0xf0]
+  for i in 0..5 { mem[i] = u8(font[i]) }
+  // ROM at 0x200: V0=0,V1=10; loop V0+=7, V1-=1 till 0;
+  // draw font 0 at (V2=4,V3=2); V4=123 BCD at 0x300;
+  // call sub (V5=42); halt jump-self
+  rom := [0x60, 0x00, 0x61, 0x0a, 0x70, 0x07, 0x71, 0xff,
+          0x31, 0x00, 0x12, 0x04, 0x62, 0x04, 0x63, 0x02,
+          0x64, 0x00, 0xf4, 0x29, 0xd2, 0x35, 0x64, 0x7b,
+          0xa3, 0x00, 0xf4, 0x33, 0x22, 0x20, 0x12, 0x1e,
+          0x65, 0x2a, 0x00, 0xee]
+  for i in 0..len(rom) { mem[512 + i] = u8(rom[i]) }
+  st[0] = 512
+  st[5] = 12345
+  for i in 0..1000 { step() }
+  print("chip8 v0="); print(v[0])
+  print(" v4="); print(v[4])
+  print(" v5="); print(v[5])
+  print(" bcd="); print(mem[768]); print(mem[769])
+  print(mem[770])
+  lit := 0
+  hash := 0
+  for i in 0..len(fb) {
+    lit += i64(fb[i])
+    hash = (hash * 31 + i64(fb[i]) + i) & 2147483647
+  }
+  print(" lit="); print(lit)
+  print(" hash="); print(hash)
+  print("\n")
+}

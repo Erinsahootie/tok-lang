@@ -3,12 +3,26 @@
 Tok uses semantic versioning, bumped by stage/round: **patch**
 (0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
 features, **major** (x.0.0) for breaking changes. The family
-version is **0.4.0** (tok-lang, tok-js, tok-native-ide,
+version is **0.4.1** (tok-lang, tok-js, tok-native-ide,
 tok-web-ide), recorded in each repo's `VERSION` file — the
 single source of truth packaging and `--version` output are
 checked against (`tests/run_version.py`). tok-tools (0.4.0)
 and tok-ui (0.3.0) carry their own stage numbers and are
 never downgraded to match the family.
+
+## 0.4.1 — 2026-12-23
+
+- `wasm-wasi` target in both compilers (byte-identical
+  modules): the `wasm` env runtime contract implemented
+  in-module over `wasi_snapshot_preview1`, so any WASI host
+  runs Tok programs (`_start`, argv, files under the first
+  preopen; float literals parsed in-module, not correctly
+  rounded). Reference host `tests/wasm_wasi_host.js`,
+  differential suite `tests/run_wasi.py` 26/0 (native vs
+  Node WASI, py/tok byte parity). New
+  `examples/chip8.tok`: a CHIP-8 emulator core in Tok,
+  identical output native / wasm / wasm-wasi. Plain `wasm`
+  output byte-unchanged.
 
 ## 0.4.0 — 2026-12-22
 

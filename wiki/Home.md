@@ -14,7 +14,7 @@ Apple Silicon. [v0.2.0 is released](https://github.com/Erinsahootie/tok-lang/rel
 The name is *tok*, as in token — the unit the language is designed
 to spend carefully.
 
-Current version: **0.4.0** — semantic versioning by stage/round
+Current version: **0.4.1** — semantic versioning by stage/round
 (patch = fixes, minor = feature stage, major = breaking), one
 version across the family in each repo's `VERSION` file;
 `tokc --version` reports it. History in `CHANGELOG.md`.

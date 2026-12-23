@@ -1,4 +1,4 @@
-tok (0.4.0-1) unstable; urgency=medium
+tok (0.4.1-1) unstable; urgency=medium
 
   * Family minor bump: hex bit-pattern literals, nested slices,
     slice equality, empty array literals, trailing commas,

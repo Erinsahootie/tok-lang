@@ -19,6 +19,10 @@ Targets (--target NAME, default riscv64):
     wasm           WebAssembly module (.wasm bytes, both
                    compilers byte-identical; env host contract
                    in docs/WASM.md)
+    wasm-wasi      WebAssembly WASI module (.wasm bytes;
+                   wasi_snapshot_preview1 imports, the env
+                   runtime contract via in-module wrappers;
+                   docs/WASM.md)
 
     tokc.py prog.tok                        -> prog.s (assembly)
     tokc.py prog.tok --target x86_64 --exe  -> prog.s + prog.elf
@@ -43,7 +47,7 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.4.0"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.4.1"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
@@ -1988,7 +1992,8 @@ class Arm64(Target):
     def label(s,l): s.e(f"{l}:")
 
 TARGETS=("riscv64","riscv64-linux","x86_64","x86_64-linux",
-         "x86_64-windows","x86_64-macos","arm64-macos","wasm")
+         "x86_64-windows","x86_64-macos","arm64-macos","wasm",
+         "wasm-wasi")
 def make_target(name):
     if name=="riscv64": return RiscV()
     if name=="riscv64-linux": return RiscV("linux")
@@ -1996,7 +2001,7 @@ def make_target(name):
     if name=="x86_64-windows": return X86("windows")
     if name=="x86_64-macos": return X86("macos")
     if name=="arm64-macos": return Arm64()
-    if name=="wasm": return WasmTarget()
+    if name in ("wasm","wasm-wasi"): return WasmTarget()
     raise Err(f"unknown target {name}")
 
 class Gen:
@@ -6399,6 +6404,22 @@ _WIMPORTS=[
     ("__tok_arg_len",["i64"],["i64"]),
     ("__tok_arg_copy",["i64","i64"],[]),
 ]
+# WASI imports for --target wasm-wasi, fixed order: the env
+# runtime contract above is implemented by in-module wrapper
+# functions on top of these (docs/WASM.md). path_open takes
+# (fd, dirflags, path, path_len, oflags, rights_base,
+# rights_inheriting, fdflags, opened_fd_ptr).
+_WASI_IMPORTS=[
+    ("fd_write",["i32","i32","i32","i32"],["i32"]),
+    ("proc_exit",["i32"],[]),
+    ("args_sizes_get",["i32","i32"],["i32"]),
+    ("args_get",["i32","i32"],["i32"]),
+    ("path_open",["i32","i32","i32","i32","i32","i64","i64",
+                  "i32","i32"],["i32"]),
+    ("fd_read",["i32","i32","i32","i32"],["i32"]),
+    ("fd_close",["i32"],["i32"]),
+    ("fd_seek",["i32","i64","i32","i32"],["i32"]),
+]
 _WMSGS=[b"trap: index out of bounds\n",
         b"trap: division by zero\n",
         b"trap: arena exhausted\n",
@@ -6414,7 +6435,8 @@ class WasmTarget(Target):
 
 class WasmGen:
     def __init__(s,fns,lib=False,arena_mib=64,closures=None,
-                 wrappers=None,fn_sig_order=None):
+                 wrappers=None,fn_sig_order=None,wasi=False):
+        s.wasi=wasi
         s.fn_sig_order=list(fn_sig_order or [])
         s.closures=closures or {}
         s.wrappers=wrappers or {}
@@ -6464,8 +6486,15 @@ class WasmGen:
         if f[4]=="f64": return (params,["f64"])
         return (params,["i64"])
     def _index_functions(s):
-        # imports: runtime set, then extern fns in decl order
-        s.imports=list(_WIMPORTS)
+        # imports: runtime set (env contract, or the WASI set
+        # the wrapper functions build on), then extern fns in
+        # decl order (always env.<name>)
+        if s.wasi:
+            s.imports=list(_WASI_IMPORTS)
+            s.import_modules=["wasi_snapshot_preview1"]*len(s.imports)
+        else:
+            s.imports=list(_WIMPORTS)
+            s.import_modules=["env"]*len(s.imports)
         s.extern_index={}
         runtime_names={n for n,_,_ in _WIMPORTS}
         for f in s.fn_list:
@@ -6479,6 +6508,7 @@ class WasmGen:
                 elif f[4]=="f64": res=["f64"]
                 else: res=["i64"]
                 s.imports.append((f[2],params,res))
+                s.import_modules.append("env")
         if s.arena_mib>1024:
             raise Err("--arena-mib over 1024 does not fit wasm32 "
                       "linear memory")
@@ -6518,6 +6548,18 @@ class WasmGen:
                        ("__readfile",(["i64","i64"],["i64","i64"]))):
             s.helper_index[nm]=len(s.imports)+len(s.defined)
             s.defined.append(("helper",None,nm,sig))
+        # wasm-wasi: wrappers implementing the env runtime
+        # contract (in _WIMPORTS order) over the WASI imports,
+        # then the lazy argv fetch they share
+        s.rt_index=[]
+        s.ensure_index=None
+        if s.wasi:
+            for nm,pp,rr in _WIMPORTS:
+                s.rt_index.append(len(s.imports)+len(s.defined))
+                s.defined.append(("wasi",None,nm,(pp,rr)))
+            s.ensure_index=len(s.imports)+len(s.defined)
+            s.defined.append(("wasi",None,"__wasi_ensure_args",
+                              ([],[])))
         # fn values: code word is a table index (the wasm
         # function index); call_indirect needs the indirect
         # signature (sret?, env, args...) in the type section
@@ -6678,16 +6720,22 @@ class WasmGen:
         type_sec=_wvec([b"\x60"+_wvec([bytes([_WVT[t]]) for t in p])
                         +_wvec([bytes([_WVT[t]]) for t in r])
                         for p,r in sigs])
-        import_sec=_wvec([_wname("env")+_wname(nm)+b"\x00"
+        import_sec=_wvec([_wname(mod)+_wname(nm)+b"\x00"
                           +_uleb(ti)
-                          for (nm,_,_),ti in zip(s.imports,
-                                                 import_types)])
+                          for mod,(nm,_,_),ti in zip(
+                              s.import_modules,s.imports,
+                              import_types)])
         func_sec=_wvec([_uleb(ti) for ti in defined_types])
         init_pages=(s.arena_base+65536+65535)//65536
         max_pages=(s.arena_end+65535)//65536
         mem_sec=_wvec([b"\x01"+_uleb(init_pages)+_uleb(max_pages)])
+        # globals: shadow sp, arena ptr, tok_init done flag;
+        # wasm-wasi adds argv_ptr, argc (both 0 until the
+        # first nargs/arg call fetches them)
+        glob_vals=(s.stack_base,s.arena_base,0) \
+            +((0,0) if s.wasi else ())
         glob_sec=_wvec([bytes([0x7f,0x01])+b"\x41"+_sleb(v)+b"\x0b"
-                        for v in (s.stack_base,s.arena_base,0)])
+                        for v in glob_vals])
         exports=[_wname("memory")+b"\x02"+_uleb(0),
                  _wname("tok_init")+b"\x00"+_uleb(s.tok_init_index)]
         for f in s.fn_list:
@@ -6760,6 +6808,10 @@ class WasmGen:
     def get_global(s,i): s.e(0x23); s.eu(i)
     def set_global(s,i): s.e(0x24); s.eu(i)
     def call_idx(s,i): s.e(0x10); s.eu(i)
+    def call_rt(s,i):
+        # env runtime contract entry i (_WIMPORTS order): the
+        # import itself, or its WASI wrapper on wasm-wasi
+        s.call_idx(s.rt_index[i] if s.wasi else i)
     def drop(s): s.e(0x1a)
     def wrap_i32(s): s.e(0xa7)          # i32.wrap_i64
     def extend_u(s): s.e(0xad)          # i64.extend_i32_u
@@ -7620,17 +7672,17 @@ class WasmGen:
             ty=s.type_of(args[0])
             if ty=="[]u8":
                 s.expr(args[0]); s.const_i64(err)
-                s.call_idx(0)                  # __tok_write
+                s.call_rt(0)                  # __tok_write
             elif ty=="bool":
                 v=s.scratch_i()
                 s.expr(args[0]); s.set_local(v)
                 s.get_local(v); s.wrap_i32()
                 s.e(0x04,0x40); s.depth+=1
                 s.push_str(b"true"); s.const_i64(err)
-                s.call_idx(0)
+                s.call_rt(0)
                 s.e(0x05)
                 s.push_str(b"false"); s.const_i64(err)
-                s.call_idx(0)
+                s.call_rt(0)
                 s.e(0x0b); s.depth-=1
                 s.release_i()
             elif ty=="f64":
@@ -7643,7 +7695,7 @@ class WasmGen:
                 s.call_idx(s.helper_index["__print_i64"])
             return
         if name=="exit":
-            s.expr(args[0],"i64"); s.call_idx(1)
+            s.expr(args[0],"i64"); s.call_rt(1)
             s.e(0x00)
             return
         if name=="arena_mark":
@@ -7652,18 +7704,18 @@ class WasmGen:
             s.expr(args[0],"i64")
             s.call_idx(s.helper_index["__arena_reset"]); return
         if name=="nargs":
-            s.call_idx(6); return
+            s.call_rt(6); return
         if name=="arg":
             n=s.scratch_i(); ln=s.scratch_i(); dst=s.scratch_i()
             s.expr(args[0],"i64"); s.set_local(n)
-            s.get_local(n); s.call_idx(7); s.set_local(ln)
+            s.get_local(n); s.call_rt(7); s.set_local(ln)
             s.const_i64(0); s.set_local(dst)
             s.get_local(ln); s.const_i64(0); s.e(0x55)
             s.e(0x04,0x40); s.depth+=1
             s.get_local(ln)
             s.call_idx(s.helper_index["__alloc"])
             s.set_local(dst)
-            s.get_local(n); s.get_local(dst); s.call_idx(8)
+            s.get_local(n); s.get_local(dst); s.call_rt(8)
             s.e(0x05)
             s.const_i64(0); s.set_local(ln)
             s.e(0x0b); s.depth-=1
@@ -7698,11 +7750,11 @@ class WasmGen:
             return
         if name=="writefile":
             s.expr(args[0]); s.expr(args[1])
-            s.call_idx(5); s.wrap_ty("bool")
+            s.call_rt(5); s.wrap_ty("bool")
             return
         if name=="trywritefile":
             s.expr(args[0]); s.expr(args[1])
-            s.call_idx(5)
+            s.call_rt(5)
             res=s.scratch_i(); s.set_local(res)
             off=s.shadow_alloc(16); s.zero_temp(off,16)
             s.get_local(res); s.e(0x50)
@@ -7757,6 +7809,7 @@ class WasmGen:
             elif kind=="mainwrap": bodies.append(s._gen_mainwrap())
             elif kind=="start": bodies.append(s._gen_start())
             elif kind=="tok_init": bodies.append(s._gen_tok_init())
+            elif kind=="wasi": bodies.append(s._gen_wasi(nm))
             else: bodies.append(s._gen_helper(nm))
         return bodies
     def _gen_init(s):
@@ -7824,7 +7877,7 @@ class WasmGen:
         s.call_idx(s.tok_init_index); s.drop()
         s.call_idx(s.fn_index["main"])
         if s.fns["main"][4]=="void": s.const_i64(0)
-        s.call_idx(1); s.e(0x00)
+        s.call_rt(1); s.e(0x00)
         return ([],bytes(s.body))
     def _gen_tok_init(s):
         s._manual(s.tok_init_index,0)
@@ -7836,7 +7889,7 @@ class WasmGen:
         for i,text in enumerate(s.float_texts):
             s.const_i32(s.float_base+i*8)
             s.push_str(text)
-            s.call_idx(2)                      # __tok_f64_parse
+            s.call_rt(2)                      # __tok_f64_parse
             s.e(0x39); s.memarg(3,0)           # f64.store
         s.call_idx(len(s.imports))             # __init_globals
         s.const_i64(0)
@@ -7884,7 +7937,7 @@ class WasmGen:
                 s.set_local(2); s.set_local(1)
                 s.e(0x0b); s.depth-=1
             s.get_local(1); s.get_local(2); s.const_i64(0)
-            s.call_idx(0); s.e(0x00)
+            s.call_rt(0); s.e(0x00)
             return (["i64","i64"],bytes(s.body))
         if nm=="__print_i64":
             s._manual(idx,2)
@@ -7937,7 +7990,7 @@ class WasmGen:
             s.get_local(2); s.const_i64(32); s.e(0x7c)
             s.get_local(3); s.e(0x7d)
             s.get_local(1)
-            s.call_idx(0)
+            s.call_rt(0)
             s.get_local(2); s.wrap_i32(); s.set_global(0)
             return (["i64","i64","i64","i64"],bytes(s.body))
         if nm=="__arena_mark":
@@ -7957,7 +8010,7 @@ class WasmGen:
             return (["i64"],bytes(s.body))
         # __readfile
         s._manual(idx,2)
-        s.get_local(0); s.get_local(1); s.call_idx(3)
+        s.get_local(0); s.get_local(1); s.call_rt(3)
         s.set_local(2)
         s.get_local(2); s.const_i64(0); s.e(0x57)
         s.e(0x04,0x40); s.depth+=1
@@ -7966,7 +8019,7 @@ class WasmGen:
         s.get_local(2)
         s.call_idx(s.helper_index["__alloc"]); s.set_local(3)
         s.get_local(0); s.get_local(1)
-        s.get_local(3); s.get_local(2); s.call_idx(4)
+        s.get_local(3); s.get_local(2); s.call_rt(4)
         s.set_local(4)
         s.get_local(4); s.const_i64(0); s.e(0x57)
         s.e(0x04,0x40); s.depth+=1
@@ -7974,6 +8027,298 @@ class WasmGen:
         s.e(0x0b); s.depth-=1
         s.get_local(3); s.get_local(4)
         return (["i64","i64","i64"],bytes(s.body))
+    def _gen_wasi(s,nm):
+        # wasm-wasi wrappers: the env runtime contract
+        # (_WIMPORTS order) implemented over the
+        # wasi_snapshot_preview1 imports (indices 0..7), plus
+        # __wasi_ensure_args. Scratch in the reserved low page:
+        # iovec at 64, nwritten/nread at 72, args sizes at
+        # 80/84, opened fd at 88, fd_seek result at 96.
+        # Globals 3/4 are argv_ptr/argc (0 until fetched).
+        if nm=="__wasi_ensure_args":
+            idx,nparams=s.ensure_index,0
+        else:
+            k=[n for n,_,_ in _WIMPORTS].index(nm)
+            idx,nparams=s.rt_index[k],len(_WIMPORTS[k][1])
+        s._manual(idx,nparams)
+        def block():
+            s.e(0x02,0x40); s.depth+=1; return s.depth
+        def loop():
+            s.e(0x03,0x40); s.depth+=1; return s.depth
+        def iff():
+            s.e(0x04,0x40); s.depth+=1; return s.depth
+        def end():
+            s.e(0x0b); s.depth-=1
+        def br(d):
+            s.e(0x0c); s.eu(s.depth-d)
+        def br_if(d):
+            s.e(0x0d); s.eu(s.depth-d)
+        def load32(addr):
+            s.const_i32(addr); s.e(0x28); s.memarg(2,0)
+        def fconst(v):
+            if s.emit_on:
+                s.body+=b"\x44"+struct.pack("<d",v)
+        def set_iovec(emit_ptr,emit_len):
+            s.const_i32(64); emit_ptr(); s.wrap_i32()
+            s.e(0x36); s.memarg(2,0)           # i32.store
+            s.const_i32(68); emit_len(); s.wrap_i32()
+            s.e(0x36); s.memarg(2,0)
+        def path_open(oflags,rights):
+            # preopen fd 3 is the only directory; params 0/1
+            # are the path ptr/len in every file wrapper
+            s.const_i32(3); s.const_i32(0)
+            s.get_local(0); s.wrap_i32()
+            s.get_local(1); s.wrap_i32()
+            s.const_i32(oflags)
+            s.const_i64(rights); s.const_i64(rights)
+            s.const_i32(0); s.const_i32(88)
+            s.call_idx(4)                      # path_open
+        def close_fd(fd_local):
+            s.get_local(fd_local); s.call_idx(6); s.drop()
+        if nm=="__tok_write":
+            # fd = err ? 2 : 1 (local 3); loop over partial
+            # writes, stop on errno or a zero write
+            s.const_i32(2); s.const_i32(1)
+            s.get_local(2); s.const_i64(0); s.e(0x52)
+            s.e(0x1b); s.set_local(3)          # select
+            brk=block(); top=loop()
+            s.get_local(1); s.e(0x50); br_if(brk)
+            set_iovec(lambda: s.get_local(0),
+                      lambda: s.get_local(1))
+            s.get_local(3); s.const_i32(64); s.const_i32(1)
+            s.const_i32(72); s.call_idx(0)     # fd_write
+            br_if(brk)                         # errno
+            load32(72); s.e(0x45); br_if(brk)  # n == 0
+            s.get_local(0); load32(72); s.extend_u()
+            s.e(0x7c); s.set_local(0)
+            s.get_local(1); load32(72); s.extend_u()
+            s.e(0x7d); s.set_local(1)
+            br(top); end(); end()
+            return (["i32"],bytes(s.body))
+        if nm=="__tok_exit":
+            s.get_local(0); s.wrap_i32(); s.call_idx(1)
+            s.e(0x00)                          # unreachable
+            return ([],bytes(s.body))
+        if nm=="__tok_f64_parse":
+            # in-module decimal parse (not correctly rounded):
+            # sign, digits, '.', exponent; '_' skipped.
+            # locals: 2 i, 3 frac_digits, 4 exp, 5 exp_sign,
+            # 6 val f64, 7 sign f64, 8 c i32
+            s.const_i64(1); s.set_local(5)
+            fconst(1.0); s.set_local(7)
+            def has():
+                s.get_local(2); s.get_local(1); s.e(0x54)
+            def load_c():
+                s.get_local(0); s.get_local(2); s.e(0x7c)
+                s.wrap_i32(); s.e(0x2d); s.memarg(0,0)
+                s.set_local(8)                 # i32.load8_u
+            def c_is(ch):
+                s.get_local(8); s.const_i32(ch); s.e(0x46)
+            def bump():
+                s.get_local(2); s.const_i64(1); s.e(0x7c)
+                s.set_local(2)
+            def sign_phase(is_exp):
+                has(); iff()
+                load_c()
+                c_is(45); iff()                # '-'
+                if is_exp:
+                    s.const_i64(-1); s.set_local(5)
+                else:
+                    fconst(-1.0); s.set_local(7)
+                end()
+                c_is(43); c_is(45); s.e(0x72); iff()
+                bump(); end()
+                end()
+            def digit_loop(frac,is_exp):
+                brk=block(); top=loop()
+                has(); s.e(0x45); br_if(brk)
+                load_c()
+                c_is(95); iff()                # '_'
+                bump(); br(top); end()
+                s.get_local(8); s.const_i32(48); s.e(0x48)
+                s.get_local(8); s.const_i32(57); s.e(0x4a)
+                s.e(0x72); br_if(brk)          # not a digit
+                if is_exp:
+                    # cap the exponent: past ~400 the scale
+                    # clamp below decides inf/zero anyway
+                    s.get_local(4); s.const_i64(10000)
+                    s.e(0x53); iff()
+                    s.get_local(4); s.const_i64(10); s.e(0x7e)
+                    s.get_local(8); s.const_i32(48); s.e(0x6b)
+                    s.e(0xac); s.e(0x7c); s.set_local(4)
+                    end()
+                else:
+                    s.get_local(6); fconst(10.0); s.e(0xa2)
+                    s.get_local(8); s.const_i32(48); s.e(0x6b)
+                    s.e(0xb7); s.e(0xa0); s.set_local(6)
+                    if frac:
+                        s.get_local(3); s.const_i64(1)
+                        s.e(0x7c); s.set_local(3)
+                bump(); br(top); end(); end()
+            sign_phase(False)
+            digit_loop(False,False)
+            has(); iff()
+            load_c(); c_is(46); iff()          # '.'
+            bump(); digit_loop(True,False)
+            end(); end()
+            has(); iff()
+            load_c(); c_is(101); c_is(69); s.e(0x72)
+            iff()                              # 'e' / 'E'
+            bump(); sign_phase(True); digit_loop(False,True)
+            end(); end()
+            # scale = exp_sign*exp - frac_digits, clamped to
+            # +-400 (val is 0 or >= 1 here, so past that the
+            # result is already inf or zero)
+            s.get_local(5); s.get_local(4); s.e(0x7e)
+            s.get_local(3); s.e(0x7d); s.set_local(4)
+            s.get_local(4); s.const_i64(400); s.e(0x55); iff()
+            s.const_i64(400); s.set_local(4); end()
+            s.get_local(4); s.const_i64(-400); s.e(0x53); iff()
+            s.const_i64(-400); s.set_local(4); end()
+            brk=block(); top=loop()
+            s.get_local(4); s.const_i64(0); s.e(0x57)
+            br_if(brk)
+            s.get_local(6); fconst(10.0); s.e(0xa2)
+            s.set_local(6)
+            s.get_local(4); s.const_i64(1); s.e(0x7d)
+            s.set_local(4); br(top); end(); end()
+            brk=block(); top=loop()
+            s.get_local(4); s.const_i64(0); s.e(0x59)
+            br_if(brk)
+            s.get_local(6); fconst(10.0); s.e(0xa3)
+            s.set_local(6)
+            s.get_local(4); s.const_i64(1); s.e(0x7c)
+            s.set_local(4); br(top); end(); end()
+            s.get_local(7); s.get_local(6); s.e(0xa2)
+            return (["i64","i64","i64","i64","f64","f64","i32"],
+                    bytes(s.body))
+        if nm=="__tok_file_size":
+            # locals: 2 fd, 3 errno; rights FD_READ|FD_SEEK=6
+            path_open(0,6); iff()
+            s.const_i64(-1); s.e(0x0f); end()
+            load32(88); s.set_local(2)
+            s.get_local(2); s.const_i64(0); s.const_i32(2)
+            s.const_i32(96); s.call_idx(7)     # fd_seek END
+            s.set_local(3)
+            close_fd(2)
+            s.get_local(3)
+            s.const_i32(96); s.e(0x29); s.memarg(3,0)
+            s.e(0x50); s.e(0x72); iff()        # errno/size 0
+            s.const_i64(-1); s.e(0x0f); end()
+            s.const_i32(96); s.e(0x29); s.memarg(3,0)
+            return (["i32","i32"],bytes(s.body))
+        if nm=="__tok_read_file":
+            # locals: 4 total, 5 fd, 6 errno; rights FD_READ=2
+            path_open(0,2); iff()
+            s.const_i64(-1); s.e(0x0f); end()
+            load32(88); s.set_local(5)
+            brk=block(); top=loop()
+            s.get_local(4); s.get_local(3); s.e(0x59)
+            br_if(brk)                         # total >= cap
+            set_iovec(lambda: (s.get_local(2),
+                               s.get_local(4), s.e(0x7c)),
+                      lambda: (s.get_local(3),
+                               s.get_local(4), s.e(0x7d)))
+            s.get_local(5); s.const_i32(64); s.const_i32(1)
+            s.const_i32(72); s.call_idx(5)     # fd_read
+            s.set_local(6)
+            s.get_local(6); iff()
+            close_fd(5); s.const_i64(-1); s.e(0x0f); end()
+            load32(72); s.e(0x45); br_if(brk)  # EOF
+            s.get_local(4); load32(72); s.extend_u()
+            s.e(0x7c); s.set_local(4)
+            br(top); end(); end()
+            close_fd(5); s.get_local(4)
+            return (["i64","i32","i32"],bytes(s.body))
+        if nm=="__tok_write_file":
+            # locals: 4 total, 5 fd; oflags CREAT|TRUNC=9,
+            # rights FD_WRITE=64; 1 iff every byte landed
+            path_open(9,64); iff()
+            s.const_i64(0); s.e(0x0f); end()
+            load32(88); s.set_local(5)
+            brk=block(); top=loop()
+            s.get_local(4); s.get_local(3); s.e(0x59)
+            br_if(brk)                         # all written
+            set_iovec(lambda: (s.get_local(2),
+                               s.get_local(4), s.e(0x7c)),
+                      lambda: (s.get_local(3),
+                               s.get_local(4), s.e(0x7d)))
+            s.get_local(5); s.const_i32(64); s.const_i32(1)
+            s.const_i32(72); s.call_idx(0)     # fd_write
+            iff()
+            close_fd(5); s.const_i64(0); s.e(0x0f); end()
+            load32(72); s.e(0x45); iff()       # zero write
+            close_fd(5); s.const_i64(0); s.e(0x0f); end()
+            s.get_local(4); load32(72); s.extend_u()
+            s.e(0x7c); s.set_local(4)
+            br(top); end(); end()
+            close_fd(5); s.const_i64(1)
+            return (["i64","i32"],bytes(s.body))
+        if nm=="__tok_nargs":
+            s.call_idx(s.ensure_index)
+            s.get_global(4); s.extend_u()
+            return ([],bytes(s.body))
+        if nm in ("__tok_arg_len","__tok_arg_copy"):
+            # locals: ptr (i32), i (i64); out-of-range is
+            # len 0 / a no-op, matching the env contract
+            ptr=1 if nm=="__tok_arg_len" else 2
+            s.call_idx(s.ensure_index)
+            s.get_local(0); s.const_i64(0); s.e(0x53)
+            s.get_local(0); s.get_global(4); s.extend_u()
+            s.e(0x59); s.e(0x72); iff()
+            if nm=="__tok_arg_len": s.const_i64(0)
+            s.e(0x0f); end()
+            s.get_global(3)
+            s.get_local(0); s.wrap_i32(); s.const_i32(4)
+            s.e(0x6c); s.e(0x6a)
+            s.e(0x28); s.memarg(2,0); s.set_local(ptr)
+            brk=block(); top=loop()
+            s.get_local(ptr); s.get_local(ptr+1); s.wrap_i32()
+            s.e(0x6a); s.e(0x2d); s.memarg(0,0)
+            s.e(0x45); br_if(brk)              # NUL
+            if nm=="__tok_arg_copy":
+                s.get_local(1); s.get_local(3); s.e(0x7c)
+                s.wrap_i32()
+                s.get_local(ptr); s.get_local(3); s.wrap_i32()
+                s.e(0x6a); s.e(0x2d); s.memarg(0,0)
+                s.extend_u(); s.e(0x3c); s.memarg(0,0)
+            s.get_local(ptr+1); s.const_i64(1); s.e(0x7c)
+            s.set_local(ptr+1)
+            br(top); end(); end()
+            if nm=="__tok_arg_len": s.get_local(2)
+            return (["i32","i64"],bytes(s.body))
+        # __wasi_ensure_args: fetch argv once into one arena
+        # block ((argc+1) pointers, then the NUL-terminated
+        # strings). On any errno argc is 0 and argv_ptr is
+        # still set, so this never re-enters.
+        # locals: 0 argc, 1 bufsize/errno, 2 block
+        s.get_global(3); iff(); s.e(0x0f); end()
+        s.const_i32(80); s.const_i32(84); s.call_idx(2)
+        iff()                                  # args_sizes_get
+        s.const_i32(0); s.set_global(4)
+        s.const_i32(64); s.set_global(3)
+        s.e(0x0f); end()
+        load32(80); s.set_local(0)
+        load32(84); s.set_local(1)
+        s.get_local(0); s.const_i32(1); s.e(0x6a)
+        s.const_i32(4); s.e(0x6c); s.get_local(1); s.e(0x6a)
+        s.extend_u()
+        s.call_idx(s.helper_index["__alloc"]); s.set_local(2)
+        s.get_local(2); s.wrap_i32()
+        s.get_local(2)
+        s.get_local(0); s.const_i32(1); s.e(0x6a)
+        s.const_i32(4); s.e(0x6c); s.extend_u(); s.e(0x7c)
+        s.wrap_i32()
+        s.call_idx(3)                          # args_get
+        s.set_local(1)
+        s.get_local(2); s.wrap_i32(); s.set_global(3)
+        s.get_local(1); iff()
+        s.const_i32(0); s.set_global(4)
+        s.e(0x05)                              # else
+        s.get_local(0); s.set_global(4)
+        end()
+        return (["i32","i32","i64"],bytes(s.body))
+
 
 
 # ---------------------------------------------------------------- driver
@@ -8100,14 +8445,23 @@ def _inject_libm(fns,target_name,lib):
             for y in x: scan(y)
     for f in fns: scan(f)
     for name,line in used.items():
-        if not lib and target_name in ("riscv64","wasm"):
+        if not lib and target_name in ("riscv64","wasm",
+                                       "wasm-wasi"):
+            if target_name=="riscv64":
+                raise Err(f"{name} is a libm builtin and target "
+                          f"{target_name} has no libm (no libc); "
+                          f"use a stage-1 builtin (sqrt/fabs/"
+                          f"floor/ceil/round/trunc/fmin/fmax), "
+                          f"declare `extern fn {name}` and "
+                          f"provide it yourself, or build --lib "
+                          f"for a host that links libm",line)
             raise Err(f"{name} is a libm builtin and target "
-                      f"{target_name} has no libm (no libc); use a "
-                      f"stage-1 builtin (sqrt/fabs/floor/ceil/"
-                      f"round/trunc/fmin/fmax), declare "
-                      f"`extern fn {name}` and provide it "
-                      f"yourself, or build --lib for a host that "
-                      f"links libm",line)
+                      f"wasm/wasm-wasi has no libm (no libc); use "
+                      f"a stage-1 builtin (sqrt/fabs/floor/ceil/"
+                      f"round/trunc/fmin/fmax), declare the "
+                      f"extern fn yourself and provide it, or "
+                      f"build --lib for a host that links libm",
+                      line)
         params=[("x","f64")] if LIBM[name]==1 else \
                [("x","f64"),("y","f64")]
         fns.append(("fn",line,name,params,"f64",False,None,False))
@@ -8207,13 +8561,14 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
         if n>limit:
             raise Err(f"{f[2]} needs {n} argument registers; "
                       f"{target_name} subset allows {limit}",f[1])
-    if target_name=="wasm":
+    if target_name in ("wasm","wasm-wasi"):
         # wasm: no optimiser in either compiler (host optimises);
         # returns .wasm bytes, not assembly text
         return WasmGen(fns,lib=lib,arena_mib=arena_mib,
                        closures=checker.closures,
                        wrappers=checker.wrappers,
-                       fn_sig_order=checker.fn_sig_order).generate()
+                       fn_sig_order=checker.fn_sig_order,
+                       wasi=target_name=="wasm-wasi").generate()
     if opt:
         fns=optimise(fns,checker.closures,checker.wrappers,
                      checker.indirect_ids)
@@ -8406,8 +8761,8 @@ def main(argv):
         print("tokc: --lib and --exe are mutually exclusive "
               "(--lib emits assembly for a host to link)",
               file=sys.stderr); return 2
-    if target=="wasm" and (exe or libs):
-        print("tokc: --target wasm emits a .wasm module; "
+    if target in ("wasm","wasm-wasi") and (exe or libs):
+        print(f"tokc: --target {target} emits a .wasm module; "
               "--exe/--link do not apply (docs/WASM.md)",
               file=sys.stderr); return 2
     if target not in TARGETS:
@@ -8443,7 +8798,7 @@ def main(argv):
     for ext in (".elf",".exe",".s",".wasm"):
         if base.endswith(ext):
             base=base[:-len(ext)]; break
-    if target=="wasm":
+    if target in ("wasm","wasm-wasi"):
         wasm_path=base+".wasm"
         try:
             open(wasm_path,"wb").write(asm)
