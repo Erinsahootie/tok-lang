@@ -1,7 +1,7 @@
 # Maintainer: Erin (Erinsahootie) <Erinsahootie@users.noreply.github.com>
 pkgname=tok
 # Keep in sync with ../../VERSION (tests/run_version.py checks).
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Tok - compiler, AI tools, MCP server and IDEs (language designed for AI authors)"
 arch=('x86_64')

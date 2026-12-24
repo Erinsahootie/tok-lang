@@ -13557,7 +13557,7 @@ fn main() !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if lit_eq(a, "--version") { print("tokc 0.4.1\n"); exit(0) }
+    if lit_eq(a, "--version") { print("tokc 0.4.2\n"); exit(0) }
     else if lit_eq(a, "--help") || lit_eq(a, "-h") {
       usage_text(false)
       exit(0)

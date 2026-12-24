@@ -22,7 +22,7 @@ GitHub wiki).
 
 ## Where Tok sits now
 
-Family version **0.4.1** (semantic versioning bumped by
+Family version **0.4.2** (semantic versioning bumped by
 stage: patch = small bugfixes, minor = bigger features,
 major = breaking). Since the v0.2.0 packaged release, `main`
 has gained the `riscv64-linux` and `wasm` targets, math
@@ -135,7 +135,7 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.4.1** (see `VERSION` and `CHANGELOG.md`).
+Current version: **0.4.2** (see `VERSION` and `CHANGELOG.md`).
 Tok uses semantic versioning bumped by stage/round: patch for
 small bugfixes, minor for bigger features, major for breaking;
 the whole family shares one version. `tokc --version` (and
@@ -430,3 +430,7 @@ Intel runner and verified but not executed (variadic
   — native IDE written in Tok itself, reaching Xlib through
   `extern fn`; compiles with `tokc.py` and with the self-hosted
   compiler.
+
+## Licence
+
+GPL-3.0-or-later (see LICENSE). Dependencies keep their own licences.
