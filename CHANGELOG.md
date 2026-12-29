@@ -10,6 +10,15 @@ checked against (`tests/run_version.py`). tok-tools (0.4.0)
 and tok-ui (0.3.0) carry their own stage numbers and are
 never downgraded to match the family.
 
+## Unreleased
+
+- Promises phase 0 (Erin 2026-12-29, Rattle-style math proofing):
+  scope `docs/PROOF.md`, standalone checker `proof/tokprove.py`
+  (pure i64, linear arithmetic, exact Fourier–Motzkin, overflow
+  obligations, counterexamples), ledger example, tests
+  `tests/run_proof.py` 10/10. Not in either compiler yet; phase 1
+  is both-compilers `--prove` per AGENTS.md.
+
 ## 0.4.2 — 2026-12-23
 
 - Licence changed to GPL-3.0-or-later (Erin: keeping stuff open over maximum adoption). See LICENSE.

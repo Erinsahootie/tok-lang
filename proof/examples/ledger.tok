@@ -1,0 +1,37 @@
+// Ledger promises: the Rattle demo, in Tok.
+// Supply conservation + no negative balances, proved before running.
+
+fn transfer_from(bal:i64, amt:i64) -> i64
+  promise amt >= 0 && amt <= bal && bal <= 1000000000
+  ensures ret == bal - amt && ret >= 0
+{
+  ret bal - amt
+}
+
+fn transfer_to(bal:i64, amt:i64) -> i64
+  promise amt >= 0 && bal >= 0 && bal + amt <= 1000000000
+  ensures ret == bal + amt && ret >= bal
+{
+  ret bal + amt
+}
+
+// Total supply is conserved across a transfer between two accounts.
+fn supply_after(a:i64, b:i64, amt:i64) -> i64
+  promise amt >= 0 && amt <= a && a <= 1000000000 && b >= 0 && b + amt <= 1000000000
+  ensures ret == a + b
+{
+  na := a - amt
+  nb := b + amt
+  ret na + nb
+}
+
+// Clamp can never exceed the cap, whatever comes in.
+fn clamp(x:i64, cap:i64) -> i64
+  promise cap >= 0 && cap <= 1000000
+  ensures ret <= cap && ret >= 0
+{
+  if x < 0 { ret 0 }
+  if x > cap { ret cap }
+  ret x
+}
+
