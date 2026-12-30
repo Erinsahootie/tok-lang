@@ -21,7 +21,7 @@
 #   both (rpm>=4.11).
 Name:           tok
 # Keep in sync with VERSION (tests/run_version.py checks).
-Version:        0.7.0
+Version:        0.8.0
 Release:        1%{?dist}
 Summary:        Tok - compiler, AI tools, MCP server and IDEs
 License:        MIT

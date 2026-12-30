@@ -3,12 +3,55 @@
 Tok uses semantic versioning, bumped by stage/round: **patch**
 (0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
 features, **major** (x.0.0) for breaking changes. The family
-version is **0.7.0** (tok-lang, tok-tools, tok-native-ide,
+version is **0.8.0** (tok-lang, tok-tools, tok-native-ide,
 tok-web-ide), recorded in each repo's `VERSION` file — the
 single source of truth packaging and `--version` output are
 checked against (`tests/run_version.py`). tok-js (0.8.0) and
 tok-ui carry their own stage numbers and are never downgraded
 to match the family.
+
+## 0.8.0 — 2026-12-30
+
+- Promises phase 4 (Erin 2026-12-30, "do whatever else
+  finishes it" — the finishing phase): termination
+  (`decreases <expr>` fn clause and `invariant F decreases E`
+  on for-cond loops; total correctness with a measure,
+  partial correctness without, as before),
+  `break`/`continue`/`ret` inside proved loops, nested i64
+  proved-fn calls inside expressions (non-mutating,
+  single-arm ensures; struct/`!T`/slice/mutating/disjunctive
+  callees bind first), nonlinear multiplication `x * y` as a
+  product atom with sound linear facts when each factor's
+  sign or constant bounds are provable (truly unbounded
+  rejected honestly; not SMT-grade), division/modulo and
+  element reads inside clauses (guard first:
+  `b != 0 && a / b >= 0`), stronger variable-divisor facts
+  (`|q| <= |a|`, `|r| < |b|` via sign cases), counterexamples
+  extended to division and local array-literal mutation fns,
+  `[]i64` literals tracked in proved bodies, and raised
+  prover pool caps in `tokc.tok` — in **both compilers**
+  under `--prove`, always shape-validated without it. Zero
+  runtime cost: proved assembly identical modulo source
+  comments. Bootstrap fixpoint byte-identical; prove parity
+  cases in `tests/run_selfhost.py` (118/118 both-compiler
+  checks), compiler cases in `tests/run_proof.py` (59/59).
+  Standalone `proof/tokprove.py` brought to parity for its
+  pure-i64 subset (decreases/nonlinear/clause division;
+  `--strip` removes `decreases`); it still has no
+  calls/loops/slices/structs/`!T` — use `tokc --prove`
+  beyond the subset. Remaining honest bounds: `!io` and f64
+  promises, SMT-grade nonlinear, key management/governance
+  (docs/PROOF.md).
+- Fixed a phase-3 prover unsoundness: the variable-divisor
+  remainder bound for dividend <= 0 and divisor < 0 had the
+  wrong sign, so `ensures ret > 0` for `a % b` with
+  `a == -7 && b == -2` was wrongly proved in both compilers
+  and `proof/tokprove.py`. Fixed in all three;
+  regression-tested (`ret <= 0 && ret >= -1` proved,
+  `ret > 0` rejected with counterexample).
+- Family version 0.7.0 -> 0.8.0 sweep: VERSION files,
+  embedded `--version` strings, packaging, README, wiki,
+  llms.txt (tok-tools cache-key strings left as format keys).
 
 ## 0.7.0 — 2026-12-30
 

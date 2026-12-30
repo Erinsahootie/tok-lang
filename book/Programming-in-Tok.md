@@ -67,7 +67,7 @@ plus a 28-tool MCP server, for working on any codebase);
 HTML+CSS, a native scene, and a draw list every host paints the
 same way); and **promises**, math proofing for security — code
 states a promise, a computer proves it before the code runs,
-compile-time only, zero runtime cost (phases 1-3 landed in
+compile-time only, zero runtime cost (phases 1-4 landed in
 both compilers: `--prove` proves before codegen; Chapter 18).
 
 Most programming languages were designed for human authors typing at
@@ -2319,10 +2319,10 @@ nothing is silently absent. This chapter is that list, so you never
 waste an afternoon looking for a feature that does not exist yet.
 Anything described here is **[spec]** — designed, not implemented —
 and code fragments showing it will not compile today, except
-bullets marked landed/implemented (promises phases 1-3 below
+bullets marked landed/implemented (promises phases 1-4 below
 are one: they compile and prove today).
 
-- **Promises — math proofing for security (phases 1-3 landed).**
+- **Promises — math proofing for security (phases 1-4 landed).**
   A function states what the caller must guarantee (`promise`)
   and what it guarantees back (`ensures`, `ret` = the result);
   a struct states what always holds of it (`invariant` after
@@ -2370,22 +2370,30 @@ are one: they compile and prove today).
   assumed on entry and proved on exit — even for a fn with no
   clauses, so a minting fn returning a broken ledger does not
   compile; loop invariants are proved by
-  initiation/preservation/exit (a `for cond` loop is partial
-  correctness only — termination is not proved; no
-  `ret`/`break`/`continue` inside a proved loop, and a loop
+  initiation/preservation/exit (a `for cond` loop without a
+  `decreases` measure is partial correctness only, and a loop
   without an invariant in a proved fn is rejected). Without
   `--prove` no proof runs. Try `python3 tokc.py
   proof/examples/ledger.tok --prove` — supply conservation, no
   negative balances, all proved; a false minting promise is
-  caught with a counterexample. Phase 3 has landed too:
-  proved functions may call other proved functions (the
-  callee's `promise` is checked at the call site, its
-  `ensures` assumed; recursion is partial correctness —
-  termination is not proved), mutate and read slice elements
-  (`xs[i] += 1` with bounds proved and `sum` updated), divide
-  (nonzero divisor proved, so no divide-by-zero trap), and
-  return `!T` error values (`ok(ret)`/`err(ret)` in clauses).
-  Full design: `docs/PROOF.md`. A proof proves the
+  caught with a counterexample. Phase 3 landed too: proved
+  functions may call other proved functions (the callee's
+  `promise` is checked at the call site, its `ensures`
+  assumed), mutate and read slice elements (`xs[i] += 1` with
+  bounds proved and `sum` updated), divide (nonzero divisor
+  proved, so no divide-by-zero trap), and return `!T` error
+  values (`ok(ret)`/`err(ret)` in clauses). Phase 4, the
+  finishing phase, landed termination (`decreases <expr>` —
+  a nonnegative measure proved strictly decreasing at every
+  recursive call, so total correctness, not just partial;
+  `invariant F decreases E` does the same for `for cond`
+  loops), `break`/`continue`/`ret` inside proved loops,
+  proved-fn calls nested in expressions, nonlinear
+  multiplication when each factor's sign or bounds are
+  provable, and division/element reads inside clauses
+  themselves. What remains honestly out: `!io` and f64
+  promises, and SMT-grade nonlinear arithmetic. Full design:
+  `docs/PROOF.md`. A proof proves the
   promise you wrote — writing promises worth proving is the
   discipline.
 

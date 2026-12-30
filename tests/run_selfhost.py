@@ -857,7 +857,7 @@ for name, src in ST_REJECT:
               f"code={r.returncode} err={r.stderr!r}")
 
 
-# ---- promises phases 1-3 (--prove parity, both compilers):
+# ---- promises phases 1-4 (--prove parity, both compilers):
 # clauses/invariants parsed + shape-validated always, proved
 # only with --prove, zero runtime cost (asm identical modulo
 # source comments). Same verdicts and counterexample wording.
@@ -891,7 +891,7 @@ PROVE_CASES = [
     ("nonlinear-prove",
      "fn sq(x:i64) -> i64\n  ensures ret >= 0\n{ ret x * x }\n"
      "fn main() !io { print(sq(3)) }\n",
-     ["--prove"], 1, "nonlinear term rejected"),
+     ["--prove"], 1, "no small counterexample"),
     ("nonlinear-noprove",
      "fn sq(x:i64) -> i64\n  ensures ret >= 0\n{ ret x * x }\n"
      "fn main() !io { print(sq(3)) }\n",
@@ -1107,6 +1107,146 @@ PROVE_CASES += [
      "  ret acc }\n"
      "fn main() !io { print(f(3)) }\n",
      ["--prove"], 1, "loop bound variable"),
+]
+
+
+PROVE_CASES += [
+    # phase 4: termination, jumps, nested calls, nonlinear,
+    # clause division/index, div facts, counterexamples
+    ("decreases-recursion",
+     "fn down(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret >= 0\n  decreases n\n"
+     "{ if n == 0 { ret 0 } ret down(n - 1) }\n"
+     "fn main() !io { print(down(3)) }\n",
+     ["--prove"], 0, ""),
+    ("decreases-nondec",
+     "fn down(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret >= 0\n  decreases n\n"
+     "{ if n == 0 { ret 0 } ret down(n) }\n"
+     "fn main() !io { print(down(3)) }\n",
+     ["--prove"], 1,
+     "decreases measure not proved to decrease at recursive "
+     "call to down"),
+    ("decreases-negative",
+     "fn down(n:i64) -> i64\n  promise n >= -5 && n <= 1000\n"
+     "  ensures ret >= 0\n  decreases n\n"
+     "{ if n == 0 { ret 0 } ret down(n - 1) }\n"
+     "fn main() !io { print(down(3)) }\n",
+     ["--prove"], 1, "decreases measure not proved nonnegative"),
+    ("decreases-mutual-missing",
+     "fn g(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret >= 0\n  decreases n\n{ ret f(n - 1) }\n"
+     "fn f(n:i64) -> i64\n  promise n >= -1 && n <= 1000\n"
+     "  ensures ret >= 0\n"
+     "{ if n <= 0 { ret 0 } ret g(n) }\n"
+     "fn main() !io { print(g(3)) }\n",
+     ["--prove"], 1,
+     "termination not proved: recursive call to f has no "
+     "decreases clause"),
+    ("decreases-no-ensures",
+     "fn f(n:i64) -> i64\n  decreases n\n{ ret n }\n"
+     "fn main() !io { print(f(3)) }\n",
+     [], 1, "decreases without ensures"),
+    ("loop-decreases",
+     "fn count(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret == 0\n"
+     "{ x := n\n  for x > 0 invariant x >= 0 decreases x"
+     " { x -= 1 }\n  ret x }\n"
+     "fn main() !io { print(count(3)) }\n",
+     ["--prove"], 0, ""),
+    ("loop-decreases-bad",
+     "fn count(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret >= 0\n"
+     "{ x := n\n  for x > 0 invariant x >= 0 decreases x"
+     " { x += 1 }\n  ret x }\n"
+     "fn main() !io { print(count(3)) }\n",
+     ["--prove"], 1, "decreases measure not proved to decrease"),
+    ("loop-decreases-forrange",
+     "fn f(n:i64) -> i64\n  promise n >= 0 && n <= 100\n"
+     "  ensures ret >= 0\n"
+     "{ acc := 0\n  for i in 0..n invariant acc >= 0"
+     " decreases n - i { acc += 1 }\n  ret acc }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 1, "decreases is only for for-cond loops"),
+    ("break-continue-loop",
+     "fn f(n:i64) -> i64\n  promise n >= 0 && n <= 100\n"
+     "  ensures ret >= 0 && ret <= n\n"
+     "{ acc := 0\n  for i in 0..n invariant acc >= 0 &&"
+     " acc <= i {\n    if i == 3 { continue }\n"
+     "    if i == 50 { break }\n    acc += 1 }\n  ret acc }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 0, ""),
+    ("ret-in-loop",
+     "fn f(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret >= 0 && ret <= n\n"
+     "{ x := 0\n  for x < n invariant x >= 0 && x <= n {\n"
+     "    if x == 2 { ret x }\n    x += 1 }\n  ret x }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 0, ""),
+    ("nested-call",
+     "fn inc(x:i64) -> i64\n  promise x >= 0 && x < 1000\n"
+     "  ensures ret == x + 1\n{ ret x + 1 }\n"
+     "fn f(x:i64) -> i64\n  promise x >= 0 && x < 100\n"
+     "  ensures ret == 2 * x + 3\n{ ret inc(x) + inc(x + 1) }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 0, ""),
+    ("nested-call-disjunctive",
+     "fn g(x:i64) -> i64\n  promise x >= 0 && x <= 100\n"
+     "  ensures ret == x || ret == x + 1\n{ ret x }\n"
+     "fn f(x:i64) -> i64\n  promise x >= 0 && x <= 100\n"
+     "  ensures ret >= 0\n{ ret g(x) + 1 }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 1, "has disjunctive ensures; bind it first"),
+    ("nonlinear-square-bounded",
+     "fn sq(x:i64) -> i64\n  promise x >= -100 && x <= 100\n"
+     "  ensures ret >= 0 && ret <= 10000\n{ ret x * x }\n"
+     "fn main() !io { print(sq(3)) }\n",
+     ["--prove"], 0, ""),
+    ("nonlinear-unbounded",
+     "fn f(x:i64, y:i64) -> i64\n  ensures ret >= 0\n"
+     "{ ret x * y }\nfn main() !io { print(f(3, 4)) }\n",
+     ["--prove"], 1,
+     "nonlinear term rejected: sign/bounds of both factors "
+     "not provable"),
+    ("clause-division",
+     "fn f(a:i64, b:i64) -> i64\n"
+     "  promise b != 0 && b >= -10 && b <= 10 && a >= -100 &&"
+     " a <= 100 && a / b >= 0\n  ensures ret >= 0\n"
+     "{ ret a / b }\nfn main() !io { print(f(3, 2)) }\n",
+     ["--prove"], 0, ""),
+    ("clause-index",
+     "fn f(xs:[]i64) -> i64\n"
+     "  promise len(xs) >= 1 && xs[0] >= 0 && xs[0] <= 100\n"
+     "  ensures ret >= 0 && ret <= 100\n{ ret xs[0] }\n"
+     "fn main() !io { print(f([1])) }\n",
+     ["--prove"], 0, ""),
+    ("div-facts-neg-neg",
+     "fn f(a:i64, b:i64) -> i64\n  promise a == -7 && b == -2\n"
+     "  ensures ret <= 0 && ret >= -1\n{ ret a % b }\n"
+     "fn main() !io { print(f(3, 2)) }\n",
+     ["--prove"], 0, ""),
+    ("div-facts-neg-neg-false",
+     "fn f(a:i64, b:i64) -> i64\n  promise a == -7 && b == -2\n"
+     "  ensures ret > 0\n{ ret a % b }\n"
+     "fn main() !io { print(f(3, 2)) }\n",
+     ["--prove"], 1, "counterexample a=-7, b=-2, ret=-1"),
+    ("cex-division",
+     "fn f(a:i64) -> i64\n  promise a >= 0 && a <= 100\n"
+     "  ensures ret > 0\n{ ret a / 2 }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 1, "counterexample a=0, ret=0"),
+    ("cex-mutation",
+     "fn f(a:i64) -> i64\n  promise a >= 0 && a <= 100\n"
+     "  ensures ret == 2\n"
+     "{ xs := [1, 2]\n  xs[0] = a\n  ret xs[0] + 1 }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 1, "counterexample a=0, ret=1"),
+    ("array-literal-mutation",
+     "fn f(a:i64) -> i64\n  promise a >= 0 && a <= 100\n"
+     "  ensures ret == a + 2\n"
+     "{ xs := [1, 2]\n  xs[0] = a\n  ret xs[0] + 2 }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 0, ""),
 ]
 
 for name, src, flags, code, needle in PROVE_CASES:

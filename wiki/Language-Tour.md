@@ -126,7 +126,7 @@ C-compatible layout, values copy on assignment/passing/return,
 `match` must be exhaustive (or end with `_`). `addr(p)` hands a
 struct to C as a real pointer. See `examples/structs.tok`.
 
-## Promises — math proofing for security (phases 1-3)
+## Promises — math proofing for security (phases 1-4)
 
 New, and one of Tok's main selling features alongside saving
 tokens, tok-tools, and tok-ui: a function states a `promise`

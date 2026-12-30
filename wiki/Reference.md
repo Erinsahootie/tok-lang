@@ -142,7 +142,7 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   131072 and functions/declared types/globals/fn types at
   1024 each — always a clean compile error, never a crash.
 
-## Promises (phases 1-3, `--prove`)
+## Promises (phases 1-4, `--prove`)
 
 ```
 python3 tokc.py FILE.tok --prove

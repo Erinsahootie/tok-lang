@@ -32,7 +32,7 @@ to spend carefully.
    `--prove` proves before codegen (ledger supply conservation
    proved). See [[Promises]].
 
-Current version: **0.7.0** — semantic versioning by stage/round
+Current version: **0.8.0** — semantic versioning by stage/round
 (patch = fixes, minor = feature stage, major = breaking), one
 version across the family in each repo's `VERSION` file;
 `tokc --version` reports it. History in `CHANGELOG.md`.

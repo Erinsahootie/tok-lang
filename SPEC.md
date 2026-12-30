@@ -12,7 +12,7 @@ The main selling features are **saving tokens** (this spec),
 **tok-tools** (25 token-saving AI tools written in Tok + a 28-tool
 MCP server), **tok-ui** (token-lean UI framework in Tok: one source
 to HTML+CSS, native scene, and a shared draw list), and
-**promises** — math proofing for security (§6.4, phases 1-3:
+**promises** — math proofing for security (§6.4, phases 1-4:
 parsed by both compilers, proved under `--prove`).
 
 Name: *tok*, as in token — the unit the language is designed to
@@ -502,7 +502,7 @@ handlers[i](x)                   // index/return-value call
   `(sret?, env, args…)`. Both compilers emit byte-identical
   modules, closures included (`docs/WASM.md`).
 
-### 6.4 Promises: math proofing for security **[subset — phases 1-3]**
+### 6.4 Promises: math proofing for security **[subset — phases 1-4]**
 
 A function may state a security/correctness promise on its
 signature, and a checker proves it mathematically **before the
@@ -540,15 +540,18 @@ fn total(xs:[]i64) -> i64
   holds of that struct; `invariant` on a loop states what holds
   at every loop head. All are ordinary Tok boolean expressions
   — one way, token-lean, no proof scripts.
-  `promise`/`ensures`/`invariant` are reserved keywords, parsed
-  by **both** `tokc.py` and `tokc.tok`; fn clauses come after
-  the effect and before the body, each at most once; `extern
-  fn` cannot carry clauses.
+  `promise`/`ensures`/`decreases`/`invariant` are reserved
+  keywords, parsed by **both** `tokc.py` and `tokc.tok`; fn
+  clauses come after the effect and before the body, each at
+  most once; `extern fn` cannot carry clauses. `decreases
+  <expr>` (phase 4) states a termination measure; a loop
+  invariant may carry one too:
+  `for cond invariant F decreases E { ... }`.
 - Clauses/invariants are **always shape-validated**, with or
   without `--prove`: the fn must be pure (non-`!io`), params
   and return are `i64`, `[]i64`, a struct whose fields are
   `i64`/`[]i64`, or `!T` of any of those, `ensures` is
-  required if `promise` is present,
+  required if `promise` or `decreases` is present,
   clause variables are the params (plus `ret` in `ensures`),
   invariants typecheck in scope (loop var + locals; ghost
   `seen`/`count` only in a for-slice invariant; bare fields in
@@ -575,16 +578,16 @@ fn total(xs:[]i64) -> i64
   `seen == sum(xs)`, `count == len(xs)`). For-range/for-slice
   terminate by construction when bounds/slice are not mutated
   (mutation inside a proved loop is rejected); **for-cond is
-  partial correctness only — termination is not proved**. No
-  `ret`/`break`/`continue` inside a proved loop, and a loop
-  without an invariant in a proved fn, are rejected honestly.
+  partial correctness only without a `decreases` measure**
+  (phase 4, below). A loop without an invariant in a proved
+  fn is rejected honestly.
   Phase 3, also under `--prove`: a proved fn may **call**
   another proved fn as the whole right-hand side of a
   declaration, assignment, or `ret` — the callee's `promise`
   (and struct-arg invariants) are proved at the call site and
-  its `ensures` assumed; calls nested inside an expression
-  and calls to unproved fns are rejected; recursion is
-  partial correctness only, like for-cond. **Element reads
+  its `ensures` assumed; calls to unproved fns are rejected;
+  recursion is partial correctness only without `decreases`,
+  like for-cond. **Element reads
   and mutation** `xs[i]` / `xs[i] += v` are proved with
   bounds `0 <= i < len(xs)`, `sum` updated by the delta, and
   `each` bounds kept or weakened by the delta. **Division
@@ -594,13 +597,34 @@ fn total(xs:[]i64) -> i64
   facts that are provable. **`!T`** bodies use `ok(v)` /
   `err(c)`, `x := f(a)?` propagation, and `match` on
   `Ok`/`Err`; a `!struct` invariant is assumed/proved on the
-  ok path only. Division and element reads inside a clause
-  are rejected. Every runtime intermediate is also proved inside
-  i64 range (Tok wraps on overflow, so a proof without
-  overflow-freedom would lie). Arithmetic is linear (exact
-  Fourier–Motzkin); nonlinear terms are rejected, not
-  approximated. An unprovable promise is an error, with a
-  counterexample when one is findable (i64-only fns). Without
+  ok path only. Phase 4, also under `--prove`, is the
+  finishing phase: **termination** — a `decreases` measure
+  proved nonnegative on entry and strictly decreasing at
+  every recursive/mutual-recursive call (the callee must
+  carry `decreases` too), and `invariant F decreases E` on
+  for-cond loops; with `decreases`, total correctness is
+  claimed, without it partial correctness as before.
+  **`break`/`continue`/`ret`** inside a proved loop (break
+  exits with invariant + path facts, continue re-proves the
+  invariant and measure, ret proves `ensures` on that path).
+  **Nested proved-fn calls** inside i64 expressions
+  (i64-returning, non-mutating, single-arm ensures only;
+  anything else binds first). **Nonlinear multiplication**
+  `x * y` as a product atom with sound linear facts when
+  each factor's sign or constant bounds are provable (a
+  square always), overflow obligation included; truly
+  unbounded `x * y` is rejected honestly, not approximated.
+  **Division/modulo and element reads inside clauses**, side
+  goals (nonzero divisor, index bounds) proved from context,
+  conjuncts assumed left to right — write the guard first:
+  `b != 0 && a / b >= 0`. Every runtime intermediate is also
+  proved inside i64 range (Tok wraps on overflow, so a proof
+  without overflow-freedom would lie). Arithmetic is linear
+  (exact Fourier–Motzkin) plus the product/division atoms
+  above; this is not SMT-grade nonlinear. An unprovable
+  promise is an error, with a counterexample when one is
+  findable (i64 fns, including division and local
+  array-literal mutation bodies). Without
   `--prove` the proof is not run — shape validation above
   still is, and ordinary code using invariant syntax compiles
   and runs unchanged.
@@ -610,10 +634,14 @@ fn total(xs:[]i64) -> i64
   proves the promise written, nothing else — not key
   management, governance, or whether the promise captured what
   you wanted.
-- **Status, honestly:** phases 1-3 have landed in both
-  compilers (above), on top of the phase 0 standalone checker
-  `proof/tokprove.py` (phase-0/1 subset; its `--strip` removes
-  invariant clauses too) and `proof/examples/ledger.tok`.
+- **Status, honestly:** phases 1-4 have landed in both
+  compilers (above; phase 4 is the finishing phase), on top
+  of the phase 0 standalone checker `proof/tokprove.py`
+  (pure-i64 subset, phase-4 parity for decreases/nonlinear/
+  clause division; its `--strip` removes invariant and
+  decreases clauses too) and `proof/examples/ledger.tok`.
+  Remaining bounds: `!io` fns cannot carry promises, no f64
+  promises, nonlinear is the linearizable subset only.
 
 ## 7. Memory: arenas **[subset, simplified]**
 
@@ -1136,6 +1164,12 @@ C callbacks into Tok, a `.wat` dump, optimiser/dead-code elimination/tail calls 
 integer/bool/f64/slice/struct/enum/error-value/closure — enough to
 write real programs and a compiler for itself (see
 `examples/` and `tokc.tok`), not yet enough to write a kernel.
+
+Promises (§6.4) deliberately stop at: pure fns only (no
+`!io`), i64/`[]i64`/struct/`!T` values (no f64), linear
+arithmetic plus sign/bounds-provable product and division
+atoms (no SMT-grade nonlinear), and the promise written —
+not key management or governance.
 
 Implementation limits (both compilers, clean compile errors —
 never a crash or trap): parser nesting (expressions, blocks

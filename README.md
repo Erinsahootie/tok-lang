@@ -69,13 +69,18 @@ Tok's main selling features, in order:
    promise-only), and prove them before codegen under `--prove`
    (struct invariant assumed on entry, proved on exit even
    without clauses; loop invariants by initiation/preservation/
-   exit, for-cond partial correctness only; without `--prove`
-   no proof runs; a false promise fails with a counterexample
-   for i64-only fns). Try `python3 tokc.py
-   proof/examples/ledger.tok --prove` — supply conservation, no
-   negative balances, all proved. Phase 3 has landed:
-   proved-fn calls, element mutation, division/modulo, and
-   `!T` error returns, all proved the same way. Design, phases, and what a proof does not prove:
+   exit, for-cond/recursion partial correctness without a
+   `decreases` measure; without `--prove` no proof runs; a
+   false promise fails with a counterexample for i64 fns).
+   Try `python3 tokc.py proof/examples/ledger.tok --prove` —
+   supply conservation, no negative balances, all proved.
+   Phase 3 landed proved-fn calls, element mutation,
+   division/modulo, and `!T` error returns; phase 4 (the
+   finishing phase) landed termination (`decreases`),
+   `break`/`continue`/`ret` in proved loops, nested proved-fn
+   calls in expressions, nonlinear multiplication with
+   provable sign/bounds, and division/element reads inside
+   clauses, all proved the same way. Design, phases, and what a proof does not prove:
    [`docs/PROOF.md`](docs/PROOF.md).
 
 **Learn Tok:** [Programming in Tok](book/Programming-in-Tok.md)
@@ -87,7 +92,7 @@ GitHub wiki).
 
 ## Where Tok sits now
 
-Family version **0.7.0** (semantic versioning bumped by
+Family version **0.8.0** (semantic versioning bumped by
 stage: patch = small bugfixes, minor = bigger features,
 major = breaking). Since the v0.2.0 packaged release, `main`
 has gained the `riscv64-linux` and `wasm` targets, math
@@ -200,7 +205,7 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.7.0** (see `VERSION` and `CHANGELOG.md`).
+Current version: **0.8.0** (see `VERSION` and `CHANGELOG.md`).
 Tok uses semantic versioning bumped by stage/round: patch for
 small bugfixes, minor for bigger features, major for breaking;
 the whole family shares one version. `tokc --version` (and

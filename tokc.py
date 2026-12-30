@@ -51,12 +51,12 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.7.0"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.8.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
             "true","false","extern","export","struct","enum","match",
-            "promise","ensures","invariant"}
+            "promise","ensures","invariant","decreases"}
 THREE = ["<<=",">>="]
 TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","/=","%=","&=","|=","^=","<<",">>","=>"]
 ONE = set("(){}[],:;+-*/%<>=!.?&|^~")
@@ -312,23 +312,30 @@ class Parser:
             t=s.expect_id()
             if t.val!="io": raise Err(f"unknown effect !{t.val} (only !io)",t.line)
             io=True
-        # promise/ensures clauses (docs/PROOF.md): on the signature,
-        # after the effect, before the body; each at most once.
-        promise=ensures=None
-        while s.peek_is("promise","ensures"):
+        # promise/ensures/decreases clauses (docs/PROOF.md): on
+        # the signature, after the effect, before the body; each
+        # at most once. decreases is the termination measure
+        # (phase 4): recursive calls must strictly decrease it.
+        promise=ensures=decreases=None
+        while s.peek_is("promise","ensures","decreases"):
             kw=s.next()
             if kw.val=="promise" and promise is not None:
                 raise Err("duplicate promise clause",kw.line)
             if kw.val=="ensures" and ensures is not None:
                 raise Err("duplicate ensures clause",kw.line)
+            if kw.val=="decreases" and decreases is not None:
+                raise Err("duplicate decreases clause",kw.line)
             e=s.parse_expr()
             if kw.val=="promise": promise=e
-            else: ensures=e
-        clauses=(promise,ensures) if (promise or ensures) else None
+            elif kw.val=="ensures": ensures=e
+            else: decreases=e
+        clauses=(promise,ensures,decreases) \
+            if (promise or ensures or decreases) else None
         if extern:
             if clauses:
-                raise Err("extern fn cannot carry promise/ensures "
-                          "clauses (promises prove pure Tok fns)",line)
+                raise Err("extern fn cannot carry "
+                          "promise/ensures/decreases clauses "
+                          "(promises prove pure Tok fns)",line)
             if s.peek_is("{"):
                 raise Err("extern fn has no body",line)
             s.accept(";")
@@ -369,20 +376,30 @@ class Parser:
             s.next()
             # for x in a..b {} | for x in xs {} | for cond {}
             # each may carry `invariant F` before the block
-            # (docs/PROOF.md phase 2); the invariant rides as
-            # the last tuple element, never reaches codegen
+            # (docs/PROOF.md phase 2); a for-cond invariant may
+            # add `decreases E` (phase 4 termination measure),
+            # riding as a ("bin",line,"decreases",F,E) node.
+            # The invariant rides as the last tuple element,
+            # never reaches codegen.
+            def loop_inv():
+                if not s.accept("invariant"): return None
+                inv=s.parse_expr()
+                if s.accept("decreases"):
+                    inv=("bin",t.line,"decreases",inv,
+                         s.parse_expr())
+                return inv
             if s.peek().kind=="id" and s.peek(1).val=="in":
                 var=s.next().val; s.next()
                 first=s.parse_expr()
                 if s.accept(".."):
                     hi=s.parse_expr()
-                    inv=s.parse_expr() if s.accept("invariant") else None
+                    inv=loop_inv()
                     return ("forrange",t.line,var,first,hi,
                             s.parse_block(),inv)
-                inv=s.parse_expr() if s.accept("invariant") else None
+                inv=loop_inv()
                 return ("forslice",t.line,var,first,s.parse_block(),inv)
             cond=s.parse_expr()
-            inv=s.parse_expr() if s.accept("invariant") else None
+            inv=loop_inv()
             return ("forcond",t.line,cond,s.parse_block(),inv)
         if t.kind=="kw" and t.val in ("break","continue"):
             s.next(); return (t.val,t.line)
@@ -1100,6 +1117,15 @@ class Checker:
                 raise Err(f"invariant field {e[3]} is {ty}, "
                           f"not i64",line)
             return ty
+        if tag=="index":
+            bt=s._invariant_ty(e[2],ghost,elem_var)
+            if bt!="[]i64":
+                raise Err(f"invariant index needs a []i64 "
+                          f"variable or field, got {bt}",line)
+            if s._invariant_ty(e[3],ghost,elem_var)!="i64":
+                raise Err("invariant index needs an i64 index",
+                          line)
+            return "i64"
         if tag=="call" and e[2] in ("sum","len","each"):
             if e[2]=="each":
                 raise Err("each(xs) is only allowed as a top-level "
@@ -1127,17 +1153,24 @@ class Checker:
                         raise Err(f"invariant {op} needs bool "
                                   f"operands",line)
                 return "bool"
-            if op in ("+","-","*","==","!=","<","<=",">",">="):
+            if op in ("+","-","*","/","%","==","!=","<","<=",
+                      ">",">="):
                 for x in (e[3],e[4]):
                     if s._invariant_ty(x,ghost,elem_var)!="i64":
                         raise Err(f"invariant {op} needs i64 "
                                   f"operands",line)
-                return "i64" if op in ("+","-","*") else "bool"
+                return "i64" if op in ("+","-","*","/","%") \
+                    else "bool"
             raise Err(f"unsupported operator {op} in invariant "
-                      f"(linear arithmetic only)",line)
+                      f"(arithmetic only)",line)
         raise Err(f"unsupported expression ({tag}) in invariant",
                   line)
     def _check_loop_invariant(s,e,ghost=False,elem_var=None):
+        if e[0]=="bin" and e[2]=="decreases":
+            s._check_loop_invariant(e[3],ghost,elem_var)
+            if s._invariant_ty(e[4],ghost,elem_var)!="i64":
+                raise Err("decreases measure must be i64",e[1])
+            return
         # each(xs) comparisons only as top-level conjuncts
         if e[0]=="bin" and e[2]=="&&":
             s._check_loop_invariant(e[3],ghost,elem_var)
@@ -1230,6 +1263,10 @@ class Checker:
             s.fits("i64",st[4],line,"range end")
             s.scopes.append({st[2]:"i64"}); s.loop+=1
             if len(st)>6 and st[6] is not None:
+                if st[6][0]=="bin" and st[6][2]=="decreases":
+                    raise Err("decreases is only for for-cond "
+                              "loops (for-range terminates by "
+                              "construction)",st[1])
                 s._check_loop_invariant(st[6])
             for x in st[5]: s.stmt(x)
             s.loop-=1; s.scopes.pop(); return
@@ -1241,6 +1278,10 @@ class Checker:
             if not is_slice(t): raise Err(f"for-in needs a slice, got {t}",line)
             s.scopes.append({st[2]:elem(t)}); s.loop+=1
             if len(st)>5 and st[5] is not None:
+                if st[5][0]=="bin" and st[5][2]=="decreases":
+                    raise Err("decreases is only for for-cond "
+                              "loops (for-slice terminates by "
+                              "construction)",st[1])
                 s._check_loop_invariant(st[5],ghost=True,
                                         elem_var=st[2])
             for x in st[4]: s.stmt(x)
@@ -8675,17 +8716,22 @@ def _needs_float_prelude(src):
     return False
 
 # ---------------------------------------------------------------- prove
-# Promises (docs/PROOF.md), phase 3: promise/ensures clauses on a
-# pure fn signature, struct invariants, loop invariants, and the
-# promise-only sum(xs)/each(xs) builtins, proved at compile time
-# with --prove. Linear arithmetic only; exact rational
-# Fourier-Motzkin elimination (sound: PROVED means no integer
-# counterexample exists). Every intermediate and result must also
-# stay inside i64 range under the promise (Tok wraps on overflow,
-# so a math proof without that would lie). Unprovable is a build
-# error with a counterexample when one is findable (i64-only fns).
+# Promises (docs/PROOF.md), phase 4 (finishing phase):
+# promise/ensures/decreases clauses on a pure fn signature,
+# struct invariants, loop invariants (for-cond may add a
+# decreases termination measure), and the promise-only
+# sum(xs)/each(xs) builtins, proved at compile time with
+# --prove. Exact rational Fourier-Motzkin elimination over
+# linear forms (sound: PROVED means no integer counterexample
+# exists); nonlinear products, division/modulo and element
+# reads become atoms with sound linear facts when their
+# sign/bounds/nonzero side goals are provable from context.
+# Every intermediate and result must also stay inside i64
+# range under the promise (Tok wraps on overflow, so a math
+# proof without that would lie). Unprovable is a build error
+# with a counterexample when one is findable (i64-only fns).
 # tokc.tok mirrors this exactly (same subset, same verdicts);
-# proof/tokprove.py is the phase-0/1 standalone checker.
+# proof/tokprove.py is the standalone subset checker.
 # Zero runtime cost: clauses/invariants never reach codegen, so
 # proved code is byte-identical to the same program with them
 # removed (modulo source comments).
@@ -8729,21 +8775,29 @@ def _fm_unsat(cons):
                 new.append((comb, s1 or s2))
         cons = new
         if len(cons) > 4000:
-            raise Err("promise proof too big (phase 3 limit)")
+            raise Err("promise proof too big (phase 4 limit)")
 
 def _prove_err(fn, msg, line=None):
     raise Err(f"promise proof: {msg} in fn {fn[2]} "
-              f"(phase 3 proves pure fns over i64/[]i64/struct "
-              f"fields/!T, linear arithmetic; docs/PROOF.md)",
+              f"(phase 4 proves pure fns over i64/[]i64/struct "
+              f"fields/!T; docs/PROOF.md)",
               line if line is not None else fn[1])
 
 class _PCtx:
     """One fn being validated/proved: types, slice identities
     (sum/len atoms per identity), havoc counter, verdict."""
-    def __init__(s, fn, types, user_fns, fns=None, mutates=None):
+    def __init__(s, fn, types, user_fns, fns=None, mutates=None,
+                 recursive=None):
         s.fn = fn; s.types = types; s.user_fns = user_fns
         s.fns = fns or {}
         s.mutates = mutates or set()
+        # fns that can reach this fn (recursive/mutual calls
+        # owe a decreases proof when this fn carries one)
+        s.recursive = recursive or set()
+        s.entry_measure = None   # decreases form at entry
+        s.shape_only = False     # clause shape validation
+        s.prod_cache = {}        # (factor forms) -> product atom
+        s.div_cache = {}         # (a, b forms) -> (q, r) atoms
         s.pcons = []      # path cons at current eval site
         s.acons = []      # facts accumulated by div/read eval
         s.slice_atoms = []      # id -> (sum_key, len_key)
@@ -8835,6 +8889,150 @@ def _slice_id(ctx, e, st):
         ctx.err(f"unknown variable {base}", e[1])
     ctx.err("sum/len/each needs a []i64 variable or field", e[1])
 
+def _const_bounds(cons, form):
+    """Tightest constant (lo, hi) for form from proportional
+    constraints in cons (direct bounds like x <= 1000); either
+    side None when no direct bound. The i64 range bounds every
+    atom carries do not count: a side at the range edge is
+    reported as None (not a useful bound)."""
+    import math
+    lo = hi = None
+    for lin, strict in cons:
+        alpha = None; ok = True
+        for k in set(lin) | set(form):
+            if k is None: continue
+            fv, lv = form.get(k, _Frac(0)), lin.get(k, _Frac(0))
+            if fv == 0:
+                if lv != 0: ok = False; break
+                continue
+            r = lv / fv
+            if alpha is None: alpha = r
+            elif alpha != r: ok = False; break
+        if not ok or not alpha: continue
+        k0 = lin.get(None, _Frac(0)) - alpha * form.get(None,
+                                                        _Frac(0))
+        # alpha*form + k0 >= 0 (or > 0 when strict)
+        if alpha > 0:
+            b = math.floor(-k0 / alpha) + 1 if strict else \
+                math.ceil(-k0 / alpha)
+            lo = b if lo is None else max(lo, b)
+        else:
+            b = math.ceil(-k0 / alpha) - 1 if strict else \
+                math.floor(-k0 / alpha)
+            hi = b if hi is None else min(hi, b)
+    if lo is not None and lo <= _I64LO: lo = None
+    if hi is not None and hi >= _I64HI: hi = None
+    return lo, hi
+
+def _product(ctx, a, b, line):
+    """x*y with non-constant factors: a product atom (same
+    factors, same atom) plus sound linear facts, when each
+    factor's sign or constant bounds are provable from the
+    path context. Truly unbounded nonlinear is rejected
+    honestly, never approximated. Overflow of the product
+    itself is an obligation at the use site (obs), like every
+    intermediate."""
+    cons = ctx.pcons + ctx.acons
+    square = a == b
+    if ctx.shape_only:
+        apos = aneg = bpos = bneg = False
+        alo = ahi = blo = bhi = None
+    else:
+        apos = ctx.proves_ge(cons, a, 0)
+        aneg = ctx.proves_ge(cons, _lmul(a, _Frac(-1)), 0)
+        bpos = ctx.proves_ge(cons, b, 0)
+        bneg = ctx.proves_ge(cons, _lmul(b, _Frac(-1)), 0)
+        alo, ahi = _const_bounds(cons, a)
+        blo, bhi = _const_bounds(cons, b)
+        if apos: alo = 0 if alo is None else max(alo, 0)
+        if aneg: ahi = 0 if ahi is None else min(ahi, 0)
+        if bpos: blo = 0 if blo is None else max(blo, 0)
+        if bneg: bhi = 0 if bhi is None else min(bhi, 0)
+        if ctx.proves_ge(cons, a, 1):
+            alo = 1 if alo is None else max(alo, 1)
+        if ctx.proves_ge(cons, _lmul(a, _Frac(-1)), 1):
+            ahi = -1 if ahi is None else min(ahi, -1)
+        if ctx.proves_ge(cons, b, 1):
+            blo = 1 if blo is None else max(blo, 1)
+        if ctx.proves_ge(cons, _lmul(b, _Frac(-1)), 1):
+            bhi = -1 if bhi is None else min(bhi, -1)
+        a_ok = apos or aneg or (alo is not None and
+                                ahi is not None)
+        b_ok = bpos or bneg or (blo is not None and
+                                bhi is not None)
+        if not square and not (a_ok and b_ok):
+            ctx.err("nonlinear term rejected: sign/bounds of "
+                    "both factors not provable (phase 4 proves "
+                    "x*y only with provable sign/bounds; "
+                    "docs/PROOF.md)", line)
+    fa, fb = frozenset(a.items()), frozenset(b.items())
+    key = (fa, fb) if str(fa) <= str(fb) else (fb, fa)
+    p = ctx.prod_cache.get(key)
+    if p is None:
+        p = ctx.havoc(); ctx.prod_cache[key] = p
+    if ctx.shape_only: return p
+    facts = []
+    if square or (apos and bpos) or (aneg and bneg):
+        facts.append((p, False))
+    if (apos and bneg) or (aneg and bpos):
+        facts.append((_lmul(p, _Frac(-1)), False))
+    # monotonicity: a >= 0 and b >= blo  =>  p >= blo*a, etc.
+    for form, pos, neg, lo, hi in ((a, apos, aneg, blo, bhi),
+                                   (b, bpos, bneg, alo, ahi)):
+        if pos and lo is not None:
+            facts.append((_ladd(p, _lmul(form, _Frac(lo)), -1),
+                          False))
+        if pos and hi is not None:
+            facts.append((_ladd(_lmul(form, _Frac(hi)), p, -1),
+                          False))
+        if neg and lo is not None:
+            facts.append((_ladd(_lmul(form, _Frac(lo)), p, -1),
+                          False))
+        if neg and hi is not None:
+            facts.append((_ladd(p, _lmul(form, _Frac(hi)), -1),
+                          False))
+    # constant corner bounds when both factors are bounded
+    # (capped so the corner product itself fits i64)
+    if None not in (alo, ahi, blo, bhi) and \
+       max(abs(alo), abs(ahi), abs(blo), abs(bhi)) <= 3037000499:
+        corners = [alo * blo, alo * bhi, ahi * blo, ahi * bhi]
+        facts.append((_ladd(p, _lin(-min(corners))), False))
+        facts.append((_ladd(_lin(max(corners)), p, -1), False))
+    ctx.acons += facts
+    return p
+
+def _nested_call(ctx, e, st, obs):
+    """Proved-fn call nested inside an i64 expression (phase
+    4): i64-returning, non-mutating, single-arm ensures only;
+    anything else binds first (whole-RHS call). Callee promise
+    checked at the site, ensures assumed as facts."""
+    name = e[2]
+    callee = ctx.fns.get(name)
+    if callee is None:
+        ctx.err(f"unsupported expression (call to {name}); only "
+                f"proved fns can be called in a proved fn", e[1])
+    if callee[4] != "i64":
+        ctx.err(f"nested call to {name} returns {callee[4]}; "
+                f"only i64-returning proved fns nest in an "
+                f"expression (bind it first)", e[1])
+    if name in ctx.mutates:
+        ctx.err(f"nested call to {name} may mutate slices; "
+                f"bind it first", e[1])
+    cons_in = ctx.pcons + ctx.acons
+    saved_pcons, saved_acons = ctx.pcons, ctx.acons
+    branches = list(_call_arms(ctx, e, st, cons_in, []))
+    ctx.pcons = saved_pcons
+    if any(ty is None for ty, *_ in branches):
+        ctx.err("? propagation inside a nested call is not "
+                "supported; bind it first", e[1])
+    if len(branches) != 1:
+        ctx.err(f"nested call to {name} has disjunctive "
+                f"ensures; bind it first", e[1])
+    ty, value, stb, consb, obsb = branches[0]
+    ctx.acons = saved_acons + consb[len(cons_in):]
+    if obs is not None: obs += obsb
+    return value
+
 def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
     """AST expr -> linear form. clause=True inside
     promise/ensures/invariant (sum allowed); obs collects
@@ -8879,9 +9077,11 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
                     "conjunct comparison, e.g. each(xs) >= 0", e[1])
         if e[2] == "sum" and not clause:
             if e[2] in ctx.user_fns:
-                ctx.err("unsupported expression (call); a proved-fn "
-                        "call must be the whole right-hand side of "
-                        "a declaration, assignment or ret", e[1])
+                ctx.err("unsupported expression (call); a "
+                        "proved-fn call nested in an expression "
+                        "must return i64 and not mutate slices, "
+                        "or be the whole right-hand side of a "
+                        "declaration, assignment or ret", e[1])
             ctx.err("sum is promise-only (docs/PROOF.md): it has "
                     "no runtime value", e[1])
         if len(e[3]) != 1:
@@ -8898,22 +9098,21 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
         ctx.err("ok(x) in a clause is a boolean predicate over "
                 "a !T variable, not an i64 value", e[1])
     if tag == "call":
-        ctx.err("unsupported expression (call); a proved-fn call "
-                "must be the whole right-hand side of a "
-                "declaration, assignment or ret", e[1])
-    if tag == "index":
         if clause:
-            ctx.err("element read in a clause is not supported "
-                    "(use sum/each)", e[1])
+            ctx.err("calls are not allowed in a clause "
+                    "(sum/len/each/err/ok only)", e[1])
+        return _nested_call(ctx, e, st, obs)
+    if tag == "index":
         sid = _slice_id(ctx, e[2], st)
         idx = _lin_ev(ctx, e[3], st, clause, obs, ghosts)
         if obs is not None: obs.append(idx)
         cons = ctx.pcons + ctx.acons
         lenf = ctx.len_form(sid)
-        ctx.goal(cons,
-                 [[(_lmul(idx, _Frac(-1)), True)],
-                  [(_ladd(idx, lenf, -1), False)]],
-                 "index bounds not proved")
+        if not ctx.shape_only:
+            ctx.goal(cons,
+                     [[(_lmul(idx, _Frac(-1)), True)],
+                      [(_ladd(idx, lenf, -1), False)]],
+                     "index bounds not proved")
         key = (sid, frozenset(idx.items()))
         if key in st["elems"]:
             v = st["elems"][key]
@@ -8937,23 +9136,32 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
         if obs is not None: obs.append(r)
         return r
     if tag == "bin" and e[2] in ("/", "%"):
-        if clause:
-            ctx.err("division in a clause is not supported "
-                    "(phase 3 proves division in the body)", e[1])
         a = _lin_ev(ctx, e[3], st, clause, obs, ghosts)
         b = _lin_ev(ctx, e[4], st, clause, obs, ghosts)
         cons = ctx.pcons + ctx.acons
         # b != 0, and not (a == i64lo && b == -1): both trap
-        ctx.goal(cons, [[(_ladd(b, _lin(0)), False),
-                         (_lmul(b, _Frac(-1)), False)]],
-                 "division by zero not proved impossible")
-        ctx.goal(cons,
-                 [[(_ladd(a, _lin(-_I64LO - 1)), False),
-                   (_ladd(_lin(_I64LO + 1), a, -1), False),
-                   (_ladd(b, _lin(2)), False),
-                   (_lmul(_ladd(b, _lin(0)), _Frac(-1)), False)]],
-                 "division overflow not proved impossible")
-        q, r = ctx.havoc(), ctx.havoc()
+        # (in a clause the same side goals keep the clause
+        # proposition defined; shape validation defers them)
+        if not ctx.shape_only:
+            ctx.goal(cons, [[(_ladd(b, _lin(0)), False),
+                             (_lmul(b, _Frac(-1)), False)]],
+                     "division by zero not proved impossible")
+            ctx.goal(cons,
+                     [[(_ladd(a, _lin(-_I64LO - 1)), False),
+                       (_ladd(_lin(_I64LO + 1), a, -1), False),
+                       (_ladd(b, _lin(2)), False),
+                       (_lmul(_ladd(b, _lin(0)), _Frac(-1)),
+                        False)]],
+                     "division overflow not proved impossible")
+        # same dividend/divisor forms, same q/r atoms: a
+        # division in a clause and the same division in the
+        # body are the same value
+        key = (frozenset(a.items()), frozenset(b.items()))
+        if key in ctx.div_cache:
+            q, r = ctx.div_cache[key]
+        else:
+            q, r = ctx.havoc(), ctx.havoc()
+            ctx.div_cache[key] = (q, r)
         ctx.acons += _range_cons(q) + _range_cons(r)
         if _isconst(b):
             c = b.get(None, _Frac(0))
@@ -8967,31 +9175,37 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
                               (_ladd(_lin(abs(c) - 1), r, -1),
                                False),
                               (_ladd(r, _lin(abs(c) - 1)), False)]
-        # sign facts that are linear once signs are proved
+        # sign/bound facts that are linear once signs are
+        # proved: r takes a's sign, |r| < |b| (sign cases),
+        # |q| <= |a| and |r| <= |a| when a's sign is known,
+        # q's sign from both signs. Unknown signs: only the
+        # facts that stay linear (sound, weaker).
         bpos = ctx.proves_ge(cons, b, 1)
         bneg = ctx.proves_ge(cons, _lmul(b, _Frac(-1)), 1)
         apos = ctx.proves_ge(cons, a, 0)
         aneg = ctx.proves_ge(cons, _lmul(a, _Frac(-1)), 0)
         if apos:
-            ctx.acons.append((r, False))
-            if bpos:
-                ctx.acons += [(q, False),
-                              (_ladd(a, q, -1), False),
-                              (_ladd(b, r, -1), True),
-                              (_ladd(a, r, -1), False)]
-            if bneg:
-                ctx.acons += [(_lmul(q, _Frac(-1)), False),
-                              (_ladd(_lmul(b, _Frac(-1)), r, -1),
-                               True)]
+            ctx.acons += [(r, False),
+                          (_ladd(a, q, -1), False),
+                          (_ladd(a, q), False),
+                          (_ladd(a, r, -1), False)]
         if aneg:
-            ctx.acons.append((_lmul(r, _Frac(-1)), False))
-            if bpos:
-                ctx.acons += [(_lmul(q, _Frac(-1)), False),
-                              (_ladd(r, b), True),
-                              (_ladd(q, a, -1), False)]
-            if bneg:
-                ctx.acons += [(q, False),
-                              (_ladd(r, b), True)]
+            ctx.acons += [(_lmul(r, _Frac(-1)), False),
+                          (_ladd(q, a, -1), False),
+                          (_ladd(_lmul(a, _Frac(-1)), q, -1),
+                           False),
+                          (_ladd(r, a, -1), False)]
+        if bpos:
+            ctx.acons += [(_ladd(b, r, -1), True),
+                          (_ladd(r, b), True)]
+        if bneg:
+            ctx.acons += [(_ladd(r, b, -1), True),
+                          (_ladd(_lmul(b, _Frac(-1)), r, -1),
+                           True)]
+        if (apos and bpos) or (aneg and bneg):
+            ctx.acons.append((q, False))
+        if (apos and bneg) or (aneg and bpos):
+            ctx.acons.append((_lmul(q, _Frac(-1)), False))
         if obs is not None:
             obs.append(q); obs.append(r)
         return q if e[2] == "/" else r
@@ -9002,9 +9216,7 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
         elif e[2] == "-": r = _ladd(a, b, -1)
         elif _isconst(a): r = _lmul(b, a.get(None, _Frac(0)))
         elif _isconst(b): r = _lmul(a, b.get(None, _Frac(0)))
-        else:
-            ctx.err("nonlinear term rejected, not approximated",
-                    e[1])
+        else: r = _product(ctx, a, b, e[1])
         if obs is not None: obs.append(r)
         return r
     ctx.err(f"unsupported expression ({tag})", e[1])
@@ -9132,22 +9344,51 @@ def _check_each(ctx, st, cons, goals):
     return True
 
 def _assume_clause(ctx, e, st, cons, ghosts=None):
-    """Yield (state, cons) arms assuming clause/invariant e."""
+    """Yield (state, cons) arms assuming clause/invariant e.
+    Conjuncts are assumed left to right: a division/index/
+    product side goal in a later conjunct may use earlier
+    conjuncts (write the guard first: b != 0 && a / b >= 0).
+    Facts from clause division/index/product atoms ride along
+    in cons. Each-goals are recorded first, as before."""
+    ctx.pcons = cons; ctx.acons = []
     rest, goals = _split_each(ctx, e, st, ghosts)
     st2 = _pcopy(st)
-    cons2 = cons + _record_each(ctx, st2, goals)
-    for arm in _formula_list(ctx, rest, st, ghosts=ghosts):
-        yield st2, cons2 + arm
+    cons2 = cons + ctx.acons + _record_each(ctx, st2, goals)
+    arms = [(st2, cons2)]
+    for conj in rest:
+        # evaluate under each current arm, so a guard that
+        # splits (b != 0) still guards later conjuncts
+        new_arms = []
+        for sta, consa in arms:
+            ctx.pcons = consa; ctx.acons = []
+            dnf = _formula(ctx, conj, st2, ghosts=ghosts)
+            facts = ctx.acons
+            new_arms += [(sta, consa + facts + arm)
+                         for arm in dnf]
+        arms = new_arms
+    yield from arms
 
 def _prove_clause(ctx, e, st, cons, ghosts=None, bounds_st=None):
     """True if clause/invariant e follows from cons (+ recorded
-    each-bounds on bounds_st, default st)."""
+    each-bounds on bounds_st, default st). Side goals of
+    division/index/product inside e must follow from cons
+    (plus facts of earlier subexpressions)."""
+    ctx.pcons = cons; ctx.acons = []
     rest, goals = _split_each(ctx, e, st, ghosts)
-    if not _check_each(ctx, bounds_st or st, cons, goals):
+    facts0 = ctx.acons
+    if not _check_each(ctx, bounds_st or st, cons + facts0,
+                       goals):
         return False
-    return all(_fm_unsat(cons + arm)
-               for arm in _formula_list(ctx, rest, st, neg=True,
-                                        ghosts=ghosts))
+    st2 = _pcopy(st)
+    each = {k: list(v) for k, v in
+            (bounds_st or st)["each"].items()}
+    for i, d, rhs in goals:
+        each.setdefault(i, []).append((d, rhs))
+    st2["each"] = each
+    ctx.pcons = cons + facts0; ctx.acons = []
+    neg = _formula_list(ctx, rest, st2, neg=True, ghosts=ghosts)
+    return all(_fm_unsat(cons + facts0 + ctx.acons + arm)
+               for arm in neg)
 
 def _pseudo_state(ctx, ty, value, st):
     """State where a struct's bare field names are in scope
@@ -9166,10 +9407,10 @@ def _assume_struct_inv(ctx, ty, value, st, cons):
         yield st, cons; return
     st2 = _pcopy(st)
     ps = _pseudo_state(ctx, ty, value, st2)
-    rest, goals = _split_each(ctx, inv, ps)
-    cons2 = cons + _record_each(ctx, st2, goals)
-    for arm in _formula_list(ctx, rest, ps):
-        yield st2, cons2 + arm
+    for psa, consa in _assume_clause(ctx, inv, ps, cons):
+        st3 = _pcopy(st2)
+        st3["each"] = psa["each"]
+        yield st3, consa
 
 def _prove_struct_inv(ctx, ty, value, st, cons):
     inv = ctx.invariant(ty)
@@ -9211,6 +9452,30 @@ def _eval_struct(ctx, e, st, obs):
 def _eval_value(ctx, e, st, obs, expected=None):
     """(type, value): i64 form, []i64 slice id, struct value,
     !T (inner_ty, tag_form, payload)."""
+    if e[0] == "array":
+        # []i64 literal: fresh identity, exact len/sum, cached
+        # elements, each-bounds when elements are constant
+        vals = []
+        for x in e[2]:
+            v = _lin_ev(ctx, x, st, obs=obs)
+            obs.append(v); vals.append(v)
+        sid = ctx.new_slice()
+        lenf, sumf = ctx.len_form(sid), ctx.sum_form(sid)
+        total = _lin(0)
+        for v in vals: total = _ladd(total, v)
+        for form, want in ((lenf, _lin(len(vals))),
+                           (sumf, total)):
+            eq = _ladd(form, want, -1)
+            ctx.acons += [(eq, False),
+                          (_lmul(eq, _Frac(-1)), False)]
+        for i, v in enumerate(vals):
+            st["elems"][(sid, frozenset(_lin(i).items()))] = v
+        if vals and all(_isconst(v) for v in vals):
+            cs = [v.get(None, _Frac(0)) for v in vals]
+            st["each"].setdefault(sid, []).append(
+                (1, _lin(min(cs))))
+            st["each"][sid].append((-1, _lin(max(cs))))
+        return "[]i64", sid
     if e[0] == "structlit":
         ty, fields = _eval_struct(ctx, e, st, obs)
         return ty, (ty, fields)
@@ -9380,15 +9645,15 @@ def _rhs_arms(ctx, e, st, cons, obs, expected=None):
                 ctx, e[2], st, cons, obs):
             if not ty.startswith("!"):
                 ctx.err("match in a proved fn needs a !T value "
-                        "(phase 3)", e[1])
+                        "(phase 4)", e[1])
             inner, tag, payload, code = value
             for variant, binding, arm_e, is_block in e[3]:
                 if is_block:
                     ctx.err("match block arms in a proved fn "
-                            "are not supported (phase 3)", e[1])
+                            "are not supported (phase 4)", e[1])
                 if variant not in ("Ok", "Err", None):
                     ctx.err("match in a proved fn needs Ok/Err "
-                            "arms (phase 3)", e[1])
+                            "arms (phase 4)", e[1])
                 st2 = _pcopy(st1); cons2 = list(cons1)
                 if variant == "Ok":
                     cons2.append((_lmul(tag, _Frac(-1)), False))
@@ -9417,10 +9682,14 @@ def _rhs_arms(ctx, e, st, cons, obs, expected=None):
     yield ty, value, st, cons + ctx.acons, obs
 
 def _call_arms(ctx, e, st, cons, obs):
-    """Proved-fn call as whole RHS: check callee promise (and
-    struct invariants) at the call site, assume ensures (and
-    return invariant) as facts, havoc mutated slice args.
-    Recursion is partial correctness, like for-cond."""
+    """Proved-fn call as whole RHS (nested i64 calls funnel
+    here too): check callee promise (and struct invariants)
+    at the call site, assume ensures (and return invariant)
+    as facts, havoc mutated slice args. Recursion is partial
+    correctness unless the caller carries decreases, in which
+    case a recursive/mutual call must prove the callee
+    measure nonnegative and strictly below the caller's
+    entry measure (total correctness)."""
     name = e[2]
     callee = ctx.fns.get(name)
     if callee is None:
@@ -9461,7 +9730,8 @@ def _call_arms(ctx, e, st, cons, obs):
         entry = _pstate(); entry["each"] = st1["each"]
         for (pname, pty), (ty, value) in zip(callee[3], args):
             _bind(entry, pname, pty, value)
-        promise, ensures = cl if cl else (None, None)
+        promise, ensures, callee_dec = cl if cl else \
+            (None, None, None)
         if promise is not None and not _prove_clause(
                 ctx, promise, entry, cons1, bounds_st=st1):
             ctx.fail(f"promise of {name} not proved at call "
@@ -9483,6 +9753,27 @@ def _call_arms(ctx, e, st, cons, obs):
                                   False)]):
                     ctx.fail(f"promise of {name} not proved at "
                              f"call site")
+        if ctx.entry_measure is not None and \
+           name in ctx.recursive:
+            if callee_dec is None:
+                ctx.fail(f"termination not proved: recursive "
+                         f"call to {name} has no decreases "
+                         f"clause")
+            else:
+                ctx.pcons = cons1; ctx.acons = []
+                measure = _lin_ev(ctx, callee_dec, entry,
+                                  clause=True)
+                cons1 = cons1 + ctx.acons
+                if not ctx.proves_ge(cons1, measure, 0):
+                    ctx.fail("decreases measure not proved "
+                             "nonnegative")
+                elif not ctx.proves_ge(
+                        cons1,
+                        _ladd(ctx.entry_measure, measure, -1),
+                        1):
+                    ctx.fail(f"decreases measure not proved to "
+                             f"decrease at recursive call to "
+                             f"{name}")
         ret_ty = callee[4]
         value, vcons, fresh = _fresh_value(ctx, ret_ty)
         branches = [(st1, cons1 + vcons + arm)
@@ -9584,21 +9875,6 @@ def _assigned(body, mutates=None):
     walk(body)
     return assigned, declared, loopvars, whole
 
-def _no_jump(ctx, body):
-    for s in body:
-        tag = s[0]
-        if tag == "ret":
-            ctx.err("ret inside proved loop is not supported "
-                    "(phase 2)", s[1])
-        if tag in ("break", "continue"):
-            ctx.err(f"{tag} inside proved loop is not supported "
-                    f"(phase 2)", s[1])
-        if tag == "if":
-            _no_jump(ctx, s[3]); _no_jump(ctx, s[4])
-        elif tag == "forrange": _no_jump(ctx, s[5])
-        elif tag == "forslice": _no_jump(ctx, s[4])
-        elif tag == "forcond": _no_jump(ctx, s[3])
-
 def _havoc(ctx, st, names):
     """Copy of st with assigned/mutated vars havoced (fresh
     atoms/identities); returns (state, extra constraints).
@@ -9633,25 +9909,55 @@ def _havoc(ctx, st, names):
     return st2, cons
 
 def _exec_loop(ctx, s, st, cons, obs):
-    """Prove a loop invariant; yield exit (state, cons, obs)."""
+    """Prove a loop invariant; yield (kind, value, state, cons,
+    obs) exits: kind "end" for normal/break exit (continuation
+    runs), "ret" for a ret inside the loop (ensures/struct
+    invariant are proved on that path by the caller, under
+    invariant + loop-condition + break/ret-path facts).
+    Continue re-proves the invariant (and decreases measure)
+    exactly like falling off the body end."""
     tag, line = s[0], s[1]
     inv = s[-1]
+    dec = None
+    if inv is not None and inv[0] == "bin" and \
+       inv[2] == "decreases":
+        inv, dec = inv[3], inv[4]
+        if tag != "forcond":
+            ctx.err("decreases is only for for-cond loops "
+                    "(for-range/for-slice terminate by "
+                    "construction)", line)
     body = s[5] if tag == "forrange" else \
         s[4] if tag == "forslice" else s[3]
     if inv is None:
         ctx.err("loop without invariant in proved fn "
                 "(state an invariant clause)", line)
-    _no_jump(ctx, body)
     assigned, declared, loopvars, whole = _assigned(
         body, ctx.mutates)
     outer = assigned - declared - loopvars
+    def jump_exits(kind, value, ste, conse, obse):
+        # break/ret path out of the preservation execution:
+        # invariant at the head + condition + path facts are
+        # already in conse; body overflow obligations are
+        # checked on this path
+        if kind == "break":
+            if not _check_obs(ctx, conse, obse):
+                ctx.fail("overflow in loop body not proved")
+            ste2 = _pcopy(ste)
+            for name in declared:
+                if name not in st["types"]:
+                    for k in ("types", "scalars", "slices",
+                              "structs", "results"):
+                        ste2[k].pop(name, None)
+            yield "end", None, ste2, conse, obs
+        elif kind == "ret":
+            yield "ret", value, ste, conse, obs + obse
     # whole-slice rebinding must be stable across the loop;
     # element mutation / mutating calls havoc the identity
     for name in sorted(outer & whole):
         ty = st["types"].get(name)
         if ty == "[]i64":
             ctx.err(f"assignment to slice variable {name} inside "
-                    f"proved loop is not supported (phase 3)", line)
+                    f"proved loop is not supported (phase 4)", line)
         if ty and ctx.is_struct(ty) and \
            any(mt == "[]i64" for _, mt in ctx.members(ty)):
             # field assignment to an i64 field is fine (havoc
@@ -9698,9 +10004,12 @@ def _exec_loop(ctx, s, st, cons, obs):
             [(_ladd(iform, lo, -1), False),
              (_ladd(hi, iform, -1), True)]
         for stp2, cons_p2 in _assume_clause(ctx, inv, stp, cons_p):
-            for kind, _, ste, conse, obse in _exec_stmts(
+            for kind, value, ste, conse, obse in _exec_stmts(
                     ctx, body, stp2, cons_p2, [], in_loop=True):
-                if kind != "end": continue
+                if kind in ("break", "ret"):
+                    yield from jump_exits(kind, value, ste,
+                                          conse, obse)
+                    continue
                 stn = _pcopy(ste)
                 _bind(stn, var, "i64", _ladd(iform, _lin(1)))
                 if not _prove_clause(ctx, inv, stn, conse):
@@ -9713,12 +10022,12 @@ def _exec_loop(ctx, s, st, cons, obs):
         st_a = _pcopy(st); _bind(st_a, var, "i64", lo)
         cons_a = cons + [(_ladd(lo, hi, -1), False)]
         for ste, conse in _assume_clause(ctx, inv, st_a, cons_a):
-            yield ste, conse, obs
+            yield "end", None, ste, conse, obs
         st_b, hcons = _havoc(ctx, st, outer)
         _bind(st_b, var, "i64", hi)
         cons_b = cons + hcons + [(_ladd(hi, lo, -1), True)]
         for ste, conse in _assume_clause(ctx, inv, st_b, cons_b):
-            yield ste, conse, obs
+            yield "end", None, ste, conse, obs
         return
     if tag == "forslice":
         for g in ("seen", "count"):
@@ -9772,9 +10081,12 @@ def _exec_loop(ctx, s, st, cons, obs):
                                else _lmul(ax2, _Frac(-1)), False))
         for stp2, cons_p2 in _assume_clause(ctx, inv, stp, cons_p,
                                             ghosts=ghosts):
-            for kind, _, ste, conse, obse in _exec_stmts(
+            for kind, value, ste, conse, obse in _exec_stmts(
                     ctx, body, stp2, cons_p2, [], in_loop=True):
-                if kind != "end": continue
+                if kind in ("break", "ret"):
+                    yield from jump_exits(kind, value, ste,
+                                          conse, obse)
+                    continue
                 gn = {"seen": _ladd(seenf, xform),
                       "count": _ladd(countf, _lin(1))}
                 if not _prove_clause(ctx, inv, ste, conse,
@@ -9789,11 +10101,22 @@ def _exec_loop(ctx, s, st, cons, obs):
         for ste, conse in _assume_clause(ctx, inv, ste0,
                                          cons + hcons,
                                          ghosts=ghosts_e):
-            yield ste, conse, obs
+            yield "end", None, ste, conse, obs
         return
-    # forcond: partial correctness (termination not proved)
+    # forcond: partial correctness without decreases; with
+    # `invariant F decreases E`, total: E >= 0 at the first
+    # head (initiation) and at every next head, strictly
+    # decreasing across end/continue paths. The invariant
+    # must imply E is defined (divisor nonzero, index in
+    # bounds) at the head.
     if not _prove_clause(ctx, inv, st, cons):
         ctx.fail("loop invariant initiation not proved")
+    if dec is not None:
+        ctx.pcons = cons; ctx.acons = []
+        m0 = _lin_ev(ctx, dec, st, clause=True)
+        if not ctx.proves_ge(cons + ctx.acons, m0, 0):
+            ctx.fail("decreases measure not proved "
+                     "nonnegative")
     stp, hcons = _havoc(ctx, st, outer)
     cons_p = cons + hcons
     cobs = []
@@ -9804,14 +10127,34 @@ def _exec_loop(ctx, s, st, cons, obs):
         if not _check_obs(ctx, cons_p2, cobs):
             ctx.fail("overflow in loop condition not proved")
         for arm in cond_dnf:
-            for kind, _, ste, conse, obse in _exec_stmts(
-                    ctx, body, stp2,
-                    cons_p2 + cond_acons + arm, [],
+            body_cons = cons_p2 + cond_acons + arm
+            head = None
+            if dec is not None:
+                ctx.pcons = body_cons; ctx.acons = []
+                head = _lin_ev(ctx, dec, stp2, clause=True)
+                body_cons = body_cons + ctx.acons + \
+                    [(head, False)]
+            for kind, value, ste, conse, obse in _exec_stmts(
+                    ctx, body, stp2, body_cons, [],
                     in_loop=True):
-                if kind != "end": continue
+                if kind in ("break", "ret"):
+                    yield from jump_exits(kind, value, ste,
+                                          conse, obse)
+                    continue
                 if not _prove_clause(ctx, inv, ste, conse):
                     ctx.fail("loop invariant preservation "
                              "not proved")
+                if dec is not None:
+                    ctx.pcons = conse; ctx.acons = []
+                    nxt = _lin_ev(ctx, dec, ste, clause=True)
+                    conse2 = conse + ctx.acons
+                    if not ctx.proves_ge(conse2, nxt, 0):
+                        ctx.fail("decreases measure not "
+                                 "proved nonnegative")
+                    elif not ctx.proves_ge(
+                            conse2, _ladd(head, nxt, -1), 1):
+                        ctx.fail("decreases measure not "
+                                 "proved to decrease")
                 if not _check_obs(ctx, conse, obse):
                     ctx.fail("overflow in loop body not proved")
     ste0, hcons = _havoc(ctx, st, outer)
@@ -9820,7 +10163,7 @@ def _exec_loop(ctx, s, st, cons, obs):
     neg_acons = ctx.acons
     for ste, conse in _assume_clause(ctx, inv, ste0, cons + hcons):
         for arm in neg_dnf:
-            yield ste, conse + neg_acons + arm, obs
+            yield "end", None, ste, conse + neg_acons + arm, obs
 
 def _compound(ctx, cur, op, rhs, st, cons, obs, line):
     """Compound-assign value form; obs/cons via ctx.acons."""
@@ -9842,7 +10185,7 @@ def _compound(ctx, cur, op, rhs, st, cons, obs, line):
         elif _isconst(cur):
             v = _lmul(v, cur.get(None, _Frac(0)))
         else:
-            ctx.err("nonlinear term rejected", line)
+            v = _product(ctx, cur, v, line)
     else:
         ctx.err(f"unsupported assignment {op}", line)
     return v, cons + ctx.acons
@@ -9855,9 +10198,6 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
     s, rest = stmts[0], stmts[1:]
     tag = s[0]
     if tag == "ret":
-        if in_loop:
-            ctx.err("ret inside proved loop is not supported "
-                    "(phase 3)", s[1])
         if s[2] is None: ctx.err("ret with no value", s[1])
         for ty, value, st1, cons1, obs1 in _rhs_arms(
                 ctx, s[2], st, cons, [], ctx.fn[4]):
@@ -9875,14 +10215,11 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
     if tag == "decl":
         if s[2] in st["types"]:
             ctx.err(f"redeclaration of {s[2]} in proved fn is "
-                    f"not supported (rename the local; phase 3)",
+                    f"not supported (rename the local; phase 4)",
                     s[1])
         for ty, value, st1, cons1, obs1 in _rhs_arms(
                 ctx, s[3], st, cons, []):
             if ty is None:
-                if in_loop:
-                    ctx.err("ret inside proved loop is not "
-                            "supported (phase 3)", s[1])
                 rty, rvalue = value
                 if rty != ctx.fn[4]:
                     ctx.err("? propagates Err, so the fn must "
@@ -9909,10 +10246,6 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
                 for ty, value, st1, cons2, obs1 in _rhs_arms(
                         ctx, rhs, st, cons1, aobs, "i64"):
                     if ty is None:
-                        if in_loop:
-                            ctx.err("ret inside proved loop is "
-                                    "not supported (phase 3)",
-                                    s[1])
                         rty, rvalue = value
                         if rty != ctx.fn[4]:
                             ctx.err("? propagates Err, so the "
@@ -9966,13 +10299,10 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
                     mt == "[]i64" for _, mt in ctx.members(ty)):
                 ctx.err(f"assignment to struct {name} with "
                         f"slice fields inside proved loop is not "
-                        f"supported (phase 3)", s[1])
+                        f"supported (phase 4)", s[1])
             for vty, value, st1, cons1, obs1 in _rhs_arms(
                     ctx, rhs, st, cons, [], ty):
                 if vty is None:
-                    if in_loop:
-                        ctx.err("ret inside proved loop is not "
-                                "supported (phase 3)", s[1])
                     rty, rvalue = value
                     if rty != ctx.fn[4]:
                         ctx.err("? propagates Err, so the fn "
@@ -10012,13 +10342,10 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
             if fty == "[]i64" and in_loop:
                 ctx.err(f"assignment to slice field {fname} "
                         f"inside proved loop is not supported "
-                        f"(phase 3)", s[1])
+                        f"(phase 4)", s[1])
             for vty, value, st1, cons1, obs1 in _rhs_arms(
                     ctx, rhs, st, cons, [], fty):
                 if vty is None:
-                    if in_loop:
-                        ctx.err("ret inside proved loop is not "
-                                "supported (phase 3)", s[1])
                     rty, rvalue = value
                     if rty != ctx.fn[4]:
                         ctx.err("? propagates Err, so the fn "
@@ -10051,13 +10378,17 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
                     cons + acon + arm, obs + cobs, in_loop)
         return
     if tag in ("forrange", "forslice", "forcond"):
-        for ste, conse, obse in _exec_loop(ctx, s, st, cons, obs):
-            yield from _exec_stmts(ctx, rest, ste, conse, obse,
-                                   in_loop)
+        for kind, value, ste, conse, obse in _exec_loop(
+                ctx, s, st, cons, obs):
+            if kind == "ret":
+                yield "ret", value, ste, conse, obse
+            else:
+                yield from _exec_stmts(ctx, rest, ste, conse,
+                                       obse, in_loop)
         return
     if tag in ("break", "continue"):
-        ctx.err(f"{tag} inside proved loop is not supported "
-                f"(phase 3)", s[1])
+        yield tag, None, st, cons, obs
+        return
     ctx.err(f"unsupported statement ({tag}) in proved fn",
             s[1])
 
@@ -10112,6 +10443,13 @@ def _concrete(fn, e, vals):
     if tag == "int": return e[2]
     if tag == "bool": return 1 if e[2] else 0
     if tag == "var": return vals[e[2]]
+    if tag == "array":
+        return [_concrete(fn, x, vals) for x in e[2]]
+    if tag == "index":
+        return _concrete(fn, e[2], vals)[_concrete(fn, e[3],
+                                                   vals)]
+    if tag == "call" and e[2] == "len":
+        return len(_concrete(fn, e[3][0], vals))
     if tag == "un":
         v = _concrete(fn, e[3], vals)
         return -v if e[2] == "-" else (0 if v else 1)
@@ -10123,6 +10461,12 @@ def _concrete(fn, e, vals):
         return 1 if _concrete(fn, e[3], vals) or \
             _concrete(fn, e[4], vals) else 0
     a, b = _concrete(fn, e[3], vals), _concrete(fn, e[4], vals)
+    if op in ("/", "%"):
+        if b == 0 or (a == _I64LO and b == -1):
+            raise ZeroDivisionError
+        q = abs(a) // abs(b)
+        if (a < 0) != (b < 0): q = -q
+        return q if op == "/" else a - q * b
     return {"+": a + b, "-": a - b, "*": a * b, "==": a == b,
             "!=": a != b, ">=": a >= b, "<=": a <= b,
             ">": a > b, "<": a < b}[op]
@@ -10133,10 +10477,28 @@ def _run_concrete(fn, stmts, vals):
         if s[0] == "decl": vals[s[2]] = _concrete(fn, s[3], vals)
         elif s[0] == "assign":
             v = _concrete(fn, s[4], vals)
-            if s[3] == "+=": v = vals[s[2][2]] + v
-            elif s[3] == "-=": v = vals[s[2][2]] - v
-            elif s[3] == "*=": v = vals[s[2][2]] * v
-            vals[s[2][2]] = v
+            tgt = s[2]
+            if tgt[0] == "index":
+                xs = _concrete(fn, tgt[2], vals)
+                i = _concrete(fn, tgt[3], vals)
+                cur = xs[i]
+                if s[3] == "+=": v = cur + v
+                elif s[3] == "-=": v = cur - v
+                elif s[3] == "*=": v = cur * v
+                elif s[3] in ("/=", "%="):
+                    v = _concrete(fn, ("bin", s[1], s[3][0],
+                                       ("int", s[1], cur),
+                                       ("int", s[1], v)), vals)
+                xs[i] = v
+                continue
+            if s[3] == "+=": v = vals[tgt[2]] + v
+            elif s[3] == "-=": v = vals[tgt[2]] - v
+            elif s[3] == "*=": v = vals[tgt[2]] * v
+            elif s[3] in ("/=", "%="):
+                v = _concrete(fn, ("bin", s[1], s[3][0],
+                                   ("int", s[1], vals[tgt[2]]),
+                                   ("int", s[1], v)), vals)
+            vals[tgt[2]] = v
         elif s[0] == "if":
             r = _run_concrete(fn, s[3] if _concrete(fn, s[2], vals)
                               else s[4], vals)
@@ -10144,18 +10506,19 @@ def _run_concrete(fn, stmts, vals):
     return None
 
 def _counterexample(fn, promise, ensures):
-    """Small counterexample for i64-only fns (phase 1 hunt);
-    struct/slice/loop fns get none."""
+    """Small counterexample for i64-only fns: division/modulo
+    and local-slice element mutation included (phase 4);
+    struct/slice-param/loop/call fns get none."""
     if fn[4] != "i64" or any(t != "i64" for _, t in fn[3]):
         return None
     def bad(x):
         if isinstance(x, tuple):
-            if x and x[0] in ("call", "field", "structlit",
+            if x and x[0] in ("field", "structlit",
                               "forrange", "forslice", "forcond",
-                              "index", "match", "try"):
+                              "match", "try"):
                 return True
-            if x and x[0] == "bin" and len(x) > 2 and \
-                    x[2] in ("/", "%"):
+            if x and x[0] == "call" and \
+                    (len(x) <= 2 or x[2] != "len"):
                 return True
             return any(bad(y) for y in x)
         if isinstance(x, list):
@@ -10205,9 +10568,13 @@ def _base_state(ctx):
     return st, cons
 
 def _validate_fn(ctx):
-    """Shape-check one clause-carrying fn (always)."""
+    """Shape-check one clause-carrying fn (always). Division/
+    index/product side goals are proof obligations, checked
+    under --prove; shape validation only checks the subset,
+    variables and types."""
+    ctx.shape_only = True
     f = ctx.fn
-    promise, ensures = _clauses(f)
+    promise, ensures, decreases = _clauses(f)
     if f[5]:
         ctx.err("!io fns cannot carry promises yet")
     if f[6] is None:
@@ -10216,13 +10583,24 @@ def _validate_fn(ctx):
        any(not ctx.clause_ty(t) for _, t in f[3]):
         ctx.err("params and return must be i64, []i64, a "
                 "struct of i64/[]i64 fields, or !T of those")
-    if ensures is None:
+    if ensures is None and promise is not None:
         ctx.err("promise without ensures proves nothing; "
+                "state what the fn guarantees")
+    if ensures is None and decreases is not None:
+        ctx.err("decreases without ensures proves nothing; "
                 "state what the fn guarantees")
     st, _ = _base_state(ctx)
     if promise:
         rest, _ = _split_each(ctx, promise, st)
         _formula_list(ctx, rest, st)
+    if decreases is not None:
+        if decreases[0] == "bin" and decreases[2] in (
+                "==", "!=", ">=", "<=", ">", "<", "&&", "||") or \
+           decreases[0] == "un" and decreases[2] == "!":
+            ctx.err("decreases measure must be i64",
+                    decreases[1])
+        ctx.pcons = []; ctx.acons = []
+        _lin_ev(ctx, decreases, st, clause=True)
     # ensures: params at their entry values, plus ret
     st2 = _pcopy(st)
     value, _, _ = _fresh_value(ctx, f[4], "ret")
@@ -10243,6 +10621,7 @@ def validate_promises(fns):
             continue
         pseudo = ("fn", f[1], f[2])
         ctx = _PCtx(pseudo, types, user_fns)
+        ctx.shape_only = True
         for fname, fty in f[3]:
             if fty not in ("i64", "[]i64"):
                 _prove_err(pseudo,
@@ -10269,7 +10648,8 @@ def validate_promises(fns):
 def _prove_fn(ctx):
     f = ctx.fn
     cl = _clauses(f)
-    promise, ensures = cl if cl else (None, None)
+    promise, ensures, decreases = cl if cl else \
+        (None, None, None)
     if f[5]:
         ctx.err("!io fns cannot carry promises yet" if cl else
                 "fn returning an invariant struct must be pure "
@@ -10314,6 +10694,15 @@ def _prove_fn(ctx):
                     for st1, cons1 in branches
                     for arm in (empty, nonempty)]
     for st1, cons1 in branches:
+        ctx.entry_measure = None
+        if decreases is not None:
+            ctx.pcons = cons1; ctx.acons = []
+            measure = _lin_ev(ctx, decreases, st1, clause=True)
+            cons1 = cons1 + ctx.acons
+            ctx.entry_measure = measure
+            if not ctx.proves_ge(cons1, measure, 0):
+                ctx.fail("decreases measure not proved "
+                         "nonnegative")
         for kind, value, ste, conse, obse in _exec_stmts(
                 ctx, f[6], st1, cons1, []):
             if kind != "ret":
@@ -10323,6 +10712,7 @@ def _prove_fn(ctx):
             if ensures is not None:
                 stc = _pcopy(orig)
                 stc["each"] = ste["each"]
+                stc["elems"] = dict(ste["elems"])
                 _bind(stc, "ret", f[4], value)
                 if not _prove_clause(ctx, ensures, stc, conse,
                                      bounds_st=ste):
@@ -10370,6 +10760,31 @@ def _mutating_fns(fns):
                 mutates.add(f[2]); changed = True
     return mutates
 
+def _recursive_callees(fns, fn):
+    """Names of fns that can reach fn through calls (fn itself
+    included): a call from fn to one of these is recursive or
+    mutual-recursive and owes a decreases proof when fn
+    carries a decreases clause."""
+    marked = {fn[2]}
+    def calls_to(x, names):
+        if isinstance(x, tuple):
+            if x and x[0] == "call" and len(x) > 2 and \
+                    x[2] in names:
+                return True
+            return any(calls_to(y, names) for y in x)
+        if isinstance(x, list):
+            return any(calls_to(y, names) for y in x)
+        return False
+    changed = True
+    while changed:
+        changed = False
+        for g in fns:
+            if g[0] == "fn" and g[6] is not None and \
+                    g[2] not in marked and \
+                    calls_to(g[6], marked):
+                marked.add(g[2]); changed = True
+    return marked
+
 def prove_promises(fns):
     """--prove: prove every clause-carrying fn and every fn
     returning an invariant struct, or fail the build."""
@@ -10378,10 +10793,12 @@ def prove_promises(fns):
     fn_map = {f[2]: f for f in fns if f[0] == "fn"}
     mutates = _mutating_fns(fns)
     for f in validate_promises(fns):
-        ctx = _PCtx(f, types, user_fns, fn_map, mutates)
+        ctx = _PCtx(f, types, user_fns, fn_map, mutates,
+                    _recursive_callees(fns, f))
         if not _prove_fn(ctx):
             cl = _clauses(f)
-            promise, ensures = cl if cl else (None, None)
+            promise, ensures, _dec = cl if cl else \
+                (None, None, None)
             if ctx.reason:
                 detail = f": {ctx.reason}"
             else:
@@ -10389,7 +10806,7 @@ def prove_promises(fns):
                     if ensures is not None else None
                 detail = f": counterexample {cex}" if cex else \
                     " (no small counterexample; the promise may " \
-                    "still be true, but phase 3 cannot prove it)"
+                    "still be true, but phase 4 cannot prove it)"
             raise Err(f"promise not proved for fn {f[2]}{detail}",
                       f[1])
 

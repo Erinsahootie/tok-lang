@@ -45,17 +45,18 @@ unsupported there.
 
 ## Promises (math proofing for security)
 
-`promise`/`ensures` clauses on a fn signature plus struct/loop
-`invariant` clauses, proved before the code runs, compile-time
+`promise`/`ensures`/`decreases` clauses on a fn signature plus
+struct/loop `invariant` clauses, proved before the code runs, compile-time
 only, zero runtime cost (`docs/PROOF.md`, SPEC §6.4).
-**Phases 1-3 landed — EMIT allowed**: both `tokc.py` and
-`tokc.tok` parse them (`promise`/`ensures`/`invariant` reserved;
+**Phases 1-4 landed (phase 4 is the finishing phase) — EMIT
+allowed**: both `tokc.py` and `tokc.tok` parse them
+(`promise`/`ensures`/`decreases`/`invariant` reserved;
 clauses after the effect, before the body, each at most once;
 one struct invariant after the fields; loop invariant before
 the loop body; `extern fn` clauses rejected). Clauses and
 invariants are **always shape-validated**: pure non-`!io` fn,
 params/return `i64`/`[]i64`/struct-of-`i64`/`[]i64`-fields,
-`ensures` required if `promise` present, linear subset,
+`ensures` required if `promise`/`decreases` present,
 invariant typechecked in scope (`seen`/`count` ghosts only in
 a for-slice invariant). Clause atoms include `p.field`,
 `ret.field`, `sum(xs)`/`len(xs)`/`each(xs)` (top-level conjunct
@@ -63,21 +64,32 @@ comparison; `sum`/`each` promise-only in ordinary code unless
 shadowed by a user fn). Compile with `--prove` to prove before
 codegen: struct invariant assumed on entry, proved on exit
 (even without clauses); loop invariants by
-initiation/preservation/exit (for-cond = partial correctness,
-termination NOT proved; no `ret`/`break`/`continue` in a proved
-loop; loop without invariant, bound/slice mutation rejected);
-linear Fourier–Motzkin, overflow obligations on every
-intermediate, counterexample for i64-only fns, nonlinear
-rejected. Without `--prove` no proof runs. Assembly identical
-modulo source comments. Phase 3 landed: proved-fn calls
-(whole RHS of decl/assign/`ret` only; callee `promise` checked
-at call site, `ensures` assumed; recursion partial), element
-mutation/reads `xs[i]` (bounds proved, `sum` updated, `each`
-kept/weakened by delta), division/modulo in body (nonzero +
-no `i64lo / -1` proved), `!T` (`ok(ret)`/`err(ret)` in
-clauses; `ok(v)`/`err(c)`/`?`/`match` in body). Do not emit
-in a proved fn: call nested in an expression, call to unproved
-fn, division/element-read inside a clause.
+initiation/preservation/exit (for-cond/recursion = partial
+correctness without `decreases`; loop without invariant,
+bound/slice mutation rejected); linear Fourier–Motzkin plus
+product/division atoms, overflow obligations on every
+intermediate, counterexample for i64 fns. Without `--prove`
+no proof runs. Assembly identical modulo source comments.
+Phase 3 landed: proved-fn calls (whole RHS of
+decl/assign/`ret`; callee `promise` checked at call site,
+`ensures` assumed), element mutation/reads `xs[i]` (bounds
+proved, `sum` updated, `each` kept/weakened by delta),
+division/modulo in body (nonzero + no `i64lo / -1` proved),
+`!T` (`ok(ret)`/`err(ret)` in clauses;
+`ok(v)`/`err(c)`/`?`/`match` in body). Phase 4 landed:
+`decreases <expr>` termination (recursive/mutual calls
+strictly decrease a nonnegative measure; total correctness
+with it, partial without), `invariant F decreases E` on
+for-cond loops, `break`/`continue`/`ret` in proved loops,
+nested i64 proved-fn calls in expressions (non-mutating,
+single-arm ensures only), nonlinear `x * y` when each
+factor's sign/bounds are provable (truly unbounded rejected
+honestly), division/modulo and element reads inside clauses
+(guard first: `b != 0 && a / b >= 0`). Do not emit in a
+proved fn: call to unproved fn, call inside a clause,
+struct/`!T`/slice-returning or mutating or disjunctive call
+nested in an expression (bind it first), unbounded `x * y`,
+`!io`/f64 promises.
 
 ## Before writing Tok
 

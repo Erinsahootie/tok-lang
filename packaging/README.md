@@ -98,7 +98,7 @@ patching, proof receipts); **tok-ui** (token-lean UI framework in
 Tok — one source to HTML+CSS, native scene, and a draw list every
 host paints the same way); and **promises** (new: math proofing
 for security — `promise`/`ensures`/`invariant` clauses proved before the code
-runs, compile-time only, zero runtime cost; phases 1-3 landed in
+runs, compile-time only, zero runtime cost; phases 1-4 landed in
 both compilers in the repo, `--prove` proves before codegen).
-See `README.md` and `docs/PROOF.md`. Note: promises phases 1-3 and
+See `README.md` and `docs/PROOF.md`. Note: promises phases 1-4 and
 tok-ui are family pieces not yet in this package; tok-tools are.

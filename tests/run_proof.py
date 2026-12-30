@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # GPL-3.0-or-later. Promise tests: phase-0 standalone checker
-# plus phase-1/2/3 tokc.py --prove (docs/PROOF.md). Both-compilers
+# plus phase-1/2/3/4 tokc.py --prove (docs/PROOF.md). Both-compilers
 # parity lives in tests/run_selfhost.py (prove/* cases).
 import subprocess, sys, tempfile, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "proof"))
@@ -65,12 +65,22 @@ fn absish(x:i64) -> i64
 """)[0]
 case("branch/disjunction proved", ok)
 
-# nonlinear rejected honestly, not approximated
+# nonlinear: bounded square proved (phase 4); unbounded
+# square refused (overflow obligation); truly unbounded
+# x*y rejected honestly, not approximated
+ok, _ = check("fn sq(x:i64) -> i64\n promise x >= -100 && x <= 100\n"
+              " ensures ret >= 0 && ret <= 10000\n{ ret x * x }\n")[0]
+case("phase4 tokprove bounded square proved", ok)
+ok, _ = check("fn sq(x:i64) -> i64\n ensures ret >= 0\n"
+              "{ ret x * x }\n")[0]
+case("phase4 tokprove unbounded square refused (overflow)", not ok)
 try:
-    check("fn sq(x:i64) -> i64\n ensures ret >= 0\n{ ret x * x }\n")
-    case("nonlinear rejected", False)
-except SyntaxError:
-    case("nonlinear rejected", True)
+    check("fn f(x:i64, y:i64) -> i64\n ensures ret >= 0\n"
+          "{ ret x * y }\n")
+    case("phase4 tokprove unbounded x*y rejected", False)
+except SyntaxError as ex:
+    case("phase4 tokprove unbounded x*y rejected",
+         "nonlinear term rejected" in str(ex))
 
 # strip -> plain Tok compiles with today's tokc and runs
 plain = tokprove.strip(src) + """
@@ -446,6 +456,239 @@ plain3 = "\n".join(l for l in P3Z.splitlines()
 case("phase3 zero runtime cost (asm identical)",
      strip_c(tokc.compile_source(P3Z, "x86_64", prove=True)) ==
      strip_c(tokc.compile_source(plain3, "x86_64")))
+
+
+# ---- phase 4: termination, jumps in loops, nested calls,
+# nonlinear, clause division/index, stronger div facts,
+# counterexamples for division/mutation
+DEC = """
+fn down(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret >= 0
+  decreases n
+{
+  if n == 0 { ret 0 }
+  ret down(n - 1)
+}
+fn main() !io { print(down(3)) }
+"""
+ok, err = proves(DEC)
+case("phase4 decreases recursion proved (total)", ok)
+ok, err = proves(DEC.replace("down(n - 1)", "down(n)"))
+case("phase4 non-decreasing recursion rejected",
+     not ok and "decreases measure not proved to decrease "
+     "at recursive call to down" in err)
+ok, err = proves(DEC.replace("n >= 0", "n >= -5"))
+case("phase4 negative measure rejected",
+     not ok and "decreases measure not proved nonnegative" in err)
+ok, err = proves("""
+fn g(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret >= 0
+  decreases n
+{ ret f(n - 1) }
+fn f(n:i64) -> i64
+  promise n >= -1 && n <= 1000
+  ensures ret >= 0
+{
+  if n <= 0 { ret 0 }
+  ret g(n)
+}
+fn main() !io { print(g(3)) }
+""")
+case("phase4 mutual recursion missing decreases rejected",
+     not ok and "termination not proved: recursive call to f "
+     "has no decreases clause" in err)
+ok, err = proves("""
+fn count(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret == 0
+{
+  x := n
+  for x > 0 invariant x >= 0 decreases x { x -= 1 }
+  ret x
+}
+fn main() !io { print(count(3)) }
+""")
+case("phase4 for-cond decreases proved (total)", ok)
+ok, err = proves("""
+fn count(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret >= 0
+{
+  x := n
+  for x > 0 invariant x >= 0 decreases x { x += 1 }
+  ret x
+}
+fn main() !io { print(count(3)) }
+""")
+case("phase4 for-cond bad measure rejected",
+     not ok and "decreases measure not proved to decrease" in err)
+ok, err = proves("""
+fn f(n:i64) -> i64
+  promise n >= 0 && n <= 100
+  ensures ret >= 0 && ret <= n
+{
+  acc := 0
+  for i in 0..n invariant acc >= 0 && acc <= i {
+    if i == 3 { continue }
+    if i == 50 { break }
+    acc += 1
+  }
+  ret acc
+}
+fn main() !io { print(f(3)) }
+""")
+case("phase4 break/continue in proved loop proved", ok)
+ok, err = proves("""
+fn f(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret >= 0 && ret <= n
+{
+  x := 0
+  for x < n invariant x >= 0 && x <= n {
+    if x == 2 { ret x }
+    x += 1
+  }
+  ret x
+}
+fn main() !io { print(f(3)) }
+""")
+case("phase4 ret inside proved loop proved", ok)
+ok, err = proves("""
+fn inc(x:i64) -> i64
+  promise x >= 0 && x < 1000
+  ensures ret == x + 1
+{ ret x + 1 }
+fn f(x:i64) -> i64
+  promise x >= 0 && x < 100
+  ensures ret == 2 * x + 3
+{ ret inc(x) + inc(x + 1) }
+fn main() !io { print(f(3)) }
+""")
+case("phase4 nested proved-fn calls in expression proved", ok)
+ok, err = proves("""
+fn sq(x:i64) -> i64
+  promise x >= -100 && x <= 100
+  ensures ret >= 0 && ret <= 10000
+{ ret x * x }
+fn main() !io { print(sq(3)) }
+""")
+case("phase4 nonlinear bounded square proved", ok)
+ok, err = proves("""
+fn f(x:i64, y:i64) -> i64
+  ensures ret >= 0
+{ ret x * y }
+fn main() !io { print(f(3, 4)) }
+""")
+case("phase4 unbounded nonlinear rejected honestly",
+     not ok and "nonlinear term rejected: sign/bounds of both "
+     "factors not provable" in err)
+ok, err = proves("""
+fn f(a:i64, b:i64) -> i64
+  promise b != 0 && b >= -10 && b <= 10 && a >= -100 &&
+          a <= 100 && a / b >= 0
+  ensures ret >= 0
+{ ret a / b }
+fn main() !io { print(f(3, 2)) }
+""")
+case("phase4 division inside clause proved (guard first)", ok)
+ok, err = proves("""
+fn f(xs:[]i64) -> i64
+  promise len(xs) >= 1 && xs[0] >= 0 && xs[0] <= 100
+  ensures ret >= 0 && ret <= 100
+{ ret xs[0] }
+fn main() !io { print(f([1])) }
+""")
+case("phase4 element read inside clause proved", ok)
+# regression: phase-3 variable-divisor fact for a<=0, b<0 was
+# unsound (ret > 0 for -7 % -2 was proved); fixed in phase 4
+ok, err = proves("""
+fn f(a:i64, b:i64) -> i64
+  promise a == -7 && b == -2
+  ensures ret <= 0 && ret >= -1
+{ ret a % b }
+fn main() !io { print(f(3, 2)) }
+""")
+case("phase4 div facts a<0 b<0 sound (regression)", ok)
+ok, err = proves("""
+fn f(a:i64, b:i64) -> i64
+  promise a == -7 && b == -2
+  ensures ret > 0
+{ ret a % b }
+fn main() !io { print(f(3, 2)) }
+""")
+case("phase4 div facts a<0 b<0 false claim rejected + cex",
+     not ok and "counterexample a=-7, b=-2, ret=-1" in err)
+ok, err = proves("""
+fn f(a:i64) -> i64
+  promise a >= 0 && a <= 100
+  ensures ret > 0
+{ ret a / 2 }
+fn main() !io { print(f(3)) }
+""")
+case("phase4 counterexample for division fn",
+     not ok and "counterexample a=0, ret=0" in err)
+ok, err = proves("""
+fn f(a:i64) -> i64
+  promise a >= 0 && a <= 100
+  ensures ret == 2
+{
+  xs := [1, 2]
+  xs[0] = a
+  ret xs[0] + 1
+}
+fn main() !io { print(f(3)) }
+""")
+case("phase4 counterexample for mutation fn",
+     not ok and "counterexample a=0, ret=1" in err)
+# zero runtime cost with decreases + invariant decreases
+P4Z = """
+fn down(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret >= 0
+  decreases n
+{
+  if n == 0 { ret 0 }
+  ret down(n - 1)
+}
+fn count(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret == 0
+{
+  x := n
+  for x > 0 invariant x >= 0 decreases x { x -= 1 }
+  ret x
+}
+fn main() !io { print(down(3)) }
+"""
+plain4 = "\n".join(l for l in P4Z.splitlines()
+                   if not _re.match(
+                       r"\s*(promise|ensures|decreases)\b", l)
+                   and "invariant" not in l)
+plain4 = plain4.replace("for x > 0  {", "for x > 0 {")
+case("phase4 zero runtime cost (asm identical)",
+     strip_c(tokc.compile_source(P4Z, "x86_64", prove=True)) ==
+     strip_c(tokc.compile_source(plain4, "x86_64")))
+# standalone tokprove subset: decreases + clause division
+ok, _ = check("""
+fn f(n:i64) -> i64
+  promise n >= 0 && n <= 100
+  ensures ret == n
+  decreases n
+{ ret n }
+""")[0]
+case("phase4 tokprove decreases nonnegative proved", ok)
+ok, cex = check("""
+fn f(a:i64, b:i64) -> i64
+  promise b > 0 && b <= 10 && a >= 0 && a <= 100 && a / b >= 0
+  ensures ret >= 0
+{ ret a / b }
+""")[0]
+case("phase4 tokprove clause division proved", ok)
+stripped = tokprove.strip(DEC)
+case("phase4 tokprove strip removes decreases",
+     "decreases" not in stripped and "promise" not in stripped)
 
 
 bad = [n for n, ok in cases if not ok]

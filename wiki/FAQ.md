@@ -54,7 +54,7 @@ never beats defined: no UB tricks.
 Raw pointers
 (`ptr T`),
 slices/arrays of `!T`, and named arenas with free.
-(Promises phases 1-3 `--prove` have landed, above: proved-fn
+(Promises phases 1-4 `--prove` have landed, above: proved-fn
 calls, element mutation, division/modulo, `!T`.) Nested
 slices (`[][]u8` string tables) have landed.
 These are designed in `SPEC.md` and flagged **[spec]** there.

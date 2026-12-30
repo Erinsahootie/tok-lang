@@ -1,4 +1,4 @@
-# Tok promises — math proofing for security (phases 1-3 landed)
+# Tok promises — math proofing for security (phases 1-4 landed)
 
 Erin, 2026-12-29, after the Rattle segment: code states a
 security/correctness **promise**, a computer checks a mathematical
@@ -79,7 +79,7 @@ worth proving; the checker makes them stick.
    Proved code compiles to exactly the code it compiles to today.
 6. **Both compilers**: per AGENTS.md, a language change lands in
    `tokc.py` AND `tokc.tok`, fixpoint byte-identical, SPEC + both
-   books updated. Phases 1-3 have landed that way: both compilers
+   books updated. Phases 1-4 have landed that way: both compilers
    parse the clauses/invariants, always shape-validate them, and
    prove them under `--prove` (below).
 
@@ -146,8 +146,10 @@ worth proving; the checker makes them stick.
     mutated — mutating them inside a proved loop is rejected.
     **For-cond is partial correctness only**: initiation,
     preservation, and exit (invariant + not-cond) are proved;
-    termination is NOT proved. No `ret`/`break`/`continue`
-    inside a proved loop; a loop without an invariant in a
+    termination is NOT proved without a phase-4 `decreases`
+    measure (below). (`ret`/`break`/`continue` inside a
+    proved loop are phase 4, below.) A loop without an
+    invariant in a
     proved fn is rejected honestly. Nested proved loops work.
   - Body subset extends to field assignment
     (`p.f =/+=/-=/*=`, linear), struct locals via literal or
@@ -183,13 +185,14 @@ worth proving; the checker makes them stick.
     The callee's `promise` and struct-arg invariants are proved
     at the call site (`promise of NAME not proved at call site`
     on failure); its `ensures` and return invariant are assumed
-    as facts, branching over disjunctive arms. A call nested
-    inside an expression, and a call to an unproved fn, are
-    rejected honestly. If the callee may mutate slice elements
+    as facts, branching over disjunctive arms. A call to an
+    unproved fn is rejected honestly. (Calls nested inside
+    an expression are phase 4, below.) If the callee may mutate slice elements
     (directly or transitively), caller slice arguments are
     havoced after the call — length kept, `sum`/`each` dropped.
     Recursion and mutual recursion are **partial correctness
-    only**, like for-cond: termination is not proved.
+    only** without a phase-4 `decreases` clause, like
+    for-cond: termination is not proved.
   - Element reads/mutation: `xs[i]`, `xs[i] = v`, `xs[i] += v`
     (and `/=`/`%=`), including struct slice fields. Bounds
     `0 <= i < len(xs)` are proved (`index bounds not proved`
@@ -199,7 +202,7 @@ worth proving; the checker makes them stick.
     reads of the same element agree. Inside a proved loop a
     mutated slice is havoced (length kept) at preservation and
     exit; mutating the for-slice base is still rejected.
-  - Division/modulo in the body (not in clauses): divisor
+  - Division/modulo in the body (clauses are phase 4): divisor
     nonzero and not the `i64lo / -1` overflow case are proved
     (`division by zero not proved impossible`). A constant
     divisor is exact (`a == c*q + r`, `|r| < |c|`, truncation
@@ -213,13 +216,101 @@ worth proving; the checker makes them stick.
     Bodies use `ret ok(v)` / `ret err(c)`, `x := f(a)?`
     propagation, and `match` on `Ok`/`Err`. A `!struct`
     invariant is assumed/proved on the ok path only.
-  - Counterexamples are still i64-only and only for bodies
-    without calls/loops/division/mutation; otherwise the
-    failure names the unproved side goal.
-- **Later / maybe**: a real SMT backend for nonlinear, proof
-  certificates emitted beside the binary so a third party can
-  re-check without trusting tokc, Virust/Guardian promises
-  ("never deletes", "report-only") proved the same way.
+  - Counterexamples were i64-only and only for bodies
+    without calls/loops/division/mutation (phase 4 extends
+    them); otherwise the failure names the unproved side goal.
+- **Phase 4 (landed, the finishing phase)**: termination,
+  jumps in proved loops, nested calls, nonlinear
+  multiplication, division/element reads in clauses, in
+  **both** compilers under `--prove`:
+  - Termination: `decreases <expr>` is a reserved-keyword fn
+    clause (at most once, always shape-validated, requires
+    `ensures`). The measure must prove nonnegative on entry;
+    at every recursive or mutual-recursive call (callee can
+    reach the caller through calls) the callee must carry
+    `decreases` too and its measure at the arguments must
+    prove nonnegative and strictly below the caller's entry
+    measure. Non-recursive helper calls are compositional —
+    their measure may be larger. With `decreases`, total
+    correctness is claimed; without it, recursion stays
+    partial correctness, exactly as phase 3. Loops:
+    `for cond invariant F decreases E { ... }` proves `E`
+    nonnegative at the first head and every next head and
+    strictly decreasing each iteration (for-range/for-slice
+    terminate by construction and reject `decreases`).
+  - `break`/`continue`/`ret` (and `?` propagation) inside a
+    proved loop: `break` exits with head invariant +
+    condition + break-path facts, `continue` re-proves the
+    invariant (and decreases measure), `ret` proves
+    `ensures`/struct invariant on that path. Body overflow
+    obligations are checked on every jump path.
+  - Nested proved-fn calls inside i64 expressions:
+    `ret inc(x) + inc(x + 1)`. The callee promise is proved
+    at the site and its ensures assumed. Only i64-returning,
+    non-slice-mutating, single-arm-ensures callees nest;
+    struct/`!T`/slice-returning, mutating, or disjunctive
+    callees bind first (whole-RHS call), rejected honestly
+    with that instruction. Calls are still not allowed
+    inside a clause (`sum`/`len`/`each`/`err`/`ok` only).
+  - Nonlinear multiplication `x * y`: a product atom (same
+    factors, same atom, in body and clauses) with sound
+    linear facts — square/sign rules, monotonicity once
+    signs are known, constant corner bounds from bounded
+    factors — accepted when each factor's sign or constant
+    bounds are provable from the path context (a square
+    always). The product carries an overflow obligation, so
+    an unbounded `x * x` is accepted as a term but not
+    proved. Truly unbounded `x * y` is rejected honestly:
+    `nonlinear term rejected: sign/bounds of both factors
+    not provable`. This is not SMT-grade nonlinear; it is
+    the sound linearizable subset. Shape validation defers
+    sign/bounds acceptance to `--prove`, like side goals.
+  - Division/modulo and element reads inside clauses
+    (`promise`/`ensures`/invariant), with the same side
+    goals (nonzero divisor, no `i64lo / -1`, index bounds)
+    proved from context; `ensures` keeps entry-value
+    semantics, and a clause division is the same atom as the
+    same division in the body. Conjuncts are assumed left to
+    right, so write the guard first:
+    `b != 0 && a / b >= 0`. Side goals inside a disjunction
+    are not guarded by the disjunct — they must follow from
+    the whole context.
+  - Variable-divisor facts strengthened: `|q| <= |a|` and
+    `|r| <= |a|` when the dividend sign is known, `|r| < |b|`
+    via divisor sign cases, quotient sign from both signs.
+    Unknown signs still contribute only range facts — sound,
+    weaker. (This fixed a phase-3 unsoundness: the `a <= 0`,
+    `b < 0` remainder bound had the wrong sign and could
+    prove `ret > 0` for `-7 % -2`; regression-tested in
+    both compilers.)
+  - Counterexamples extended to division/modulo fns and to
+    local array-literal mutation/index fns (i64 params and
+    return). Struct/slice-param, loop, and call bodies still
+    get no counterexample; the failure names the unproved
+    side goal instead. `[]i64` literals in proved bodies
+    are tracked (exact len/sum, cached elements, each-bounds
+    for constant elements).
+  - Standalone `proof/tokprove.py` brought to parity for
+    the pure-i64 subset it handles: decreases (nonnegative
+    under the promise; it has no calls, so no recursion to
+    measure), nonlinear product atoms, division/modulo in
+    body and clauses, compound assignment, `--strip` removes
+    `decreases`. It still has no calls, loops, slices,
+    structs, `!T`, or element reads — use `tokc --prove`
+    beyond the subset. It is not retired; it is the small
+    independent checker for the subset.
+  - Prover pool caps in `tokc.tok` raised (48 dims, larger
+    form/constraint/DNF pools; `promise proof too big
+    (phase 4 limit)`).
+- **Remaining honest bounds**: `!io` fns cannot carry
+  promises; no f64 promises; nonlinear is the linearizable
+  subset above, not SMT-grade; key management, governance,
+  and the other bounds at the top of this file are not
+  proved by any promise. Later / maybe: a real SMT backend,
+  proof certificates emitted beside the binary so a third
+  party can re-check without trusting tokc, Virust/Guardian
+  promises ("never deletes", "report-only") proved the
+  same way.
 
 ## Security promises worth writing first
 
@@ -235,12 +326,15 @@ worth proving; the checker makes them stick.
 ## Status
 
 Phase 0 (standalone checker) built and pushed 2026-12-29
-(tok-lang `9a8c44bf`); **phases 1-3 have landed**: both
-`tokc.py` and `tokc.tok` parse `promise`/`ensures`/`invariant`,
-always shape-validate them, and prove them before codegen
-under `--prove` (rules above; without `--prove` no proof
-runs). Phase 3 (proved-fn calls, element mutation,
-division/modulo, `!T`) has landed the same way. Promises are
+(tok-lang `9a8c44bf`); **phases 1-4 have landed**: both
+`tokc.py` and `tokc.tok` parse
+`promise`/`ensures`/`decreases`/`invariant`, always
+shape-validate them, and prove them before codegen under
+`--prove` (rules above; without `--prove` no proof runs).
+Phase 4 (termination, jumps in proved loops, nested calls,
+nonlinear multiplication, division/element reads in
+clauses) is the finishing phase and has landed the same
+way; the remaining bounds above are stated, not hidden. Promises are
 one of Tok's main selling
 features, alongside saving tokens, tok-tools, and tok-ui —
 stated that way in README, SPEC, both books, and the wiki.
