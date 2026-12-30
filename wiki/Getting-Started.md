@@ -50,7 +50,7 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.4.2**. Tok versions by stage/round with
+Current version: **0.5.0**. Tok versions by stage/round with
 semantic versioning (patch = small bugfixes, minor = bigger
 features, major = breaking); the family version is in each
 repo's `VERSION` file, and `tokc --version` reports it. The rest
@@ -184,12 +184,12 @@ Next: [[Language Tour]].
 Tok's main selling features: **saving tokens**, **tok-tools**
 (25 token-saving AI tools in Tok + 28-tool MCP), **tok-ui**
 (token-lean UI in Tok), and **promises** — math proofing for
-security, proved before code runs, zero runtime cost (phase 0
-checker; not in the compilers or packages yet). Try the checker
-from a repo checkout, one command:
+security, proved before code runs, zero runtime cost (phase 1
+landed in both compilers). Try it from a repo checkout, one
+command:
 
 ```sh
-python3 proof/tokprove.py proof/examples/ledger.tok
+python3 tokc.py proof/examples/ledger.tok --prove
 ```
 
-All four ledger promises print `PROVED`. See [[Promises]].
+All four ledger promises prove. See [[Promises]].

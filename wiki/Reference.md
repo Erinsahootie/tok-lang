@@ -7,7 +7,7 @@ machine-readable version is *Tok for AI* in `book/`.
 ## Compiler
 
 ```
-python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [--no-avx2] [-o OUT]
+python3 tokc.py FILE.tok [--target TARGET] [--exe] [--no-opt] [--no-avx2] [--prove] [-o OUT]
 ```
 
 Default target is `riscv64`; default output is assembly beside
@@ -142,19 +142,24 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   131072 and functions/declared types/globals/fn types at
   1024 each — always a clean compile error, never a crash.
 
-## Promises checker (phase 0)
+## Promises (phase 1, `--prove`)
 
 ```
-python3 proof/tokprove.py FILE.tok [--strip]
+python3 tokc.py FILE.tok --prove
 ```
 
-Proves `promise`/`ensures` clauses (math proofing for security;
-SPEC §6.4, `docs/PROOF.md`) for pure i64 functions: linear
-arithmetic, overflow obligations, counterexample on failure.
-Compile-time only, zero runtime cost. Neither compiler accepts
-promises yet — `--strip` emits plain Tok that compiles today.
-One of Tok's main selling features, with saving tokens,
-tok-tools, and tok-ui. See [[Promises]].
+Both compilers parse `promise`/`ensures` clauses (math proofing
+for security; SPEC §6.4, `docs/PROOF.md`): reserved keywords,
+after the effect, before the body, each at most once, `extern`
+rejected. Always shape-validated: pure non-`!io`, `i64` params +
+return, `ensures` required, variables = params (plus `ret` in
+`ensures`), linear subset. `--prove` proves before codegen (pure
+`i64` body subset `ret`/decl/`=`/`+=`/`-=`/`*=`/`if`-`else`,
+linear Fourier–Motzkin, overflow obligations, counterexample on
+failure, nonlinear rejected); without it no proof runs.
+Compile-time only, zero runtime cost, assembly identical modulo
+source comments. One of Tok's main selling features, with saving
+tokens, tok-tools, and tok-ui. See [[Promises]].
 
 ## Optimiser (default on)
 

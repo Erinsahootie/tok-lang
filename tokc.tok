@@ -20,6 +20,7 @@ target := 0          // 0 riscv64, 1 x86_64-linux,
 // 2 x86_64-windows, 3 x86_64-macos, 4 riscv64-linux,
 // 5 wasm, 6 arm64-macos, 7 wasm-wasi
 opt := true
+prove_mode := false  // --prove: prove promise/ensures clauses
 avx2 := true         // --no-avx2 forces SSE2 2-lane vector path
 arena_mib := 64      // --arena-mib N: BSS bump arena size
 pool := alloc(u8, 1048576)
@@ -59,6 +60,8 @@ TK_STRUCT := 21
 TK_ENUM := 22
 TK_MATCH := 23
 TK_EXPORT := 24
+TK_PROMISE := 25
+TK_ENSURES := 26
 TK_ARROW := 30
 TK_DOTDOT := 31
 TK_DECL := 32
@@ -175,6 +178,8 @@ fnode1 := alloc(i64, 1024)
 freach := alloc(i64, 1024)
 fextern := alloc(i64, 1024)
 fexport := alloc(i64, 1024)
+fpromise := alloc(i64, 1024)  // promise clause node or -1
+fensures := alloc(i64, 1024)  // ensures clause node or -1
 any_extern := false
 any_export := false
 lib_mode := false
@@ -748,6 +753,8 @@ fn inject_libm() !io {
     freach[f] = 0
     fextern[f] = 1
     fexport[f] = 0
+    fpromise[f] = 0 - 1
+    fensures[f] = 0 - 1
     fbody[f] = 0 - 1
     fnode0[f] = nnodes
     fnode1[f] = nnodes
@@ -949,6 +956,8 @@ fn keyword_kind(off:i64, n:i64) -> i64 {
   if src_eq(off, n, "struct") { ret TK_STRUCT }
   if src_eq(off, n, "enum") { ret TK_ENUM }
   if src_eq(off, n, "match") { ret TK_MATCH }
+  if src_eq(off, n, "promise") { ret TK_PROMISE }
+  if src_eq(off, n, "ensures") { ret TK_ENSURES }
   ret TK_ID
 }
 fn lex() !io {
@@ -1386,6 +1395,8 @@ fn parse_fn() !io {
   fextern[f] = 0
   if is_ext { fextern[f] = 1 }
   fexport[f] = 0
+  fpromise[f] = 0 - 1
+  fensures[f] = 0 - 1
   if is_exp { fexport[f] = 1 }
   expect(sym('('), "expected ( after function name")
   if !accept(sym(')')) {
@@ -1419,6 +1430,27 @@ fn parse_fn() !io {
     }
     adv()
     fio[f] = 1
+  }
+  // promise/ensures clauses (docs/PROOF.md): on the signature,
+  // after the effect, before the body; each at most once. Clause
+  // nodes stay before fnode0 so reachability never scans them:
+  // clauses are compile-time only, zero runtime cost.
+  for pk() == TK_PROMISE || pk() == TK_ENSURES {
+    kw := adv()
+    if tkind[kw] == TK_PROMISE {
+      if fpromise[f] >= 0 {
+        die(tline[kw], "duplicate promise clause")
+      }
+      fpromise[f] = parse_expr()
+    } else {
+      if fensures[f] >= 0 {
+        die(tline[kw], "duplicate ensures clause")
+      }
+      fensures[f] = parse_expr()
+    }
+  }
+  if is_ext && (fpromise[f] >= 0 || fensures[f] >= 0) {
+    die(line, "extern fn cannot carry promise/ensures clauses (phase 1 proves pure Tok fns)")
   }
   fnode0[f] = nnodes
   if is_ext {
@@ -1866,6 +1898,16 @@ fn parse_atom() -> i64 !io {
       expect(sym(','), "expected , or } in struct literal")
       if accept(sym('}')) { break }
     }
+    ret ndx
+  }
+  if pk() == TK_RET {
+    // `ret` as a variable names the return value, only
+    // meaningful in an ensures clause (docs/PROOF.md);
+    // anywhere else the checker/prover rejects it
+    t := adv()
+    ndx := new_node(ND_VAR, tline[t])
+    noff[ndx] = toff[t]
+    nnlen[ndx] = tlen[t]
     ret ndx
   }
   t := adv()
@@ -2406,6 +2448,8 @@ fn new_synth_fn(line:i64) -> i64 !io {
   freach[f] = 0
   fextern[f] = 0
   fexport[f] = 0
+  fpromise[f] = 0 - 1
+  fensures[f] = 0 - 1
   fcap0[f] = ncap
   fncap[f] = 0
   fenvty[f] = 0 - 1
@@ -13168,9 +13212,1109 @@ fn gen_runtime_x86_windows() {
   o("  pop rbx\n  ret\n")
 }
 
+// ------------------------------------------------------------- prove
+// Promises (docs/PROOF.md), phase 1: promise/ensures clauses on a
+// pure i64 fn signature, proved at compile time with --prove.
+// Mirrors tokc.py exactly (same subset, same verdicts): linear
+// arithmetic, Fourier-Motzkin elimination over integer
+// constraints sum(c_i * x_i) <= k, every decl/assign/ret value
+// also proved inside i64 range (Tok wraps, so a math proof
+// without that would lie). Checked i64 arithmetic throughout:
+// overflow dies "promise proof too big", never wraps unsoundly.
+// Clauses never reach codegen: zero runtime cost.
+pv_nvars := 0        // params of the fn being proved (<= 15)
+pv_fn := 0 - 1
+pv_proved := true
+// linear forms: stride 17 (16 coeffs over params + ret slot 15,
+// const at 16). Env names map to form indices.
+pf := alloc(i64, 69632)        // 4096 forms
+pf_n := 0
+pv_env_off := alloc(i64, 256)
+pv_env_len := alloc(i64, 256)
+pv_env_form := alloc(i64, 256)
+pv_nenv := 0
+// constraints: stride 25 (16 coeffs, 128-bit bound k at
+// 16..24 like FM), sum <= k
+pc := alloc(i64, 102400)       // 4096 constraints, stride 25
+pc_n := 0
+// DNF: arms of constraint indices
+pdnf_start := alloc(i64, 2048)
+pdnf_len := alloc(i64, 2048)
+pdnf_narms := 0
+pdnf_cons := alloc(i64, 32768)
+pdnf_ncons := 0
+// path stacks
+pv_cons := alloc(i64, 4096)
+pv_ncons := 0
+pv_ob := alloc(i64, 4096)
+pv_nob := 0
+// Fourier-Motzkin work buffers (stride 25, 2048 constraints)
+pfm_a := alloc(i64, 51200)
+pfm_b := alloc(i64, 51200)
+// counterexample concrete env (parallel to pv_env names)
+pv_cval := alloc(i64, 256)
+pv_cok := true
+pv_cex_vals := alloc(i64, 4)
+pv_cex_found := false
+pv_cex_ret := 0
+pv_saved := alloc(i64, 16384)  // env snapshots, 64 deep x 256
+pv_saved_top := 0
+pv_dnf_n := 0
+pv_ret_off := 0 - 1
+pv_ret_len := 0
+
+fn pv_die_big() !io {
+  die(0, "promise proof too big (phase 1 limit)")
+}
+fn pv_err(msg:[]u8, line:i64) !io {
+  die_head(line)
+  eprint("promise proof: ")
+  eprint(msg)
+  eprint(" in fn ")
+  eprint(sub(src, fname_off[pv_fn], fname_off[pv_fn] + fname_len[pv_fn]))
+  eprint(" (phase 1 proves pure i64 fns, linear arithmetic; docs/PROOF.md)\n")
+  exit(1)
+}
+fn pv_err_name(pre:[]u8, off:i64, n:i64, line:i64) !io {
+  die_head(line)
+  eprint("promise proof: ")
+  eprint(pre)
+  eprint(sub(src, off, off + n))
+  eprint(" in fn ")
+  eprint(sub(src, fname_off[pv_fn], fname_off[pv_fn] + fname_len[pv_fn]))
+  eprint(" (phase 1 proves pure i64 fns, linear arithmetic; docs/PROOF.md)\n")
+  exit(1)
+}
+fn pv_add(a:i64, b:i64) -> i64 !io {
+  if b > 0 && a > 9223372036854775807 - b { pv_die_big() }
+  if b < 0 && a < (0 - 9223372036854775807 - 1) - b { pv_die_big() }
+  ret a + b
+}
+fn pv_mul(a:i64, b:i64) -> i64 !io {
+  if a == 0 || b == 0 { ret 0 }
+  if a == 0 - 1 && b == 0 - 9223372036854775807 - 1 { pv_die_big() }
+  if b == 0 - 1 && a == 0 - 9223372036854775807 - 1 { pv_die_big() }
+  r := a * b
+  if r / a != b { pv_die_big() }
+  ret r
+}
+fn pv_neg(a:i64) -> i64 !io {
+  if a == 0 - 9223372036854775807 - 1 { pv_die_big() }
+  ret 0 - a
+}
+fn pv_gcd(a:i64, b:i64) -> i64 !io {
+  if a < 0 { a = pv_neg(a) }
+  if b < 0 { b = pv_neg(b) }
+  for b != 0 {
+    t := a % b
+    a = b
+    b = t
+  }
+  ret a
+}
+// ---- linear forms
+fn pf_new() -> i64 !io {
+  if pf_n >= 4096 { pv_die_big() }
+  f := pf_n
+  pf_n += 1
+  for i in 0..17 { pf[f * 17 + i] = 0 }
+  ret f
+}
+fn pf_const(c:i64) -> i64 !io {
+  f := pf_new()
+  pf[f * 17 + 16] = c
+  ret f
+}
+fn pf_var(idx:i64) -> i64 !io {
+  f := pf_new()
+  pf[f * 17 + idx] = 1
+  ret f
+}
+fn pf_isconst(f:i64) -> bool {
+  for i in 0..16 {
+    if pf[f * 17 + i] != 0 { ret false }
+  }
+  ret true
+}
+fn pf_add(a:i64, b:i64, s:i64) -> i64 !io {
+  f := pf_new()
+  for i in 0..17 {
+    pf[f * 17 + i] = pv_add(pf[a * 17 + i],
+                            pv_mul(s, pf[b * 17 + i]))
+  }
+  ret f
+}
+fn pf_scale(a:i64, k:i64) -> i64 !io {
+  f := pf_new()
+  for i in 0..17 { pf[f * 17 + i] = pv_mul(k, pf[a * 17 + i]) }
+  ret f
+}
+// ---- constraints sum(c_i x_i) <= k, gcd-normalised
+fn pc_new(form:i64, k:i64) -> i64 !io {
+  // form + const <= k  becomes  coeffs <= k - const (128-bit k:
+  // k - const can be HI+1 or LO-1, outside i64)
+  if pc_n >= 4096 { pv_die_big() }
+  c := pc_n
+  pc_n += 1
+  g := 0
+  for i in 0..16 {
+    pc[c * 25 + i] = pf[form * 17 + i]
+    g = pv_gcd(g, pc[c * 25 + i])
+  }
+  pv_k_load(3, c * 25, k)
+  pv_k_load(2, 0, pf[form * 17 + 16])
+  // k128 -= const: flip const sign then add
+  if pv_kb(2, 24) != 0 { pv_kbs(2, 24, 0 - pv_kb(2, 24)) }
+  pv_k_add(3, c * 25, 3, c * 25, 2, 0)
+  if g > 1 {
+    for i in 0..16 { pc[c * 25 + i] = pc[c * 25 + i] / g }
+    pv_k_div_floor(3, c * 25, g)
+  }
+  ret c
+}
+// ---- env
+fn pv_env_find(off:i64, n:i64) -> i64 {
+  i := pv_nenv - 1
+  for i >= 0 {
+    if name_eq(off, n, pv_env_off[i], pv_env_len[i]) { ret i }
+    i -= 1
+  }
+  ret 0 - 1
+}
+fn pv_env_set(off:i64, n:i64, form:i64) !io {
+  i := pv_env_find(off, n)
+  if i >= 0 {
+    pv_env_form[i] = form
+    ret
+  }
+  if pv_nenv >= 256 { pv_die_big() }
+  pv_env_off[pv_nenv] = off
+  pv_env_len[pv_nenv] = n
+  pv_env_form[pv_nenv] = form
+  pv_nenv += 1
+}
+fn pv_env_init(f:i64) !io {
+  pv_fn = f
+  pv_nvars = fnparams[f]
+  if pv_nvars > 15 { pv_die_big() }
+  pv_nenv = 0
+  for i in 0..pv_nvars {
+    p := fparam0[f] + i
+    pv_env_set(pname_off[p], pname_len[p], pf_var(i))
+  }
+}
+// ---- expression -> linear form
+fn pv_tag_name(tag:i64) -> []u8 {
+  if tag == ND_BLOCK { ret "block" }
+  if tag == ND_DECL { ret "decl" }
+  if tag == ND_ASSIGN { ret "assign" }
+  if tag == ND_RET { ret "ret" }
+  if tag == ND_IF { ret "if" }
+  if tag == ND_FORRANGE { ret "forrange" }
+  if tag == ND_FORSLICE { ret "forslice" }
+  if tag == ND_FORCOND { ret "forcond" }
+  if tag == ND_BREAK { ret "break" }
+  if tag == ND_CONT { ret "continue" }
+  if tag == ND_EXPR { ret "expr" }
+  if tag == ND_INT { ret "int" }
+  if tag == ND_CHAR { ret "char" }
+  if tag == ND_BOOL { ret "bool" }
+  if tag == ND_STR { ret "str" }
+  if tag == ND_VAR { ret "var" }
+  if tag == ND_ARRAY { ret "array" }
+  if tag == ND_INDEX { ret "index" }
+  if tag == ND_UN { ret "un" }
+  if tag == ND_BIN { ret "bin" }
+  if tag == ND_CALL { ret "call" }
+  if tag == ND_FIELD { ret "field" }
+  if tag == ND_DOTCALL { ret "dotcall" }
+  if tag == ND_STRUCTLIT { ret "structlit" }
+  if tag == ND_MATCH { ret "match" }
+  if tag == ND_CLOSURE { ret "closure" }
+  if tag == ND_ICALL { ret "icall" }
+  ret "expr"
+}
+fn pv_unsupported(what:[]u8, e:i64) !io {
+  die_head(nline[e])
+  eprint("promise proof: unsupported ")
+  eprint(what)
+  eprint(" (")
+  eprint(pv_tag_name(ntag[e]))
+  eprint(") in fn ")
+  eprint(sub(src, fname_off[pv_fn], fname_off[pv_fn] + fname_len[pv_fn]))
+  eprint(" (phase 1 proves pure i64 fns, linear arithmetic; docs/PROOF.md)\n")
+  exit(1)
+}
+fn pv_lin(e:i64) -> i64 !io {
+  if ntag[e] == ND_INT {
+    lit_value(e)
+    if lit_over { pv_die_big() }
+    ret pf_const(lit_val)
+  }
+  if ntag[e] == ND_BOOL { ret pf_const(nval[e]) }
+  if ntag[e] == ND_VAR {
+    i := pv_env_find(noff[e], nnlen[e])
+    if i < 0 {
+      pv_err_name("unknown variable ", noff[e], nnlen[e], nline[e])
+    }
+    ret pv_env_form[i]
+  }
+  if ntag[e] == ND_UN && na[e] == sym('-') {
+    ret pf_scale(pv_lin(nchild[e]), 0 - 1)
+  }
+  if ntag[e] == ND_BIN &&
+     (na[e] == sym('+') || na[e] == sym('-') || na[e] == sym('*')) {
+    a := pv_lin(nchild[e])
+    b := pv_lin(nnext[nchild[e]])
+    if na[e] == sym('+') { ret pf_add(a, b, 1) }
+    if na[e] == sym('-') { ret pf_add(a, b, 0 - 1) }
+    if pf_isconst(a) { ret pf_scale(b, pf[a * 17 + 16]) }
+    if pf_isconst(b) { ret pf_scale(a, pf[b * 17 + 16]) }
+    pv_err("nonlinear term rejected, not approximated", nline[e])
+  }
+  pv_unsupported("expression", e)
+  ret 0
+}
+// ---- boolean formula -> DNF (returns arm start; count in pv_dnf_n)
+fn pdnf_arm(cons0:i64, n:i64) -> i64 !io {
+  // cons0: index into pdnf_cons of n constraint indices already
+  // appended by caller via pdnf_push; here just register the arm
+  if pdnf_narms >= 2048 { pv_die_big() }
+  a := pdnf_narms
+  pdnf_narms += 1
+  pdnf_start[a] = cons0
+  pdnf_len[a] = n
+  ret a
+}
+fn pdnf_push(c:i64) !io {
+  if pdnf_ncons >= 32768 { pv_die_big() }
+  pdnf_cons[pdnf_ncons] = c
+  pdnf_ncons += 1
+}
+fn pv_formula(e:i64, neg:bool) -> i64 !io {
+  // returns first arm index; pv_dnf_n = number of arms
+  if ntag[e] == ND_BIN && (na[e] == TK_AND || na[e] == TK_OR) {
+    conj := (na[e] == TK_AND) != neg
+    a0 := pv_formula(nchild[e], neg)
+    an := pv_dnf_n
+    b0 := pv_formula(nnext[nchild[e]], neg)
+    bn := pv_dnf_n
+    if !conj {
+      // union: copy both arm descriptor ranges to a fresh
+      // contiguous range (construction may leave junk arms
+      // between a0+an and b0)
+      start := pdnf_narms
+      for i in 0..an { pdnf_arm(pdnf_start[a0 + i], pdnf_len[a0 + i]) }
+      for i in 0..bn { pdnf_arm(pdnf_start[b0 + i], pdnf_len[b0 + i]) }
+      pv_dnf_n = an + bn
+      ret start
+    }
+    start := pdnf_narms
+    for i in 0..an {
+      for j in 0..bn {
+        c0 := pdnf_ncons
+        for k in 0..pdnf_len[a0 + i] {
+          pdnf_push(pdnf_cons[pdnf_start[a0 + i] + k])
+        }
+        for k in 0..pdnf_len[b0 + j] {
+          pdnf_push(pdnf_cons[pdnf_start[b0 + j] + k])
+        }
+        pdnf_arm(c0, pdnf_len[a0 + i] + pdnf_len[b0 + j])
+      }
+    }
+    pv_dnf_n = pdnf_narms - start
+    ret start
+  }
+  if ntag[e] == ND_UN && na[e] == sym('!') {
+    ret pv_formula(nchild[e], !neg)
+  }
+  if ntag[e] == ND_BIN && is_cmp(na[e]) {
+    d := pf_add(pv_lin(nchild[e]), pv_lin(nnext[nchild[e]]), 0 - 1)
+    nd := pf_scale(d, 0 - 1)
+    op := na[e]
+    if neg {
+      if op == TK_GE { op = sym('<') }
+      else if op == sym('>') { op = TK_LE }
+      else if op == TK_LE { op = sym('>') }
+      else if op == sym('<') { op = TK_GE }
+      else if op == TK_EQ { op = TK_NE }
+      else if op == TK_NE { op = TK_EQ }
+    }
+    start := pdnf_narms
+    if op == TK_GE {
+      c0 := pdnf_ncons; pdnf_push(pc_new(nd, 0)); pdnf_arm(c0, 1)
+    } else if op == sym('>') {
+      c0 := pdnf_ncons; pdnf_push(pc_new(nd, 0 - 1)); pdnf_arm(c0, 1)
+    } else if op == TK_LE {
+      c0 := pdnf_ncons; pdnf_push(pc_new(d, 0)); pdnf_arm(c0, 1)
+    } else if op == sym('<') {
+      c0 := pdnf_ncons; pdnf_push(pc_new(d, 0 - 1)); pdnf_arm(c0, 1)
+    } else if op == TK_EQ {
+      c0 := pdnf_ncons
+      pdnf_push(pc_new(d, 0)); pdnf_push(pc_new(nd, 0))
+      pdnf_arm(c0, 2)
+    } else {
+      c0 := pdnf_ncons; pdnf_push(pc_new(d, 0 - 1)); pdnf_arm(c0, 1)
+      c0 = pdnf_ncons; pdnf_push(pc_new(nd, 0 - 1)); pdnf_arm(c0, 1)
+    }
+    pv_dnf_n = pdnf_narms - start
+    ret start
+  }
+  // bare arithmetic as bool: != 0 (negated: == 0)
+  d := pv_lin(e)
+  nd := pf_scale(d, 0 - 1)
+  start := pdnf_narms
+  if neg {
+    c0 := pdnf_ncons
+    pdnf_push(pc_new(d, 0)); pdnf_push(pc_new(nd, 0))
+    pdnf_arm(c0, 2)
+  } else {
+    c0 := pdnf_ncons; pdnf_push(pc_new(d, 0 - 1)); pdnf_arm(c0, 1)
+    c0 = pdnf_ncons; pdnf_push(pc_new(nd, 0 - 1)); pdnf_arm(c0, 1)
+  }
+  pv_dnf_n = pdnf_narms - start
+  ret start
+}
+// Fourier-Motzkin bound k is 128-bit (sign at slot 24, magnitude
+// in 8 base-65536 limbs at slots 16..23): i64-range bounds have
+// k = 9223372036854775807, which overflows i64 the moment FM
+// multiplies it by a coefficient. Coefficients stay checked i64.
+pv_k_tmp := alloc(i64, 64)
+pv_k_acc := alloc(i64, 32)
+fn pv_kb(buf:i64, idx:i64) -> i64 {
+  if buf == 0 { ret pfm_a[idx] }
+  if buf == 1 { ret pfm_b[idx] }
+  if buf == 3 { ret pc[idx] }
+  ret pv_k_tmp[idx]
+}
+fn pv_kbs(buf:i64, idx:i64, v:i64) {
+  if buf == 0 { pfm_a[idx] = v }
+  else if buf == 1 { pfm_b[idx] = v }
+  else if buf == 3 { pc[idx] = v }
+  else { pv_k_tmp[idx] = v }
+}
+fn pv_k_load(buf:i64, base:i64, k:i64) {
+  mag := k
+  sign := 1
+  if k < 0 {
+    sign = 0 - 1
+    if k == 0 - 9223372036854775807 - 1 {
+      mag = 9223372036854775807
+      pv_kbs(buf, base + 16, 0)
+      pv_kbs(buf, base + 17, 0)
+      pv_kbs(buf, base + 18, 0)
+      pv_kbs(buf, base + 19, 32768)
+      for i in 20..24 { pv_kbs(buf, base + i, 0) }
+      pv_kbs(buf, base + 24, sign)
+      ret
+    }
+    mag = 0 - k
+  }
+  if k == 0 { sign = 0 }
+  for i in 0..8 {
+    pv_kbs(buf, base + 16 + i, mag & 65535)
+    mag = mag >> 16
+  }
+  pv_kbs(buf, base + 24, sign)
+}
+fn pv_k_iszero(buf:i64, base:i64) -> bool {
+  ret pv_kb(buf, base + 24) == 0
+}
+fn pv_k_cmpmag(a:i64, ab:i64, b:i64, bb:i64) -> i64 {
+  i := 7
+  for i >= 0 {
+    if pv_kb(a, ab + 16 + i) != pv_kb(b, bb + 16 + i) {
+      if pv_kb(a, ab + 16 + i) > pv_kb(b, bb + 16 + i) { ret 1 }
+      ret 0 - 1
+    }
+    i -= 1
+  }
+  ret 0
+}
+fn pv_k_addmag(dst:i64, db:i64, a:i64, ab:i64, b:i64, bb:i64) !io {
+  carry := 0
+  for i in 0..8 {
+    v := pv_kb(a, ab + 16 + i) + pv_kb(b, bb + 16 + i) + carry
+    pv_kbs(dst, db + 16 + i, v & 65535)
+    carry = v >> 16
+  }
+  if carry != 0 { pv_die_big() }
+}
+fn pv_k_submag(dst:i64, db:i64, a:i64, ab:i64, b:i64, bb:i64) {
+  // requires |a| >= |b|
+  borrow := 0
+  for i in 0..8 {
+    v := pv_kb(a, ab + 16 + i) - pv_kb(b, bb + 16 + i) - borrow
+    if v < 0 {
+      v += 65536
+      borrow = 1
+    } else {
+      borrow = 0
+    }
+    pv_kbs(dst, db + 16 + i, v)
+  }
+}
+fn pv_k_fixsign(buf:i64, base:i64) {
+  zero := true
+  for i in 0..8 {
+    if pv_kb(buf, base + 16 + i) != 0 { zero = false }
+  }
+  if zero { pv_kbs(buf, base + 24, 0 ) }
+}
+fn pv_k_add(dst:i64, db:i64, a:i64, ab:i64, b:i64, bb:i64) !io {
+  if pv_k_iszero(a, ab) {
+    for i in 16..25 { pv_kbs(dst, db + i, pv_kb(b, bb + i) ) }
+    ret
+  }
+  if pv_k_iszero(b, bb) {
+    for i in 16..25 { pv_kbs(dst, db + i, pv_kb(a, ab + i) ) }
+    ret
+  }
+  if pv_kb(a, ab + 24) == pv_kb(b, bb + 24) {
+    pv_k_addmag(dst, db, a, ab, b, bb)
+    pv_kbs(dst, db + 24, pv_kb(a, ab + 24))
+  } else if pv_k_cmpmag(a, ab, b, bb) >= 0 {
+    pv_k_submag(dst, db, a, ab, b, bb)
+    pv_kbs(dst, db + 24, pv_kb(a, ab + 24))
+  } else {
+    pv_k_submag(dst, db, b, bb, a, ab)
+    pv_kbs(dst, db + 24, pv_kb(b, bb + 24))
+  }
+  pv_k_fixsign(dst, db)
+}
+fn pv_k_mul(dst:i64, db:i64, a:i64, ab:i64, coeff:i64) !io {
+  if coeff == 0 || pv_k_iszero(a, ab) {
+    for i in 16..25 { pv_kbs(dst, db + i, 0 ) }
+    ret
+  }
+  sign := pv_kb(a, ab + 24)
+  mag := coeff
+  if coeff < 0 {
+    sign = 0 - sign
+    if coeff == 0 - 9223372036854775807 - 1 { pv_die_big() }
+    mag = 0 - coeff
+  }
+  // magnitude limbs of coeff (4 base-65536 chunks)
+  for i in 16..25 { pv_k_acc[i] = 0 }
+  for i in 0..8 {
+    if pv_kb(a, ab + 16 + i) == 0 { continue }
+    carry := 0
+    m := mag
+    for j in 0..4 {
+      chunk := m & 65535
+      m = m >> 16
+      if i + j >= 8 {
+        if chunk != 0 { pv_die_big() }
+        continue
+      }
+      v := pv_k_acc[16 + i + j] + pv_kb(a, ab + 16 + i) * chunk + carry
+      pv_k_acc[16 + i + j] = v & 65535
+      carry = v >> 16
+    }
+    k := i + 4
+    for carry != 0 {
+      if k >= 8 { pv_die_big() }
+      v := pv_k_acc[16 + k] + carry
+      pv_k_acc[16 + k] = v & 65535
+      carry = v >> 16
+      k += 1
+    }
+  }
+  for i in 16..24 { pv_kbs(dst, db + i, pv_k_acc[i] ) }
+  pv_kbs(dst, db + 24, sign)
+  pv_k_fixsign(dst, db)
+}
+fn pv_k_div_floor(buf:i64, base:i64, g:i64) {
+  // k = floor(k / g), g > 1: magnitude divmod, negative rounds down
+  rem := 0
+  i := 7
+  for i >= 0 {
+    cur := rem * 65536 + pv_kb(buf, base + 16 + i)
+    pv_kbs(buf, base + 16 + i, cur / g)
+    rem = cur % g
+    i -= 1
+  }
+  if pv_kb(buf, base + 24) < 0 && rem != 0 {
+    carry := 1
+    for j in 0..8 {
+      v := pv_kb(buf, base + 16 + j) + carry
+      pv_kbs(buf, base + 16 + j, v & 65535)
+      carry = v >> 16
+    }
+  }
+  pv_k_fixsign(buf, base)
+}
+fn pv_fm_unsat(arm:i64, single:i64) -> bool !io {
+  // load into pfm_a (stride 25: 16 coeffs, k128 at 16..24)
+  n := 0
+  for i in 0..pv_ncons {
+    c := pv_cons[i]
+    for j in 0..25 { pfm_a[n * 25 + j] = pc[c * 25 + j] }
+    n += 1
+  }
+  if arm >= 0 {
+    for i in 0..pdnf_len[arm] {
+      c := pdnf_cons[pdnf_start[arm] + i]
+      for j in 0..25 { pfm_a[n * 25 + j] = pc[c * 25 + j] }
+      n += 1
+    }
+  }
+  if single >= 0 {
+    for j in 0..25 { pfm_a[n * 25 + j] = pc[single * 25 + j] }
+    n += 1
+  }
+  if n > 4000 { pv_die_big() }
+  cur := 0
+  for true {
+    m := 0
+    for i in 0..n {
+      isconst := true
+      for j in 0..16 {
+        v := 0
+        if cur == 0 { v = pfm_a[i * 25 + j] } else { v = pfm_b[i * 25 + j] }
+        if v != 0 { isconst = false }
+      }
+      if isconst {
+        sign := 0
+        if cur == 0 { sign = pfm_a[i * 25 + 24] } else { sign = pfm_b[i * 25 + 24] }
+        if sign < 0 { ret true }
+      } else {
+        if m != i {
+          for j in 0..25 {
+            v := 0
+            if cur == 0 { v = pfm_a[i * 25 + j] } else { v = pfm_b[i * 25 + j] }
+            if cur == 0 { pfm_a[m * 25 + j] = v } else { pfm_b[m * 25 + j] = v }
+          }
+        }
+        m += 1
+      }
+    }
+    n = m
+    if n == 0 { ret false }
+    var := 0 - 1
+    for i in 0..n {
+      for j in 0..16 {
+        v := 0
+        if cur == 0 { v = pfm_a[i * 25 + j] } else { v = pfm_b[i * 25 + j] }
+        if v != 0 && var < 0 { var = j }
+      }
+    }
+    m = 0
+    for i in 0..n {
+      a := 0
+      if cur == 0 { a = pfm_a[i * 25 + var] } else { a = pfm_b[i * 25 + var] }
+      if a == 0 {
+        if m >= 2048 { pv_die_big() }
+        for j in 0..25 {
+          v := 0
+          if cur == 0 { v = pfm_a[i * 25 + j] } else { v = pfm_b[i * 25 + j] }
+          if cur == 0 { pfm_b[m * 25 + j] = v } else { pfm_a[m * 25 + j] = v }
+        }
+        m += 1
+      }
+    }
+    for i in 0..n {
+      a1 := 0
+      if cur == 0 { a1 = pfm_a[i * 25 + var] } else { a1 = pfm_b[i * 25 + var] }
+      if a1 > 0 {
+        for q in 0..n {
+          a2 := 0
+          if cur == 0 { a2 = pfm_a[q * 25 + var] } else { a2 = pfm_b[q * 25 + var] }
+          if a2 < 0 {
+            if m >= 2048 { pv_die_big() }
+            g := 0
+            for j in 0..16 {
+              v1 := 0
+              v2 := 0
+              if cur == 0 {
+                v1 = pfm_a[i * 25 + j]; v2 = pfm_a[q * 25 + j]
+              } else {
+                v1 = pfm_b[i * 25 + j]; v2 = pfm_b[q * 25 + j]
+              }
+              comb := pv_add(pv_mul(pv_neg(a2), v1), pv_mul(a1, v2))
+              if cur == 0 { pfm_b[m * 25 + j] = comb } else { pfm_a[m * 25 + j] = comb }
+              g = pv_gcd(g, comb)
+            }
+            // k = (-a2)*k1 + a1*k2 in 128-bit, via tmp slots
+            if cur == 0 {
+              pv_k_mul(2, 0, 0, i * 25, pv_neg(a2))
+              pv_k_mul(2, 32, 0, q * 25, a1)
+              pv_k_add(1, m * 25, 2, 0, 2, 32)
+            } else {
+              pv_k_mul(2, 0, 1, i * 25, pv_neg(a2))
+              pv_k_mul(2, 32, 1, q * 25, a1)
+              pv_k_add(0, m * 25, 2, 0, 2, 32)
+            }
+            if g > 1 {
+              for j in 0..16 {
+                if cur == 0 {
+                  pfm_b[m * 25 + j] = pfm_b[m * 25 + j] / g
+                } else {
+                  pfm_a[m * 25 + j] = pfm_a[m * 25 + j] / g
+                }
+              }
+              if cur == 0 {
+                pv_k_div_floor(1, m * 25, g)
+              } else {
+                pv_k_div_floor(0, m * 25, g)
+              }
+            }
+            m += 1
+          }
+        }
+      }
+    }
+    n = m
+    if cur == 0 { cur = 1 } else { cur = 0 }
+  }
+  ret false
+}
+// ---- path exploration
+fn pv_push_cons(c:i64) !io {
+  if pv_ncons >= 4096 { pv_die_big() }
+  pv_cons[pv_ncons] = c
+  pv_ncons += 1
+}
+fn pv_leaf(retform:i64) !io {
+  // ensures must hold: cons + not(ensures) unsat, each DNF arm.
+  // ret names the return value in the ensures env.
+  saved_nenv := pv_nenv
+  // find or add "ret" by name from the ensures node text: use a
+  // synthetic entry pointing at the ensures clause offset is not
+  // available; instead pv_env_set with the fn name would clash.
+  // The caller sets pv_ret_off/len from a ret var in ensures, or
+  // -1 when ensures never mentions ret.
+  if pv_ret_off >= 0 {
+    pv_env_set(pv_ret_off, pv_ret_len, retform)
+  }
+  a0 := pv_formula(fensures[pv_fn], true)
+  an := pv_dnf_n
+  for i in 0..an {
+    if !pv_fm_unsat(a0 + i, 0 - 1) { pv_proved = false }
+  }
+  pv_nenv = saved_nenv
+  // overflow: every obligation inside i64 on this path.
+  // ob <= HI negated: ob >= HI+1  <=>  -ob <= -HI-1 = LO
+  // ob >= LO negated: ob <= LO-1  <=>  ob + 1 <= LO
+  for i in 0..pv_nob {
+    ob := pv_ob[i]
+    negob := pf_scale(ob, 0 - 1)
+    if !pv_fm_unsat(0 - 1, pc_new(negob, 0 - 9223372036854775807 - 1)) {
+      pv_proved = false
+    }
+    ob1 := pf_add(ob, pf_const(1), 1)
+    if !pv_fm_unsat(0 - 1, pc_new(ob1, 0 - 9223372036854775807 - 1)) {
+      pv_proved = false
+    }
+  }
+}
+fn pv_find_ret(e:i64) {
+  if e < 0 { ret }
+  if ntag[e] == ND_VAR && src_eq(noff[e], nnlen[e], "ret") {
+    pv_ret_off = noff[e]
+    pv_ret_len = nnlen[e]
+  }
+  c := nchild[e]
+  for c >= 0 {
+    pv_find_ret(c)
+    c = nnext[c]
+  }
+}
+fn pv_paths(first:i64, cont:i64) !io {
+  if first < 0 {
+    if cont < 0 {
+      pv_err("a path reaches the end without ret", fline[pv_fn])
+    }
+    pv_paths(cont, 0 - 1)
+    ret
+  }
+  s := first
+  rest := nnext[s]
+  eff_cont := rest
+  if eff_cont < 0 { eff_cont = cont }
+  if ntag[s] == ND_RET {
+    if nchild[s] < 0 { pv_err("ret with no value", nline[s]) }
+    r := pv_lin(nchild[s])
+    if pv_nob >= 4096 { pv_die_big() }
+    pv_ob[pv_nob] = r
+    pv_nob += 1
+    pv_leaf(r)
+    pv_nob -= 1
+    ret
+  }
+  if ntag[s] == ND_DECL || ntag[s] == ND_ASSIGN {
+    name_off := 0
+    name_len := 0
+    op := sym('=')
+    rhs := 0
+    if ntag[s] == ND_DECL {
+      name_off = noff[s]; name_len = nnlen[s]; rhs = nchild[s]
+    } else {
+      tgt := nchild[s]
+      if ntag[tgt] != ND_VAR {
+        pv_err("assignment to a non-variable", nline[s])
+      }
+      name_off = noff[tgt]; name_len = nnlen[tgt]
+      op = na[s]; rhs = nnext[tgt]
+      if pv_env_find(name_off, name_len) < 0 {
+        pv_err_name("unknown variable ", name_off, name_len, nline[s])
+      }
+    }
+    v := pv_lin(rhs)
+    if op == TK_PLUSEQ || op == TK_MINUSEQ || op == TK_MULEQ {
+      cur := pv_env_form[pv_env_find(name_off, name_len)]
+      if op == TK_PLUSEQ { v = pf_add(cur, v, 1) }
+      else if op == TK_MINUSEQ { v = pf_add(cur, v, 0 - 1) }
+      else if pf_isconst(v) { v = pf_scale(cur, pf[v * 17 + 16]) }
+      else if pf_isconst(cur) { v = pf_scale(v, pf[cur * 17 + 16]) }
+      else { pv_err("nonlinear term rejected", nline[s]) }
+    } else if op != sym('=') {
+      die_head(nline[s])
+      eprint("promise proof: unsupported assignment ")
+      if op == TK_DIVEQ { eprint("/=") }
+      else if op == TK_MODEQ { eprint("%=") }
+      else if op == TK_ANDEQ { eprint("&=") }
+      else if op == TK_OREQ { eprint("|=") }
+      else if op == TK_XOREQ { eprint("^=") }
+      else if op == TK_SHLEQ { eprint("<<=") }
+      else if op == TK_SHREQ { eprint(">>=") }
+      else { eprint("?=") }
+      eprint(" in fn ")
+      eprint(sub(src, fname_off[pv_fn], fname_off[pv_fn] + fname_len[pv_fn]))
+      eprint(" (phase 1 proves pure i64 fns, linear arithmetic; docs/PROOF.md)\n")
+      exit(1)
+    }
+    saved_nenv := pv_nenv
+    if pv_saved_top >= 64 { pv_die_big() }
+    saved_form := pv_saved_top * 256
+    pv_saved_top += 1
+    for i in 0..pv_nenv { pv_saved[saved_form + i] = pv_env_form[i] }
+    pv_env_set(name_off, name_len, v)
+    if pv_nob >= 4096 { pv_die_big() }
+    pv_ob[pv_nob] = v
+    pv_nob += 1
+    pv_paths(rest, cont)
+    pv_nob -= 1
+    pv_nenv = saved_nenv
+    for i in 0..saved_nenv { pv_env_form[i] = pv_saved[saved_form + i] }
+    pv_saved_top -= 1
+    ret
+  }
+  if ntag[s] == ND_IF {
+    cond := nchild[s]
+    then_blk := nnext[cond]
+    else_blk := nnext[then_blk]
+    saved_nenv := pv_nenv
+    if pv_saved_top >= 64 { pv_die_big() }
+    saved_form := pv_saved_top * 256
+    pv_saved_top += 1
+    for i in 0..pv_nenv { pv_saved[saved_form + i] = pv_env_form[i] }
+    saved_ncons := pv_ncons
+    a0 := pv_formula(cond, false)
+    an := pv_dnf_n
+    for i in 0..an {
+      pv_ncons = saved_ncons
+      for k in 0..pdnf_len[a0 + i] {
+        pv_push_cons(pdnf_cons[pdnf_start[a0 + i] + k])
+      }
+      pv_paths(nchild[then_blk], eff_cont)
+      pv_nenv = saved_nenv
+      for q in 0..saved_nenv { pv_env_form[q] = pv_saved[saved_form + q] }
+    }
+    pv_ncons = saved_ncons
+    a0 = pv_formula(cond, true)
+    an = pv_dnf_n
+    for i in 0..an {
+      pv_ncons = saved_ncons
+      for k in 0..pdnf_len[a0 + i] {
+        pv_push_cons(pdnf_cons[pdnf_start[a0 + i] + k])
+      }
+      pv_paths(nchild[else_blk], eff_cont)
+      pv_nenv = saved_nenv
+      for q in 0..saved_nenv { pv_env_form[q] = pv_saved[saved_form + q] }
+    }
+    pv_ncons = saved_ncons
+    pv_saved_top -= 1
+    ret
+  }
+  die_head(nline[s])
+  eprint("promise proof: unsupported statement (")
+  eprint(pv_tag_name(ntag[s]))
+  eprint("); loops and calls are phase 2/3 in fn ")
+  eprint(sub(src, fname_off[pv_fn], fname_off[pv_fn] + fname_len[pv_fn]))
+  eprint(" (phase 1 proves pure i64 fns, linear arithmetic; docs/PROOF.md)\n")
+  exit(1)
+}
+// ---- counterexample hunt (concrete eval, checked arithmetic)
+fn pv_concrete(e:i64) -> i64 {
+  if !pv_cok { ret 0 }
+  if ntag[e] == ND_INT {
+    lit_value(e)
+    if lit_over { pv_cok = false; ret 0 }
+    ret lit_val
+  }
+  if ntag[e] == ND_BOOL { ret nval[e] }
+  if ntag[e] == ND_VAR {
+    i := pv_env_find(noff[e], nnlen[e])
+    if i < 0 { pv_cok = false; ret 0 }
+    ret pv_cval[i]
+  }
+  if ntag[e] == ND_UN {
+    v := pv_concrete(nchild[e])
+    if na[e] == sym('-') {
+      if v == 0 - 9223372036854775807 - 1 { pv_cok = false; ret 0 }
+      ret 0 - v
+    }
+    if na[e] == sym('!') {
+      if v != 0 { ret 0 }
+      ret 1
+    }
+    pv_cok = false
+    ret 0
+  }
+  if ntag[e] == ND_BIN {
+    op := na[e]
+    if op == TK_AND {
+      a := pv_concrete(nchild[e])
+      if a == 0 { ret 0 }
+      b := pv_concrete(nnext[nchild[e]])
+      if b != 0 { ret 1 }
+      ret 0
+    }
+    if op == TK_OR {
+      a := pv_concrete(nchild[e])
+      if a != 0 { ret 1 }
+      b := pv_concrete(nnext[nchild[e]])
+      if b != 0 { ret 1 }
+      ret 0
+    }
+    a := pv_concrete(nchild[e])
+    b := pv_concrete(nnext[nchild[e]])
+    if !pv_cok { ret 0 }
+    if op == sym('+') {
+      if (b > 0 && a > 9223372036854775807 - b) ||
+         (b < 0 && a < (0 - 9223372036854775807 - 1) - b) {
+        pv_cok = false; ret 0
+      }
+      ret a + b
+    }
+    if op == sym('-') {
+      if (b < 0 && a > 9223372036854775807 + b) ||
+         (b > 0 && a < (0 - 9223372036854775807 - 1) + b) {
+        pv_cok = false; ret 0
+      }
+      ret a - b
+    }
+    if op == sym('*') {
+      if a != 0 && b != 0 {
+        if (a == 0 - 1 && b == 0 - 9223372036854775807 - 1) ||
+           (b == 0 - 1 && a == 0 - 9223372036854775807 - 1) {
+          pv_cok = false; ret 0
+        }
+        r := a * b
+        if r / a != b { pv_cok = false; ret 0 }
+        ret r
+      }
+      ret 0
+    }
+    if op == TK_EQ { if a == b { ret 1 } ret 0 }
+    if op == TK_NE { if a != b { ret 1 } ret 0 }
+    if op == TK_GE { if a >= b { ret 1 } ret 0 }
+    if op == TK_LE { if a <= b { ret 1 } ret 0 }
+    if op == sym('>') { if a > b { ret 1 } ret 0 }
+    if op == sym('<') { if a < b { ret 1 } ret 0 }
+  }
+  pv_cok = false
+  ret 0
+}
+fn pv_run_concrete(first:i64) -> i64 {
+  // returns ret value, or sets pv_cok=false; pv_cok also false
+  // with pv_cex_ret untouched when no ret is reached is handled
+  // by the caller via a sentinel global
+  s := first
+  for s >= 0 {
+    if ntag[s] == ND_RET {
+      if nchild[s] < 0 { pv_cok = false; ret 0 }
+      pv_cex_ret = pv_concrete(nchild[s])
+      ret 1
+    }
+    if ntag[s] == ND_DECL {
+      v := pv_concrete(nchild[s])
+      i := pv_env_find(noff[s], nnlen[s])
+      if i < 0 {
+        if pv_nenv >= 256 { pv_cok = false; ret 0 }
+        pv_env_off[pv_nenv] = noff[s]
+        pv_env_len[pv_nenv] = nnlen[s]
+        pv_env_form[pv_nenv] = 0
+        i = pv_nenv
+        pv_nenv += 1
+      }
+      pv_cval[i] = v
+    } else if ntag[s] == ND_ASSIGN {
+      tgt := nchild[s]
+      if ntag[tgt] != ND_VAR { pv_cok = false; ret 0 }
+      v := pv_concrete(nnext[tgt])
+      i := pv_env_find(noff[tgt], nnlen[tgt])
+      if i < 0 { pv_cok = false; ret 0 }
+      if na[s] == TK_PLUSEQ { v = pv_cval[i] + v }
+      else if na[s] == TK_MINUSEQ { v = pv_cval[i] - v }
+      else if na[s] == TK_MULEQ { v = pv_cval[i] * v }
+      else if na[s] != sym('=') { pv_cok = false; ret 0 }
+      pv_cval[i] = v
+    } else if ntag[s] == ND_IF {
+      cond := nchild[s]
+      then_blk := nnext[cond]
+      else_blk := nnext[then_blk]
+      blk := else_blk
+      if pv_concrete(cond) != 0 { blk = then_blk }
+      if pv_run_concrete(nchild[blk]) == 1 { ret 1 }
+      if !pv_cok { ret 0 }
+    } else {
+      pv_cok = false
+      ret 0
+    }
+    s = nnext[s]
+  }
+  ret 0
+}
+fn pv_cex_try(f:i64) !io {
+  pv_env_init(f)
+  for i in 0..pv_nvars { pv_cval[i] = pv_cex_vals[i] }
+  pv_cok = true
+  if fpromise[f] >= 0 {
+    if pv_concrete(fpromise[f]) == 0 { ret }
+  }
+  if !pv_cok { ret }
+  if pv_run_concrete(nchild[fbody[f]]) != 1 { ret }
+  if !pv_cok { ret }
+  // ret in ensures env
+  if pv_ret_off >= 0 {
+    i := pv_env_find(pv_ret_off, pv_ret_len)
+    if i < 0 {
+      if pv_nenv >= 256 { ret }
+      pv_env_off[pv_nenv] = pv_ret_off
+      pv_env_len[pv_nenv] = pv_ret_len
+      pv_env_form[pv_nenv] = 0
+      i = pv_nenv
+      pv_nenv += 1
+    }
+    pv_cval[i] = pv_cex_ret
+  }
+  pv_cok = true
+  ok := pv_concrete(fensures[f])
+  if pv_cok && ok == 0 { pv_cex_found = true }
+}
+fn pv_cex_search(f:i64, idx:i64) !io {
+  if pv_cex_found { ret }
+  if idx >= pv_nvars {
+    pv_cex_try(f)
+    ret
+  }
+  v := 0 - 8
+  for v < 65 {
+    pv_cex_vals[idx] = v
+    pv_cex_search(f, idx + 1)
+    if pv_cex_found { ret }
+    v += 1
+  }
+}
+// ---- validate / prove entry points
+fn pv_validate_fn(f:i64) !io {
+  pv_fn = f
+  if fio[f] != 0 { pv_err("!io fns cannot carry promises yet", fline[f]) }
+  if fbody[f] < 0 { pv_err("extern fns cannot carry promises", fline[f]) }
+  if fret[f] != TY_I64 {
+    pv_err("params and return must all be i64", fline[f])
+  }
+  for i in 0..fnparams[f] {
+    if pty[fparam0[f] + i] != TY_I64 {
+      pv_err("params and return must all be i64", fline[f])
+    }
+  }
+  if fensures[f] < 0 {
+    pv_err("promise without ensures proves nothing; state what the fn guarantees", fline[f])
+  }
+  pv_env_init(f)
+  if fpromise[f] >= 0 { pv_formula(fpromise[f], false) }
+  // ensures: ret is a dedicated dimension (slot 15)
+  pv_ret_off = 0 - 1
+  pv_ret_len = 0
+  pv_find_ret(fensures[f])
+  if pv_ret_off >= 0 {
+    pv_env_set(pv_ret_off, pv_ret_len, pf_var(15))
+  }
+  pv_formula(fensures[f], false)
+}
+fn validate_promises() !io {
+  for f in 0..nfns {
+    if fpromise[f] >= 0 || fensures[f] >= 0 { pv_validate_fn(f) }
+  }
+}
+fn prove_promises() !io {
+  validate_promises()
+  for f in 0..nfns {
+    if fpromise[f] < 0 && fensures[f] < 0 { continue }
+    pv_env_init(f)
+    pv_ret_off = 0 - 1
+    pv_ret_len = 0
+    pv_find_ret(fensures[f])
+    pv_ncons = 0
+    pv_nob = 0
+    // params themselves are i64:
+    // x <= HI  and  -x - 1 <= HI  (i.e. x >= LO)
+    for i in 0..pv_nvars {
+      pv_push_cons(pc_new(pf_var(i), 9223372036854775807))
+      negx1 := pf_add(pf_scale(pf_var(i), 0 - 1), pf_const(1), 0 - 1)
+      pv_push_cons(pc_new(negx1, 9223372036854775807))
+    }
+    base_ncons := pv_ncons
+    pv_proved = true
+    if fpromise[f] >= 0 {
+      a0 := pv_formula(fpromise[f], false)
+      an := pv_dnf_n
+      for i in 0..an {
+        pv_ncons = base_ncons
+        for k in 0..pdnf_len[a0 + i] {
+          pv_push_cons(pdnf_cons[pdnf_start[a0 + i] + k])
+        }
+        pv_env_init(f)
+        pv_paths(nchild[fbody[f]], 0 - 1)
+      }
+    } else {
+      pv_paths(nchild[fbody[f]], 0 - 1)
+    }
+    if !pv_proved {
+      pv_cex_found = false
+      if fnparams[f] <= 4 {
+        pv_nvars = fnparams[f]
+        pv_cex_search(f, 0)
+      }
+      die_head(fline[f])
+      eprint("promise not proved for fn ")
+      eprint(sub(src, fname_off[f], fname_off[f] + fname_len[f]))
+      if pv_cex_found {
+        eprint(": counterexample ")
+        for i in 0..fnparams[f] {
+          p := fparam0[f] + i
+          eprint(sub(src, pname_off[p], pname_off[p] + pname_len[p]))
+          eprint("=")
+          eprint(pv_cex_vals[i])
+          eprint(", ")
+        }
+        eprint("ret=")
+        eprint(pv_cex_ret)
+        eprint("\n")
+      } else {
+        eprint(" (no small counterexample; the promise may still be true, but phase 1 cannot prove it)\n")
+      }
+      exit(1)
+    }
+  }
+}
+
 // ------------------------------------------------------------- main
 fn usage_text(err:bool) !io {
-  s := "usage: tokc prog.tok [--version] [--help] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos|arm64-macos|wasm|wasm-wasi] [--no-opt] [--no-avx2] [--lib] [--arena-mib N] [-o out.s]\nassembly only; assemble/link with clang+ld/lld (see README)\n"
+  s := "usage: tokc prog.tok [--version] [--help] [--target riscv64|riscv64-linux|x86_64|x86_64-linux|x86_64-windows|x86_64-macos|arm64-macos|wasm|wasm-wasi]  [--no-opt] [--no-avx2] [--lib] [--prove] [--arena-mib N] [-o out.s]\nassembly only; assemble/link with clang+ld/lld (see README)\n"
   if err { eprint(s) } else { print(s) }
 }
 fn usage() !io {
@@ -13557,7 +14701,7 @@ fn main() !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if lit_eq(a, "--version") { print("tokc 0.4.2\n"); exit(0) }
+    if lit_eq(a, "--version") { print("tokc 0.5.0\n"); exit(0) }
     else if lit_eq(a, "--help") || lit_eq(a, "-h") {
       usage_text(false)
       exit(0)
@@ -13586,6 +14730,8 @@ fn main() !io {
       avx2 = false
     } else if lit_eq(a, "--lib") {
       lib_mode = true
+    } else if lit_eq(a, "--prove") {
+      prove_mode = true
     } else if lit_eq(a, "--arena-mib") {
       // digits only, 1..4096 — tokc.py accepts exactly the
       // same values (no sign, no --arena-mib=N form)
@@ -13684,6 +14830,9 @@ fn main() !io {
   parse_program()
   inject_libm()
   check_program()
+  // promises: clauses always shape-checked; --prove proves them
+  // before any code is emitted (zero runtime cost either way)
+  if prove_mode { prove_promises() } else { validate_promises() }
   if target != 5 && target != 7 { optimise() }
   gen_program()
   if target != 5 && target != 7 { peephole() }

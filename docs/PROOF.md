@@ -1,4 +1,4 @@
-# Tok promises — math proofing for security (scope)
+# Tok promises — math proofing for security (phase 1 landed)
 
 Erin, 2026-12-29, after the Rattle segment: code states a
 security/correctness **promise**, a computer checks a mathematical
@@ -62,9 +62,9 @@ worth proving; the checker makes them stick.
    Proved code compiles to exactly the code it compiles to today.
 6. **Both compilers**: per AGENTS.md, a language change lands in
    `tokc.py` AND `tokc.tok`, fixpoint byte-identical, SPEC + both
-   books updated. The slice below is stage 0 (standalone checker);
-   it does not count as landed language until both compilers
-   enforce it.
+   books updated. Phase 1 has landed that way: both compilers
+   parse the clauses, always shape-validate them, and prove them
+   under `--prove` (below).
 
 ## Phases
 
@@ -75,11 +75,22 @@ worth proving; the checker makes them stick.
   Fourier–Motzkin elimination — sound: if it says PROVED, no
   integer input breaks the promise. If it cannot prove, it says
   so and hunts a small counterexample. `--strip` emits plain Tok
-  (promises removed) that today's `tokc.py` compiles unchanged,
-  proving the syntax is a strict addition.
-- **Phase 1**: fold into `tokc.py` as `--prove` (error = build
-  fails), then port to `tokc.tok`, SPEC §, books, suites green.
-  Nonlinear terms (`x * y`) rejected honestly, not approximated.
+  with the promises removed.
+- **Phase 1 (landed)**: `--prove` in **both** `tokc.py` and
+  `tokc.tok`. `promise`/`ensures` are reserved keywords, parsed
+  after the effect and before the body, each at most once;
+  `extern fn` cannot carry them. Clauses are **always
+  shape-validated**, with or without `--prove`: pure (non-`!io`)
+  fn, `i64` params and return, `ensures` required, clause
+  variables are the params (plus `ret` in `ensures`), linear
+  subset only. With `--prove`, both compilers prove every clause
+  **before codegen** — pure `i64` body subset (`ret`, decl,
+  `=`/`+=`/`-=`/`*=` assignment, `if`/`else`), linear arithmetic
+  by exact Fourier–Motzkin, overflow obligations included,
+  counterexample on failure, nonlinear terms (`x * y`) rejected
+  honestly, not approximated. Without `--prove` the proof is not
+  run (shape validation still is). Zero runtime cost: emitted
+  assembly is identical modulo source comments.
 - **Phase 2**: struct invariants (`invariant supply == a + b + c`
   on a ledger), proved preserved by every fn taking the struct;
   slice sums (`sum(xs)`) as a promise-only builtin so the ledger
@@ -106,9 +117,13 @@ worth proving; the checker makes them stick.
 
 ## Status
 
-Phase 0 built, tested (`tests/run_proof.py` 10/10), and pushed
-2026-12-29 (tok-lang `9a8c44bf`). Not in either compiler yet;
-phase 1 is both-compilers `--prove` work. Promises are one of
+Phase 0 (standalone checker) built and pushed 2026-12-29
+(tok-lang `9a8c44bf`); **phase 1 has landed**: both `tokc.py`
+and `tokc.tok` parse `promise`/`ensures`, always shape-validate
+them, and prove them before codegen under `--prove` (rules
+above; without `--prove` no proof runs). Phase 2 (struct/loop
+invariants, `sum(xs)`) and phase 3 (proved-fn calls) are still
+future. Promises are one of
 Tok's main selling features, alongside saving tokens, tok-tools,
 and tok-ui — stated that way in README, SPEC, both books, and
 the wiki.

@@ -67,8 +67,8 @@ plus a 28-tool MCP server, for working on any codebase);
 HTML+CSS, a native scene, and a draw list every host paints the
 same way); and **promises**, math proofing for security — code
 states a promise, a computer proves it before the code runs,
-compile-time only, zero runtime cost (Chapter 18: phase 0 checker
-built, not in the compilers yet, honestly labelled).
+compile-time only, zero runtime cost (phase 1 landed in both
+compilers: `--prove` proves before codegen; Chapter 18).
 
 Most programming languages were designed for human authors typing at
 human speed. Tok was designed for a different author: an AI. That one
@@ -2318,16 +2318,21 @@ specification is blunt about the difference: every gap is listed,
 nothing is silently absent. This chapter is that list, so you never
 waste an afternoon looking for a feature that does not exist yet.
 Anything described here is **[spec]** — designed, not implemented —
-and code fragments showing it will not compile today.
+and code fragments showing it will not compile today, except
+bullets marked landed/implemented (promises phase 1 below is
+one: it compiles and proves today; only its phase 2/3 remain).
 
-- **Promises — math proofing for security (phase 0 built).** A
+- **Promises — math proofing for security (phase 1 landed).** A
   function states what the caller must guarantee (`promise`) and
   what it guarantees back (`ensures`, `ret` = the result), and a
   checker proves it for every input before the code runs —
   including that nothing overflows. Compile-time only, zero
-  runtime cost: proved code is exactly the code you'd compile
-  today. (Plain fence below, not a `tok` program: neither compiler
-  accepts promises yet.)
+  runtime cost: emitted assembly is identical modulo source
+  comments. Both compilers parse the clauses (reserved keywords,
+  after the effect, before the body, each at most once;
+  `extern fn` rejected) and always shape-validate them: pure
+  non-`!io`, `i64` params + return, `ensures` required, variables
+  are the params (plus `ret` in `ensures`), linear subset.
 
   ```
   fn transfer(bal:i64, amt:i64) -> i64
@@ -2338,13 +2343,17 @@ and code fragments showing it will not compile today.
   }
   ```
 
-  Phase 0 is real: `proof/tokprove.py` proves the ledger example
-  (`proof/examples/ledger.tok` — supply conservation, no negative
-  balances) and catches a false minting promise with a
-  counterexample; `tests/run_proof.py` 10/10. Phase 1 folds
-  `--prove` into both compilers. Full design: `docs/PROOF.md`.
-  A proof proves the promise you wrote — writing promises worth
-  proving is the discipline.
+  Compile with `--prove` (either compiler) and the proof runs
+  before codegen over the pure `i64` body subset (`ret`, decl,
+  `=`/`+=`/`-=`/`*=` assignment, `if`/`else`; linear arithmetic,
+  overflow obligations, counterexample on failure, nonlinear
+  rejected); without `--prove` no proof runs. Try
+  `python3 tokc.py proof/examples/ledger.tok --prove` — supply
+  conservation, no negative balances, all proved; a false
+  minting promise is caught with a counterexample. Still future:
+  phase 2 struct/loop invariants + `sum(xs)`, phase 3 proved-fn
+  calls. Full design: `docs/PROOF.md`. A proof proves the promise
+  you wrote — writing promises worth proving is the discipline.
 
 - **Floats** (`f32`, `f64`, IEEE). Integer, bool, slice, and
   struct/enum only, for now. There are no float literals; `1.5` is a
@@ -2483,7 +2492,8 @@ typedef   := "struct" name "{" field ("," field)* "}"
            | "enum" name "{" variant ("," variant)* "}"
 field     := name ":" type
 variant   := name ("(" type ")")?
-fn        := ("extern"|"export")? "fn" name "(" params? ")" ("->" type)? ("!io")? block?
+fn        := ("extern"|"export")? "fn" name "(" params? ")" ("->" type)? ("!io")?
+             ("promise" expr)? ("ensures" expr)? block?   // §6.4; not on extern
 params    := name ":" type ("," name ":" type)*
 type      := "i64" | "i32" | "u8" | "bool" | name | "[]" type
 stmt      := name ":=" expr
@@ -2512,7 +2522,7 @@ arm       := (name ("(" name ")")? | "_") "=>" (expr | block)
 literal   := integer | char | string | "true" | "false"
 ```
 
-Keywords: `fn ret if else for in break continue true false extern export struct enum match`
+Keywords: `fn ret if else for in break continue true false extern export struct enum match promise ensures`
 (`extern` declares a C function; `export` exposes a Tok function to a
 C/Rust host under `--lib`, SPEC §9).
 Identifiers are `[A-Za-z_][A-Za-z0-9_]*` (ASCII only, digits

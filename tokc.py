@@ -35,6 +35,10 @@ Targets (--target NAME, default riscv64):
         for a C/Rust host to link)
     --arena-mib N sizes the BSS bump arena in MiB (default 64,
         1..4096; embedders such as tok-js in Pluto raise it)
+    --prove checks every promise/ensures clause (math proofing
+        for security, docs/PROOF.md) before emitting code; an
+        unproved promise fails the build. Compile-time only,
+        zero runtime cost: proved code is byte-identical.
     --no-avx2 forces the SSE2 2-lane vector path on x86-64
         (default: AVX2 4-lane behind runtime cpuid/xgetbv
         dispatch for trips of 16+, SSE2 otherwise)
@@ -47,11 +51,12 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.4.2"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.5.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
-            "true","false","extern","export","struct","enum","match"}
+            "true","false","extern","export","struct","enum","match",
+            "promise","ensures"}
 THREE = ["<<=",">>="]
 TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","/=","%=","&=","|=","^=","<<",">>","=>"]
 ONE = set("(){}[],:;+-*/%<>=!.?&|^~")
@@ -294,13 +299,31 @@ class Parser:
             t=s.expect_id()
             if t.val!="io": raise Err(f"unknown effect !{t.val} (only !io)",t.line)
             io=True
+        # promise/ensures clauses (docs/PROOF.md): on the signature,
+        # after the effect, before the body; each at most once.
+        promise=ensures=None
+        while s.peek_is("promise","ensures"):
+            kw=s.next()
+            if kw.val=="promise" and promise is not None:
+                raise Err("duplicate promise clause",kw.line)
+            if kw.val=="ensures" and ensures is not None:
+                raise Err("duplicate ensures clause",kw.line)
+            e=s.parse_expr()
+            if kw.val=="promise": promise=e
+            else: ensures=e
+        clauses=(promise,ensures) if (promise or ensures) else None
         if extern:
+            if clauses:
+                raise Err("extern fn cannot carry promise/ensures "
+                          "clauses (phase 1 proves pure Tok fns)",line)
             if s.peek_is("{"):
                 raise Err("extern fn has no body",line)
             s.accept(";")
-            return ("fn",line,name,params,ret,io,None,False)
+            return ("fn",line,name,params,ret,io,None,False,None,None,None)
         body=s.parse_block()
-        return ("fn",line,name,params,ret,io,body,export)
+        # f[8]/f[9] are closure captures/env (synth fns);
+        # promise clauses ride at f[10]
+        return ("fn",line,name,params,ret,io,body,export,None,None,clauses)
 
     def parse_block(s):
         s.expect("{"); stmts=[]
@@ -475,6 +498,11 @@ class Parser:
         if t.kind=="float": return ("float",t.line,t.val[0],t.val[1])
         if t.kind=="char": return ("char",t.line,t.val)
         if t.kind=="str": return ("str",t.line,t.val)
+        if t.kind=="kw" and t.val=="ret":
+            # `ret` as a variable names the return value, only
+            # meaningful in an ensures clause (docs/PROOF.md);
+            # anywhere else the checker/prover rejects it
+            return ("var",t.line,"ret")
         if t.kind=="kw" and t.val=="true": return ("bool",t.line,True)
         if t.kind=="kw" and t.val=="false": return ("bool",t.line,False)
         if t.kind=="kw" and t.val=="match": return s.parse_match(t)
@@ -8495,8 +8523,276 @@ def _needs_float_prelude(src):
             return True
     return False
 
+# ---------------------------------------------------------------- prove
+# Promises (docs/PROOF.md), phase 1: `promise`/`ensures` clauses on
+# a pure i64 fn signature, proved at compile time with --prove.
+# Linear arithmetic only; exact rational Fourier-Motzkin elimination
+# (sound: PROVED means no integer counterexample exists). Every
+# intermediate and the result must also stay inside i64 range under
+# the promise (Tok wraps on overflow, so a math proof without that
+# would lie). Unprovable is a build error with a counterexample when
+# one is findable. tokc.tok mirrors this exactly (same subset, same
+# verdicts); proof/tokprove.py is the phase-0 standalone checker.
+# Zero runtime cost: clauses never reach codegen, so proved code is
+# byte-identical to the same program with the clauses removed.
+from fractions import Fraction as _Frac
+_I64LO, _I64HI = -(2**63), 2**63 - 1
+
+def _lin(c=0): return {None: _Frac(c)}
+def _ladd(a, b, s=1):
+    r = dict(a)
+    for k, v in b.items(): r[k] = r.get(k, _Frac(0)) + s * v
+    return {k: v for k, v in r.items() if v or k is None}
+def _lmul(a, k): return {v: c * k for v, c in a.items()}
+def _isconst(a): return all(k is None for k in a)
+
+def _fm_unsat(cons):
+    """True if a conjunction of (lin, strict) constraints
+    (lin >= 0, or lin > 0 when strict) is unsatisfiable."""
+    # integer coefficients: lin > 0  <=>  lin >= 1
+    cons = [(_ladd(c, _lin(-1)) if s else dict(c), False)
+            for c, s in cons]
+    while True:
+        rest = []
+        for c, s in cons:
+            if _isconst(c):
+                v = c.get(None, _Frac(0))
+                if (s and v <= 0) or (not s and v < 0): return True
+            else: rest.append((c, s))
+        cons = rest
+        if not cons: return False
+        var = next(k for c, _ in cons for k in c if k is not None)
+        pos, neg, other = [], [], []
+        for c, s in cons:
+            a = c.get(var, _Frac(0))
+            (pos if a > 0 else neg if a < 0 else other).append((c, s))
+        new = list(other)
+        for c1, s1 in pos:
+            for c2, s2 in neg:
+                a1, a2 = c1[var], c2[var]
+                comb = _ladd(_lmul(c1, -a2), _lmul(c2, a1))
+                new.append((comb, s1 or s2))
+        cons = new
+        if len(cons) > 4000:
+            raise Err("promise proof too big (phase 1 limit)")
+
+def _prove_err(fn, msg, line=None):
+    raise Err(f"promise proof: {msg} in fn {fn[2]} "
+              f"(phase 1 proves pure i64 fns, linear arithmetic; "
+              f"docs/PROOF.md)", line if line is not None else fn[1])
+
+def _lin_ev(fn, e, env):
+    """Compiler AST expr -> linear form. Raises Err outside subset."""
+    tag = e[0]
+    if tag == "int": return _lin(e[2])
+    if tag == "bool": return _lin(1 if e[2] else 0)
+    if tag == "var":
+        if e[2] not in env:
+            _prove_err(fn, f"unknown variable {e[2]}", e[1])
+        return env[e[2]]
+    if tag == "un" and e[2] == "-":
+        return _lmul(_lin_ev(fn, e[3], env), _Frac(-1))
+    if tag == "bin" and e[2] in ("+", "-", "*"):
+        a = _lin_ev(fn, e[3], env); b = _lin_ev(fn, e[4], env)
+        if e[2] == "+": return _ladd(a, b)
+        if e[2] == "-": return _ladd(a, b, -1)
+        if _isconst(a): return _lmul(b, a.get(None, _Frac(0)))
+        if _isconst(b): return _lmul(a, b.get(None, _Frac(0)))
+        _prove_err(fn, "nonlinear term rejected, not approximated",
+                   e[1])
+    _prove_err(fn, f"unsupported expression ({tag})", e[1])
+
+def _formula(fn, e, env, neg=False):
+    """Boolean AST -> DNF: list of constraint conjunctions.
+    neg=True gives the DNF of NOT e."""
+    if e[0] == "bin" and e[2] in ("&&", "||"):
+        # De Morgan: neg swaps the connective
+        conj = (e[2] == "&&") != neg
+        a = _formula(fn, e[3], env, neg)
+        b = _formula(fn, e[4], env, neg)
+        if conj: return [x + y for x in a for y in b]
+        return a + b
+    if e[0] == "un" and e[2] == "!":
+        return _formula(fn, e[3], env, not neg)
+    if e[0] == "bin" and e[2] in ("==", "!=", ">=", "<=", ">", "<"):
+        d = _ladd(_lin_ev(fn, e[3], env), _lin_ev(fn, e[4], env), -1)
+        nd = _lmul(d, _Frac(-1))
+        table = {">=": [[(d, False)]], ">": [[(d, True)]],
+                 "<=": [[(nd, False)]], "<": [[(nd, True)]],
+                 "==": [[(d, False), (nd, False)]],
+                 "!=": [[(d, True)], [(nd, True)]]}
+        if not neg: return table[e[2]]
+        flip = {">=": "<", ">": "<=", "<=": ">", "<": ">=",
+                "==": "!=", "!=": "=="}
+        return table[flip[e[2]]]
+    # bare arithmetic as bool: != 0 (negated: == 0)
+    d = _lin_ev(fn, e, env); nd = _lmul(d, _Frac(-1))
+    if neg: return [[(d, False), (nd, False)]]
+    return [[(d, True)], [(nd, True)]]
+
+def _prove_paths(fn, stmts, env, cons, obligations):
+    """Yield (env, constraints, ret_lin, obligations) per ret path.
+    obligations: linear forms that must stay inside i64 on this path."""
+    if not stmts:
+        _prove_err(fn, "a path reaches the end without ret")
+    s, rest = stmts[0], stmts[1:]
+    tag = s[0]
+    if tag == "ret":
+        if s[2] is None: _prove_err(fn, "ret with no value", s[1])
+        r = _lin_ev(fn, s[2], env)
+        yield env, cons, r, obligations + [r]
+    elif tag in ("decl", "assign"):
+        if tag == "decl":
+            name, op, rhs = s[2], "=", s[3]
+        else:
+            if s[2][0] != "var":
+                _prove_err(fn, "assignment to a non-variable", s[1])
+            name, op, rhs = s[2][2], s[3], s[4]
+            if name not in env:
+                _prove_err(fn, f"unknown variable {name}", s[1])
+        v = _lin_ev(fn, rhs, env)
+        if op == "=": pass
+        elif op in ("+=", "-=", "*="):
+            cur = env[name]
+            if op == "+=": v = _ladd(cur, v)
+            elif op == "-=": v = _ladd(cur, v, -1)
+            elif _isconst(v): v = _lmul(cur, v.get(None, _Frac(0)))
+            elif _isconst(cur): v = _lmul(v, cur.get(None, _Frac(0)))
+            else: _prove_err(fn, "nonlinear term rejected", s[1])
+        else:
+            _prove_err(fn, f"unsupported assignment {op}", s[1])
+        env2 = dict(env); env2[name] = v
+        yield from _prove_paths(fn, rest, env2, cons,
+                                obligations + [v])
+    elif tag == "if":
+        for branch, dnf in ((s[3], _formula(fn, s[2], env)),
+                            (s[4], _formula(fn, s[2], env, neg=True))):
+            for extra in dnf:
+                yield from _prove_paths(fn, branch + rest, env,
+                                        cons + extra, obligations)
+    else:
+        _prove_err(fn, f"unsupported statement ({tag}); loops and "
+                       f"calls are phase 2/3", s[1])
+
+def _concrete(fn, e, vals):
+    tag = e[0]
+    if tag == "int": return e[2]
+    if tag == "bool": return 1 if e[2] else 0
+    if tag == "var": return vals[e[2]]
+    if tag == "un":
+        v = _concrete(fn, e[3], vals)
+        return -v if e[2] == "-" else (0 if v else 1)
+    op = e[2]
+    if op == "&&":
+        return 1 if _concrete(fn, e[3], vals) and \
+            _concrete(fn, e[4], vals) else 0
+    if op == "||":
+        return 1 if _concrete(fn, e[3], vals) or \
+            _concrete(fn, e[4], vals) else 0
+    a, b = _concrete(fn, e[3], vals), _concrete(fn, e[4], vals)
+    return {"+": a + b, "-": a - b, "*": a * b, "==": a == b,
+            "!=": a != b, ">=": a >= b, "<=": a <= b,
+            ">": a > b, "<": a < b}[op]
+
+def _run_concrete(fn, stmts, vals):
+    for s in stmts:
+        if s[0] == "ret": return _concrete(fn, s[2], vals)
+        if s[0] == "decl": vals[s[2]] = _concrete(fn, s[3], vals)
+        elif s[0] == "assign":
+            v = _concrete(fn, s[4], vals)
+            if s[3] == "+=": v = vals[s[2][2]] + v
+            elif s[3] == "-=": v = vals[s[2][2]] - v
+            elif s[3] == "*=": v = vals[s[2][2]] * v
+            vals[s[2][2]] = v
+        elif s[0] == "if":
+            r = _run_concrete(fn, s[3] if _concrete(fn, s[2], vals)
+                              else s[4], vals)
+            if r is not None: return r
+    return None
+
+def _counterexample(fn, promise, ensures):
+    from itertools import product
+    params = [p for p, _ in fn[3]]
+    if len(params) > 4: return None
+    for combo in product(range(-8, 65), repeat=len(params)):
+        vals = dict(zip(params, combo))
+        try:
+            if promise and not _concrete(fn, promise, vals): continue
+            r = _run_concrete(fn, fn[6], dict(vals))
+        except Exception:
+            continue
+        if r is None: continue
+        vals["ret"] = r
+        if not _concrete(fn, ensures, vals) or \
+           not (_I64LO <= r <= _I64HI):
+            return ", ".join(f"{k}={vals[k]}"
+                             for k in params + ["ret"])
+    return None
+
+def _clauses(f):
+    return f[10] if len(f) > 10 else None
+
+def validate_promises(fns):
+    """Shape-check every promise/ensures clause (always, with or
+    without --prove, so a clause can never be silently meaningless).
+    Returns the list of fns carrying clauses."""
+    out = []
+    for f in fns:
+        if f[0] != "fn": continue
+        cl = _clauses(f)
+        if not cl: continue
+        promise, ensures = cl
+        if f[5]:
+            _prove_err(f, "!io fns cannot carry promises yet")
+        if f[6] is None:
+            _prove_err(f, "extern fns cannot carry promises")
+        if f[4] != "i64" or any(t != "i64" for _, t in f[3]):
+            _prove_err(f, "params and return must all be i64")
+        if ensures is None:
+            _prove_err(f, "promise without ensures proves nothing; "
+                          "state what the fn guarantees")
+        # vars in clauses: params (+ ret in ensures only); the
+        # whole clause must be in the linear subset
+        env = {p: _lin(0) | {p: _Frac(1)} for p, _ in f[3]}
+        if promise: _formula(f, promise, env)
+        _formula(f, ensures, env | {"ret": _lin(0) | {"ret": _Frac(1)}})
+        out.append(f)
+    return out
+
+def prove_promises(fns):
+    """--prove: prove every clause-carrying fn, or fail the build."""
+    for f in validate_promises(fns):
+        promise, ensures = _clauses(f)
+        env = {p: _lin(0) | {p: _Frac(1)} for p, _ in f[3]}
+        i64cons = []
+        for p, _ in f[3]:
+            i64cons += [(_ladd(env[p], _lin(-_I64LO)), False),
+                        (_ladd(_lin(_I64HI), env[p], -1), False)]
+        base_dnf = _formula(f, promise, env) if promise else [[]]
+        proved = True
+        for base in base_dnf:
+            for env2, cons, ret, obs in _prove_paths(
+                    f, f[6], env, base + i64cons, []):
+                env3 = dict(env2); env3["ret"] = ret
+                for neg in _formula(f, ensures, env3, neg=True):
+                    if not _fm_unsat(cons + neg): proved = False
+                for ob in obs:
+                    for bound in (_ladd(ob, _lin(-_I64LO)),
+                                  _ladd(_lin(_I64HI), ob, -1)):
+                        if not _fm_unsat(cons +
+                                         [(_lmul(bound, _Frac(-1)),
+                                           True)]):
+                            proved = False
+        if not proved:
+            cex = _counterexample(f, promise, ensures)
+            raise Err(f"promise not proved for fn {f[2]}" +
+                      (f": counterexample {cex}" if cex else
+                       " (no small counterexample; the promise may "
+                       "still be true, but phase 1 cannot prove it)"),
+                      f[1])
+
 def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
-                   arena_mib=64,avx2=True):
+                   arena_mib=64,avx2=True,prove=False):
     # Parser nesting is capped at 4096 in both compilers, but
     # each level is ~13 Python frames and deep operator
     # chains recurse in check/emit, so the default limit
@@ -8517,6 +8813,10 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
     checker=Checker(fns,lib=lib,
                     fn_sig_order=parser.fn_sig_order)
     checker.run()
+    # promises: clauses always shape-checked; --prove proves them
+    # before any code is emitted (zero runtime cost either way)
+    if prove: prove_promises(fns)
+    else: validate_promises(fns)
     # argument-register budget differs per target; check BEFORE
     # optimisation so inlining/dead-function elimination cannot
     # make an over-budget function compile in one mode only
@@ -8719,7 +9019,7 @@ def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
 
 def main(argv):
     args=[]; target="riscv64"; exe=False; out=None; opt=True; libs=[]
-    lib=False; arena_mib=64; avx2=True
+    lib=False; arena_mib=64; avx2=True; prove=False
     i=1
     while i<len(argv):
         a=argv[i]
@@ -8746,6 +9046,7 @@ def main(argv):
         elif a=="--no-opt": opt=False
         elif a=="--no-avx2": avx2=False
         elif a=="--lib": lib=True
+        elif a=="--prove": prove=True
         elif a in ("-o","--link"):
             if i+1>=len(argv):
                 print(f"tokc: {a} needs a value",file=sys.stderr)
@@ -8783,7 +9084,7 @@ def main(argv):
         print(f"tokc: cannot read {src_path}",file=sys.stderr)
         return 1
     try:
-        asm=compile_source(src,target,opt=opt,lib=lib,
+        asm=compile_source(src,target,opt=opt,lib=lib,prove=prove,
                            arena_mib=arena_mib,avx2=avx2,
                            base_dir=os.path.dirname(src_path) or ".")
     except Err as ex:

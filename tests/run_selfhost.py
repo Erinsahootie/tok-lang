@@ -856,6 +856,111 @@ for name, src in ST_REJECT:
         check(f"st-reject/{name}/{who}", r.returncode == 1,
               f"code={r.returncode} err={r.stderr!r}")
 
+
+# ---- promises phase 1 (--prove parity, both compilers):
+# clauses parsed + shape-validated always, proved only with
+# --prove, zero runtime cost (asm identical modulo source
+# comments). Same verdicts and counterexample wording in both.
+LEDGER_MAIN = open(os.path.join(ROOT, "proof/examples/ledger.tok")).read() + \
+    '\nfn main() !io { print(supply_after(100, 50, 30)) print("\\n") }\n'
+PROVE_CASES = [
+    ("ledger", LEDGER_MAIN, ["--prove"], 0, ""),
+    ("mint-cex",
+     "fn mint(bal:i64, amt:i64) -> i64\n"
+     "  promise amt >= 0 && bal >= 0 && bal <= 1000 && amt <= 1000\n"
+     "  ensures ret == bal\n{ ret bal + amt }\n"
+     "fn main() !io { print(mint(1, 2)) }\n",
+     ["--prove"], 1,
+     "promise not proved for fn mint: counterexample bal=0, amt=1, ret=1"),
+    ("overflow-unbounded",
+     "fn inc(x:i64) -> i64\n  ensures ret == x + 1\n{ ret x + 1 }\n"
+     "fn main() !io { print(inc(1)) }\n",
+     ["--prove"], 1, "no small counterexample"),
+    ("overflow-bounded",
+     "fn inc(x:i64) -> i64\n  promise x < 9223372036854775807\n"
+     "  ensures ret == x + 1 && ret > x\n{ ret x + 1 }\n"
+     "fn main() !io { print(inc(1)) }\n",
+     ["--prove"], 0, ""),
+    ("absish",
+     "fn absish(x:i64) -> i64\n"
+     "  promise x >= -1000000 && x <= 1000000\n"
+     "  ensures ret >= 0 && (ret == x || ret == 0 - x)\n"
+     "{ if x < 0 { ret 0 - x } else { ret x } }\n"
+     "fn main() !io { print(absish(0 - 3)) }\n",
+     ["--prove"], 0, ""),
+    ("nonlinear-prove",
+     "fn sq(x:i64) -> i64\n  ensures ret >= 0\n{ ret x * x }\n"
+     "fn main() !io { print(sq(3)) }\n",
+     ["--prove"], 1, "nonlinear term rejected"),
+    ("nonlinear-noprove",
+     "fn sq(x:i64) -> i64\n  ensures ret >= 0\n{ ret x * x }\n"
+     "fn main() !io { print(sq(3)) }\n",
+     [], 0, ""),
+    ("promise-no-ensures",
+     "fn f(x:i64) -> i64\n  promise x > 0\n{ ret x }\n"
+     "fn main() !io { print(f(1)) }\n",
+     [], 1, "promise without ensures"),
+    ("ret-in-promise",
+     "fn f(x:i64) -> i64\n  promise ret > 0\n  ensures ret == x\n"
+     "{ ret x }\nfn main() !io { print(f(1)) }\n",
+     [], 1, "unknown variable ret"),
+    ("dup-clause",
+     "fn f(x:i64) -> i64\n  promise x > 0\n  promise x > 1\n"
+     "  ensures ret == x\n{ ret x }\n"
+     "fn main() !io { print(f(1)) }\n",
+     ["--prove"], 1, "duplicate promise clause"),
+    ("extern-clause",
+     "extern fn f(x:i64) -> i64\n  ensures ret == x\n"
+     "fn main() !io { print(f(1)) }\n",
+     ["--prove"], 1, "extern fn cannot carry"),
+    ("loop-unsupported",
+     "fn f(x:i64) -> i64\n  promise x >= 0 && x <= 10\n"
+     "  ensures ret >= 0\n"
+     "{ s := 0\n  for i in 0..x { s += i }\n  ret s }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 1, "unsupported statement (forrange)"),
+    ("io-clause",
+     "fn f(x:i64) -> i64 !io\n  ensures ret == x\n{ ret x }\n"
+     "fn main() !io { print(f(1)) }\n",
+     [], 1, "!io fns cannot carry promises"),
+]
+for name, src, flags, code, needle in PROVE_CASES:
+    path = os.path.join(TMP, f"prove-{name}.tok")
+    open(path, "w").write(src)
+    for who, cmd0 in (("py", py_tokc), ("B", [b_elf])):
+        r = run(cmd0 + [path, "--target", "x86_64"] + flags +
+                ["-o", path + f".{who}"])
+        check(f"prove/{name}/{who}",
+              r.returncode == code and needle in r.stderr,
+              f"code={r.returncode} err={r.stderr!r}")
+# zero runtime cost: clauses + --prove asm == clauses-removed asm
+# (modulo source-comment lines), per compiler; proved ledger runs
+import re as _re
+plain = "\n".join(
+    l for l in LEDGER_MAIN.splitlines()
+    if not _re.match(r"\s*(promise|ensures)\b", l)) + "\n"
+plain_path = os.path.join(TMP, "prove-plain.tok")
+open(plain_path, "w").write(plain)
+led_path = os.path.join(TMP, "prove-ledger.tok")
+def _nocomment(path):
+    return [l for l in open(path).read().splitlines()
+            if not l.strip().startswith("#")]
+for who, cmd0 in (("py", py_tokc), ("B", [b_elf])):
+    r1 = run(cmd0 + [led_path, "--target", "x86_64", "--prove",
+                     "-o", os.path.join(TMP, f"prove-zc-{who}")])
+    r2 = run(cmd0 + [plain_path, "--target", "x86_64",
+                     "-o", os.path.join(TMP, f"prove-zp-{who}")])
+    check(f"prove/zero-cost/{who}",
+          r1.returncode == 0 and r2.returncode == 0 and
+          _nocomment(os.path.join(TMP, f"prove-zc-{who}.s")) ==
+          _nocomment(os.path.join(TMP, f"prove-zp-{who}.s")),
+          f"codes={r1.returncode}/{r2.returncode}")
+assemble_x86(os.path.join(TMP, "prove-zc-B.s"),
+             os.path.join(TMP, "prove-zc-B.elf"))
+r = run([os.path.join(TMP, "prove-zc-B.elf")])
+check("prove/ledger-runs-150", r.stdout == "150\n",
+      f"out={r.stdout!r} err={r.stderr!r}")
+
 # ---- size comparison (the token-budget proof)
 def stats(path):
     text = open(path).read()

@@ -47,14 +47,18 @@ unsupported there.
 
 `promise`/`ensures` clauses on a fn signature, proved before the
 code runs, compile-time only, zero runtime cost (`docs/PROOF.md`,
-SPEC §6.4). Phase 0 built+pushed: `proof/tokprove.py` (pure i64,
-linear arithmetic, overflow obligations, counterexamples),
-`proof/examples/ledger.tok`, `tests/run_proof.py` 10/10.
-**DO NOT EMIT `promise`/`ensures` in code meant for `tokc.py` or
-`tokc.tok`** — neither compiler accepts them yet; check promise
-files with `python3 proof/tokprove.py FILE.tok`, or `--strip` to
-plain Tok. Phase 1 = `--prove` in BOTH compilers + fixpoint +
-SPEC/books, like every language change.
+SPEC §6.4). **Phase 1 landed — EMIT allowed**: both `tokc.py`
+and `tokc.tok` parse them (reserved keywords, after the effect,
+before the body, each at most once; `extern fn` rejected).
+Clauses are **always shape-validated**: pure non-`!io` fn, `i64`
+params + return, `ensures` required, variables = params (plus
+`ret` in `ensures`), linear subset. Compile with `--prove` to
+prove before codegen (pure `i64` body subset: `ret`/decl/
+`=`/`+=`/`-=`/`*=`/`if`-`else`; linear Fourier–Motzkin, overflow
+obligations, counterexample on failure, nonlinear rejected);
+without `--prove` no proof runs. Assembly identical modulo
+source comments. Phase 2 struct/loop invariants + `sum(xs)` and
+phase 3 proved-fn calls are still future — do not emit those.
 
 ## Before writing Tok
 

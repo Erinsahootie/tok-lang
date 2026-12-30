@@ -24,32 +24,37 @@ fn transfer(bal:i64, amt:i64) -> i64
   overflow-freedom included (Tok wraps, so a proof without it
   would lie). Not tested, not sampled — proved, or it does not
   ship. Unprovable = error, with a counterexample when findable.
-- **Zero runtime cost.** Checking is compile-time only; proved
-  code compiles to exactly today's code. It does not slow Tok
-  down.
+- **Zero runtime cost.** Checking is compile-time only; emitted
+  assembly is identical modulo source comments. It does not slow
+  Tok down.
+- Clauses sit after the effect, before the body, each at most
+  once (`promise`/`ensures` are reserved keywords; `extern fn`
+  cannot carry them), and are **always shape-validated**: pure
+  non-`!io`, `i64` params + return, `ensures` required, variables
+  are the params (plus `ret` in `ensures`), linear subset.
 - Honest bound: a proof proves the promise you wrote, nothing
   else — not key management, governance, or economics. Writing
   promises worth proving is the discipline.
 
 ## Status
 
-Phase 0 built and pushed: standalone checker
-`proof/tokprove.py` (pure i64 functions, linear arithmetic, exact
-rational Fourier–Motzkin, overflow obligations, counterexamples;
-nonlinear terms rejected honestly), ledger example
-`proof/examples/ledger.tok` (supply conservation, no negative
-balances — all PROVED), `tests/run_proof.py` 10/10 including a
-false minting promise caught with a counterexample.
-
-**Neither compiler accepts `promise`/`ensures` yet.** Try it from
-a repo checkout:
+**Phase 1 has landed in both compilers.** `tokc.py` and
+`tokc.tok` parse `promise`/`ensures`, always shape-validate them
+(above), and prove them **before codegen** under `--prove`:
+pure `i64` body subset (`ret`, decl, `=`/`+=`/`-=`/`*=`
+assignment, `if`/`else`), linear arithmetic (exact rational
+Fourier–Motzkin), overflow obligations, counterexample on
+failure, nonlinear terms rejected honestly. Without `--prove`
+the proof is not run. Try it from a repo checkout:
 
 ```sh
-python3 proof/tokprove.py proof/examples/ledger.tok
+python3 tokc.py proof/examples/ledger.tok --prove
 ```
 
-`--strip` emits plain Tok today's compilers accept unchanged.
-Phase 1: `--prove` in both `tokc.py` and `tokc.tok`, fixpoint
-byte-identical. Phase 2: struct/loop invariants, `sum(xs)` so the
-ledger promise covers real balances. Phase 3: proved-function
-calls. Full design: `docs/PROOF.md` and SPEC §6.4 in the repo.
+All four ledger promises (supply conservation, no negative
+balances) prove; a false minting promise fails with a
+counterexample. (The phase 0 standalone checker
+`proof/tokprove.py` still exists.) Phase 2: struct/loop
+invariants, `sum(xs)` so the ledger promise covers real
+balances. Phase 3: proved-function calls. Both still future.
+Full design: `docs/PROOF.md` and SPEC §6.4 in the repo.

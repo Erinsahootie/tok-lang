@@ -27,11 +27,11 @@ to spend carefully.
    the same way.
 4. **Promises — math proofing for security (new)** — state a
    `promise`/`ensures`, a computer proves it before the code runs,
-   compile-time only, zero runtime cost. Phase 0 checker built
-   (ledger supply conservation PROVED); not in either compiler
-   yet. See [[Promises]].
+   compile-time only, zero runtime cost. Phase 1 landed in both
+   compilers: `--prove` proves before codegen (ledger supply
+   conservation proved). See [[Promises]].
 
-Current version: **0.4.2** — semantic versioning by stage/round
+Current version: **0.5.0** — semantic versioning by stage/round
 (patch = fixes, minor = feature stage, major = breaking), one
 version across the family in each repo's `VERSION` file;
 `tokc --version` reports it. History in `CHANGELOG.md`.

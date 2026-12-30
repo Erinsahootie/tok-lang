@@ -3,14 +3,27 @@
 Tok uses semantic versioning, bumped by stage/round: **patch**
 (0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
 features, **major** (x.0.0) for breaking changes. The family
-version is **0.4.2** (tok-lang, tok-js, tok-native-ide,
+version is **0.5.0** (tok-lang, tok-js, tok-native-ide,
 tok-web-ide), recorded in each repo's `VERSION` file — the
 single source of truth packaging and `--version` output are
 checked against (`tests/run_version.py`). tok-tools (0.4.0)
 and tok-ui (0.3.0) carry their own stage numbers and are
 never downgraded to match the family.
 
-## Unreleased
+## 0.5.0 — 2026-12-29
+
+- Promises phase 1 (Erin 2026-12-29): `promise`/`ensures`
+  clauses are now in **both compilers** — parsed on the fn
+  signature, shape-validated always, and proved with `--prove`
+  before codegen (pure i64 fns, linear arithmetic, Fourier–
+  Motzkin, overflow obligations, counterexamples; nonlinear
+  rejected honestly). Zero runtime cost: proved assembly is
+  identical modulo source comments. Bootstrap fixpoint
+  byte-identical; prove parity cases in `tests/run_selfhost.py`,
+  compiler cases in `tests/run_proof.py` (14/14). Phase 2
+  (struct/loop invariants, `sum(xs)`) and phase 3 (proved-fn
+  calls) still to come. Family version bumped to **0.5.0** in
+  tok-lang; sibling repos swept to 0.5.0.
 
 - Docs: every `.md` in the repo (README, SPEC, AGENTS,
   CONTRIBUTING, both books, wiki incl. new Promises page,
@@ -23,8 +36,8 @@ never downgraded to match the family.
   scope `docs/PROOF.md`, standalone checker `proof/tokprove.py`
   (pure i64, linear arithmetic, exact Fourier–Motzkin, overflow
   obligations, counterexamples), ledger example, tests
-  `tests/run_proof.py` 10/10. Not in either compiler yet; phase 1
-  is both-compilers `--prove` per AGENTS.md.
+  `tests/run_proof.py` 10/10 at the time; phase 1 above
+  landed it in both compilers.
 
 ## 0.4.2 — 2026-12-23
 

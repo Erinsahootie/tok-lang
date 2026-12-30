@@ -19,8 +19,11 @@ welcome; these rules keep it Tok.
 5. **Predictable assembly.** Output stays source-annotated;
    optimisations that remove code say so in a comment.
 6. **Promises prove, or they don't ship.** Security/correctness
-   promises (`promise`/`ensures`, `docs/PROOF.md`) are proved
-   mathematically before code runs, compile-time only, zero
+   promises (`promise`/`ensures`, `docs/PROOF.md`, SPEC §6.4) are
+   parsed by both compilers and always shape-validated (pure
+   non-`!io`, `i64` params + return, `ensures` required, linear
+   subset); `--prove` in either compiler proves them
+   mathematically before codegen, compile-time only, zero
    runtime cost. Never weaken the checker to make a promise pass;
    an unprovable promise is an error with a counterexample.
 7. **Spec and subset stay honest.** Anything designed but not

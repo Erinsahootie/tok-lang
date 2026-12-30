@@ -91,6 +91,7 @@ patching, proof receipts); **tok-ui** (token-lean UI framework in
 Tok — one source to HTML+CSS, native scene, and a draw list every
 host paints the same way); and **promises** (new: math proofing
 for security — `promise`/`ensures` clauses proved before the code
-runs, compile-time only, zero runtime cost; phase 0 checker
-`proof/tokprove.py` built, not in either compiler yet). See `README.md` and `docs/PROOF.md`. Promises phase 0 and
+runs, compile-time only, zero runtime cost; phase 1 landed in
+both compilers in the repo, `--prove` proves before codegen).
+See `README.md` and `docs/PROOF.md`. Promises phase 1 and
 tok-ui are not in the Windows zip yet; tok-tools are (23/25).

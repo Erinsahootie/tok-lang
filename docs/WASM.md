@@ -264,6 +264,6 @@ patching, proof receipts); **tok-ui** (token-lean UI framework in
 Tok — one source to HTML+CSS, native scene, and a draw list every
 host paints the same way); and **promises** (new: math proofing
 for security — `promise`/`ensures` clauses proved before the code
-runs, compile-time only, zero runtime cost and zero wasm size; phase 0 checker
-`proof/tokprove.py` built, not in either compiler yet). See
+runs, compile-time only, zero runtime cost and zero wasm size; phase 1
+landed in both compilers, `--prove` proves before codegen). See
 `README.md` and `docs/PROOF.md`.

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-# GPL-3.0-or-later. Phase-0 promise checker tests (docs/PROOF.md).
+# GPL-3.0-or-later. Promise tests: phase-0 standalone checker
+# plus phase-1 tokc.py --prove (docs/PROOF.md). Both-compilers
+# parity lives in tests/run_selfhost.py (prove/* cases).
 import subprocess, sys, tempfile, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "proof"))
 import tokprove
@@ -91,6 +93,47 @@ with tempfile.TemporaryDirectory() as d:
         out = subprocess.run([os.path.join(d, "ledger.elf")],
                              capture_output=True, text=True)
         case("stripped runs 70/150", out.stdout == "70\n150\n")
+
+
+# ---- phase 1: tokc.py --prove (both compilers in run_selfhost)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import tokc
+LEDGER_MAIN = src + 'fn main() !io { print(supply_after(100, 50, 30)) }\n'
+try:
+    asm = tokc.compile_source(LEDGER_MAIN, "x86_64", prove=True)
+    case("tokc.py --prove ledger proved", True)
+except Exception as ex:
+    case("tokc.py --prove ledger proved", False); print(ex)
+try:
+    tokc.compile_source(
+        "fn mint(bal:i64, amt:i64) -> i64\n"
+        "  promise amt >= 0 && bal >= 0 && bal <= 1000 && amt <= 1000\n"
+        "  ensures ret == bal\n{ ret bal + amt }\n"
+        "fn main() !io { print(mint(1, 2)) }\n",
+        "x86_64", prove=True)
+    case("tokc.py --prove mint rejected + cex", False)
+except tokc.Err as ex:
+    case("tokc.py --prove mint rejected + cex",
+         "counterexample bal=0, amt=1, ret=1" in str(ex))
+# shape validation runs even without --prove
+try:
+    tokc.compile_source(
+        "fn f(x:i64) -> i64\n  promise x > 0\n{ ret x }\n"
+        "fn main() !io { print(f(1)) }\n", "x86_64")
+    case("clause shape validated without --prove", False)
+except tokc.Err as ex:
+    case("clause shape validated without --prove",
+         "promise without ensures" in str(ex))
+# zero runtime cost: proved asm == clauses-removed asm (modulo
+# source-comment lines)
+import re as _re
+plain = "\n".join(l for l in LEDGER_MAIN.splitlines()
+                  if not _re.match(r"\s*(promise|ensures)\b", l))
+strip_c = lambda a: [l for l in a.splitlines()
+                     if not l.strip().startswith("#")]
+case("zero runtime cost (asm identical)",
+     strip_c(tokc.compile_source(LEDGER_MAIN, "x86_64", prove=True)) ==
+     strip_c(tokc.compile_source(plain, "x86_64")))
 
 bad = [n for n, ok in cases if not ok]
 print(f"{len(cases)-len(bad)}/{len(cases)} proof tests pass")

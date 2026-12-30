@@ -188,9 +188,9 @@ check for this release.
 
 **Since this release (unreleased):** promises — math proofing for
 security (`promise`/`ensures` proved before code runs,
-compile-time only, zero runtime cost; phase 0 checker
-`proof/tokprove.py`, ledger supply conservation PROVED, not in
-either compiler or any package yet). Tok's main selling features,
+compile-time only, zero runtime cost; phase 1 landed in both
+compilers — `--prove` proves before codegen, ledger supply
+conservation proved — not in any package yet). Tok's main selling features,
 stated up front everywhere now: **saving tokens**, **tok-tools**
 (25 token-saving AI tools in Tok + 28-tool MCP), **tok-ui**
 (token-lean UI in Tok), and **promises**. Licence is now

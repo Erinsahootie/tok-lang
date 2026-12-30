@@ -9,7 +9,7 @@ design. Every ```tok block below is a complete program; plain fences are
 fragments. Generate only what this file marks implemented. Main selling features: **saving tokens** (this book), **tok-tools** (25
 token-saving AI tools in Tok + 28-tool MCP — use them),
 **tok-ui** (token-lean UI in Tok), **promises** (math proofing
-for security — §18, phase 0, DO NOT EMIT for tokc yet).
+for security — §18, phase 1: EMIT allowed, prove with `--prove`).
 
 ```tok
 fn sum(xs:[]i64) -> i64 {
@@ -143,7 +143,7 @@ depth (§3); string building via arena buffer (§13).
 
 - Comments `//` to end of line. No block comments.
 - Identifiers `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else for in
-  break continue true false extern export struct enum match` (`extern fn`/`export fn` C interop IS
+  break continue true false extern export struct enum match promise ensures` (`extern fn`/`export fn` C interop IS
   implemented — see the note below this list).
   Type/builtin names (`i64 i32 u8 bool print len alloc sub readfile
   writefile nargs arg exit eprint`) are contextual identifiers; defining a
@@ -1136,7 +1136,7 @@ rationale and the full future spec (structs, match, errors, extern,
 named arenas) are in `SPEC.md`; when SPEC and this file disagree about
 what compiles today, this file (the subset) wins.
 
-## 18. Promises — math proofing for security [phase 0, DO NOT EMIT for tokc]
+## 18. Promises — math proofing for security [phase 1, EMIT with --prove]
 
 `promise`/`ensures` on a fn signature, proved before code runs,
 compile-time only, zero runtime cost (SPEC §6.4, `docs/PROOF.md`):
@@ -1150,11 +1150,20 @@ fn transfer(bal:i64, amt:i64) -> i64
 }
 ```
 
-Status: phase 0 standalone checker `proof/tokprove.py` built+pushed
-(pure i64, linear arithmetic, overflow obligations, counterexamples;
-ledger supply conservation PROVED; `tests/run_proof.py` 10/10).
-**Neither `tokc.py` nor `tokc.tok` accepts `promise`/`ensures`
-yet** — never emit them in programs meant to compile today; write
-promise files only when asked, check with
-`python3 proof/tokprove.py FILE.tok`, `--strip` for plain Tok.
-Phase 1 = `--prove` in both compilers.
+Status: **phase 1 landed in both compilers — EMIT allowed.**
+`promise`/`ensures` are reserved keywords, parsed by `tokc.py`
+AND `tokc.tok` after the effect, before the body, each at most
+once; `extern fn` rejected. Clauses are **always
+shape-validated** (even without `--prove`): pure non-`!io` fn,
+`i64` params + return, `ensures` required, variables = params
+(plus `ret` in `ensures`), linear subset only. Compile with
+`--prove` (either compiler) to prove before codegen: pure `i64`
+body subset `ret`/decl/`=`/`+=`/`-=`/`*=`/`if`-`else`, linear
+arithmetic (Fourier–Motzkin), overflow obligations,
+counterexample on failure, nonlinear rejected. Without
+`--prove` the proof is NOT run — always pass it for promise
+code. Zero runtime cost: assembly identical modulo source
+comments. Ledger example: `python3 tokc.py
+proof/examples/ledger.tok --prove`. Still future, DO NOT EMIT:
+phase 2 struct/loop invariants + `sum(xs)`, phase 3 proved-fn
+calls.
