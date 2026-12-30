@@ -142,7 +142,7 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   131072 and functions/declared types/globals/fn types at
   1024 each — always a clean compile error, never a crash.
 
-## Promises (phases 1-2, `--prove`)
+## Promises (phases 1-3, `--prove`)
 
 ```
 python3 tokc.py FILE.tok --prove
@@ -153,15 +153,16 @@ Both compilers parse `promise`/`ensures`/`invariant` clauses
 reserved keywords, fn clauses after the effect/before the
 body each at most once, struct invariant after fields, loop
 invariant before loop body, `extern` clauses rejected. Always
-shape-validated: pure non-`!io`, `i64`/`[]i64`/struct params +
-return, `ensures` required with `promise`, linear subset,
+shape-validated: pure non-`!io`, `i64`/`[]i64`/struct/`!T`
+params + return, `ensures` required with `promise`, linear subset,
 `sum(xs)`/`each(xs)` promise-only, `seen`/`count` ghosts in
 for-slice invariants. `--prove` proves before codegen (struct
 invariant assumed entry/proved exit even without clauses;
 loop initiation/preservation/exit, for-cond partial
 correctness; linear Fourier–Motzkin, overflow obligations,
-i64-only counterexample, nonlinear/calls/element mutation
-rejected); without it no proof runs.
+i64-only counterexample, nonlinear rejected; phase 3
+proved-fn calls, element mutation, division/modulo, `!T`);
+without it no proof runs.
 Compile-time only, zero runtime cost, assembly identical modulo
 source comments. One of Tok's main selling features, with saving
 tokens, tok-tools, and tok-ui. See [[Promises]].

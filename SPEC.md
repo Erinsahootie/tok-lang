@@ -12,7 +12,7 @@ The main selling features are **saving tokens** (this spec),
 **tok-tools** (25 token-saving AI tools written in Tok + a 28-tool
 MCP server), **tok-ui** (token-lean UI framework in Tok: one source
 to HTML+CSS, native scene, and a shared draw list), and
-**promises** — math proofing for security (§6.4, phases 1-2:
+**promises** — math proofing for security (§6.4, phases 1-3:
 parsed by both compilers, proved under `--prove`).
 
 Name: *tok*, as in token — the unit the language is designed to
@@ -502,7 +502,7 @@ handlers[i](x)                   // index/return-value call
   `(sret?, env, args…)`. Both compilers emit byte-identical
   modules, closures included (`docs/WASM.md`).
 
-### 6.4 Promises: math proofing for security **[subset — phases 1-2]**
+### 6.4 Promises: math proofing for security **[subset — phases 1-3]**
 
 A function may state a security/correctness promise on its
 signature, and a checker proves it mathematically **before the
@@ -546,8 +546,9 @@ fn total(xs:[]i64) -> i64
   fn` cannot carry clauses.
 - Clauses/invariants are **always shape-validated**, with or
   without `--prove`: the fn must be pure (non-`!io`), params
-  and return are `i64`, `[]i64`, or a struct whose fields are
-  `i64`/`[]i64`, `ensures` is required if `promise` is present,
+  and return are `i64`, `[]i64`, a struct whose fields are
+  `i64`/`[]i64`, or `!T` of any of those, `ensures` is
+  required if `promise` is present,
   clause variables are the params (plus `ret` in `ensures`),
   invariants typecheck in scope (loop var + locals; ghost
   `seen`/`count` only in a for-slice invariant; bare fields in
@@ -555,7 +556,10 @@ fn total(xs:[]i64) -> i64
   subset. Clause atoms include `p.field`, `ret.field`,
   `sum(xs)`, `len(xs)`, `sum(p.balances)`, and `each(xs)` as a
   top-level conjunct comparison (`each(xs) >= 0` — every
-  element satisfies it). `sum`/`each` are promise-only: using
+  element satisfies it), and for a `!T` variable `ok(x)` as a
+  boolean predicate and `err(x)` as its i64 error code
+  (`ret` itself is the payload; the idiom is
+  `(ok(ret) && ret >= 0) || (!ok(ret) && err(ret) == 1)`). `sum`/`each` are promise-only: using
   them in ordinary code is a checker error unless a user fn of
   that name shadows the builtin there (clauses always mean the
   builtin); `len` is the ordinary builtin.
@@ -572,10 +576,26 @@ fn total(xs:[]i64) -> i64
   terminate by construction when bounds/slice are not mutated
   (mutation inside a proved loop is rejected); **for-cond is
   partial correctness only — termination is not proved**. No
-  `ret`/`break`/`continue` inside a proved loop; a loop
-  without an invariant in a proved fn, element mutation
-  `xs[i] = ...`, and calls in a proved body are rejected
-  honestly. Every runtime intermediate is also proved inside
+  `ret`/`break`/`continue` inside a proved loop, and a loop
+  without an invariant in a proved fn, are rejected honestly.
+  Phase 3, also under `--prove`: a proved fn may **call**
+  another proved fn as the whole right-hand side of a
+  declaration, assignment, or `ret` — the callee's `promise`
+  (and struct-arg invariants) are proved at the call site and
+  its `ensures` assumed; calls nested inside an expression
+  and calls to unproved fns are rejected; recursion is
+  partial correctness only, like for-cond. **Element reads
+  and mutation** `xs[i]` / `xs[i] += v` are proved with
+  bounds `0 <= i < len(xs)`, `sum` updated by the delta, and
+  `each` bounds kept or weakened by the delta. **Division
+  and modulo** in the body prove the divisor nonzero and not
+  the `i64lo / -1` overflow case; a constant divisor is exact
+  (`a == c*q + r`), a variable divisor contributes the sign
+  facts that are provable. **`!T`** bodies use `ok(v)` /
+  `err(c)`, `x := f(a)?` propagation, and `match` on
+  `Ok`/`Err`; a `!struct` invariant is assumed/proved on the
+  ok path only. Division and element reads inside a clause
+  are rejected. Every runtime intermediate is also proved inside
   i64 range (Tok wraps on overflow, so a proof without
   overflow-freedom would lie). Arithmetic is linear (exact
   Fourier–Motzkin); nonlinear terms are rejected, not
@@ -590,12 +610,10 @@ fn total(xs:[]i64) -> i64
   proves the promise written, nothing else — not key
   management, governance, or whether the promise captured what
   you wanted.
-- **Status, honestly:** phases 1-2 have landed in both
+- **Status, honestly:** phases 1-3 have landed in both
   compilers (above), on top of the phase 0 standalone checker
   `proof/tokprove.py` (phase-0/1 subset; its `--strip` removes
   invariant clauses too) and `proof/examples/ledger.tok`.
-  Still future, listed in §11: phase 3 proved-fn calls,
-  element mutation, division/modulo in promises.
 
 ## 7. Memory: arenas **[subset, simplified]**
 
@@ -1106,9 +1124,7 @@ classes, exceptions, GC, borrow checker, `goto`, fallthrough
 switch, format strings. Each omission removes a choice an author
 could make inconsistently and a class of bugs that comes with it.
 
-In the spec but **not yet in the subset**: promises phase 3
-(proved-fn calls, element mutation, division/modulo in
-promises — §6.4 phases 1-2 are in both compilers), `ptr T`
+In the spec but **not yet in the subset**: `ptr T`
 (pointers are `i64` + `addr()` today, §9),
 named arenas with free,
 slices/arrays of `!T`, more than 6 (x86-64) / 8 (RISC-V)

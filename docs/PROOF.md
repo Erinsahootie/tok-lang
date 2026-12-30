@@ -1,4 +1,4 @@
-# Tok promises — math proofing for security (phases 1-2 landed)
+# Tok promises — math proofing for security (phases 1-3 landed)
 
 Erin, 2026-12-29, after the Rattle segment: code states a
 security/correctness **promise**, a computer checks a mathematical
@@ -79,7 +79,7 @@ worth proving; the checker makes them stick.
    Proved code compiles to exactly the code it compiles to today.
 6. **Both compilers**: per AGENTS.md, a language change lands in
    `tokc.py` AND `tokc.tok`, fixpoint byte-identical, SPEC + both
-   books updated. Phases 1-2 have landed that way: both compilers
+   books updated. Phases 1-3 have landed that way: both compilers
    parse the clauses/invariants, always shape-validate them, and
    prove them under `--prove` (below).
 
@@ -153,8 +153,8 @@ worth proving; the checker makes them stick.
     (`p.f =/+=/-=/*=`, linear), struct locals via literal or
     copy, `ret` of struct literal/var. Slice identity is
     tracked through assignment, so `sum` stays keyed to the
-    same slice; element mutation `xs[i] = ...` in a proved fn
-    is rejected (it would stale `sum(xs)`). Overflow
+    same slice. (Element mutation `xs[i] = ...` was rejected
+    in phase 2; phase 3 proves it with sum updates, below.) Overflow
     obligations cover every runtime intermediate, including
     loop bodies under preservation assumptions and struct
     field assignments. Counterexamples are hunted for i64-only
@@ -169,16 +169,53 @@ worth proving; the checker makes them stick.
   - Honest restrictions (rejected, not approximated):
     redeclaration/shadowing inside a proved fn, assignment to
     a slice variable/field or whole struct-with-slice-fields
-    inside a proved loop, calls in a proved body (phase 3).
+    inside a proved loop. (Calls in a proved body were phase 3,
+    below.)
   - Standalone `proof/tokprove.py` remains the phase-0/1 subset
     checker; its `--strip` does remove phase-2 invariant
     clauses too, so stripped output compiles as plain Tok.
-- **Phase 3 (future)**: calls between proved fns (use callee
-  `ensures` as a fact, check callee `promise` at the call site),
-  element mutation with sum updates, `!T` error returns in
-  promises, division/modulo with nonzero promises. None of
-  these are proved today — a proved body containing a call,
-  `xs[i] = ...`, or division is rejected, not waved through.
+- **Phase 3 (landed)**: proved-fn calls, element mutation,
+  division/modulo, `!T`, in **both** compilers under `--prove`:
+  - Calls: a proved fn may call another proved fn (pure, with
+    `promise`/`ensures`, or returning an invariant struct) as
+    the whole right-hand side of a declaration, assignment, or
+    `ret` (also as a `match`/`?` scrutinee or a call argument).
+    The callee's `promise` and struct-arg invariants are proved
+    at the call site (`promise of NAME not proved at call site`
+    on failure); its `ensures` and return invariant are assumed
+    as facts, branching over disjunctive arms. A call nested
+    inside an expression, and a call to an unproved fn, are
+    rejected honestly. If the callee may mutate slice elements
+    (directly or transitively), caller slice arguments are
+    havoced after the call — length kept, `sum`/`each` dropped.
+    Recursion and mutual recursion are **partial correctness
+    only**, like for-cond: termination is not proved.
+  - Element reads/mutation: `xs[i]`, `xs[i] = v`, `xs[i] += v`
+    (and `/=`/`%=`), including struct slice fields. Bounds
+    `0 <= i < len(xs)` are proved (`index bounds not proved`
+    on failure); `sum` updates by the delta, `len` is kept,
+    `each` bounds are kept when the new value proves them and
+    weakened by the delta when its sign is provable. Repeated
+    reads of the same element agree. Inside a proved loop a
+    mutated slice is havoced (length kept) at preservation and
+    exit; mutating the for-slice base is still rejected.
+  - Division/modulo in the body (not in clauses): divisor
+    nonzero and not the `i64lo / -1` overflow case are proved
+    (`division by zero not proved impossible`). A constant
+    divisor is exact (`a == c*q + r`, `|r| < |c|`, truncation
+    sign facts when the dividend sign is provable); a variable
+    divisor contributes the sign facts provable from the path
+    (unknown signs: only range facts — sound, weaker).
+  - `!T`: params/return may be `!T` (inner `i64`/`[]i64`/
+    struct). Clauses use `ok(x)` (boolean) and `err(x)` (the
+    i64 code); `ret` is the payload:
+    `ensures (ok(ret) && ret >= 0) || (!ok(ret) && err(ret) == 1)`.
+    Bodies use `ret ok(v)` / `ret err(c)`, `x := f(a)?`
+    propagation, and `match` on `Ok`/`Err`. A `!struct`
+    invariant is assumed/proved on the ok path only.
+  - Counterexamples are still i64-only and only for bodies
+    without calls/loops/division/mutation; otherwise the
+    failure names the unproved side goal.
 - **Later / maybe**: a real SMT backend for nonlinear, proof
   certificates emitted beside the binary so a third party can
   re-check without trusting tokc, Virust/Guardian promises
@@ -198,11 +235,12 @@ worth proving; the checker makes them stick.
 ## Status
 
 Phase 0 (standalone checker) built and pushed 2026-12-29
-(tok-lang `9a8c44bf`); **phases 1-2 have landed**: both
+(tok-lang `9a8c44bf`); **phases 1-3 have landed**: both
 `tokc.py` and `tokc.tok` parse `promise`/`ensures`/`invariant`,
 always shape-validate them, and prove them before codegen
 under `--prove` (rules above; without `--prove` no proof
-runs). Phase 3 (proved-fn calls, element mutation, division)
-is still future. Promises are one of Tok's main selling
+runs). Phase 3 (proved-fn calls, element mutation,
+division/modulo, `!T`) has landed the same way. Promises are
+one of Tok's main selling
 features, alongside saving tokens, tok-tools, and tok-ui —
 stated that way in README, SPEC, both books, and the wiki.

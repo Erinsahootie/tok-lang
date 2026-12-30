@@ -67,7 +67,7 @@ plus a 28-tool MCP server, for working on any codebase);
 HTML+CSS, a native scene, and a draw list every host paints the
 same way); and **promises**, math proofing for security — code
 states a promise, a computer proves it before the code runs,
-compile-time only, zero runtime cost (phases 1-2 landed in
+compile-time only, zero runtime cost (phases 1-3 landed in
 both compilers: `--prove` proves before codegen; Chapter 18).
 
 Most programming languages were designed for human authors typing at
@@ -2319,10 +2319,10 @@ nothing is silently absent. This chapter is that list, so you never
 waste an afternoon looking for a feature that does not exist yet.
 Anything described here is **[spec]** — designed, not implemented —
 and code fragments showing it will not compile today, except
-bullets marked landed/implemented (promises phases 1-2 below
-are one: they compile and prove today; only phase 3 remains).
+bullets marked landed/implemented (promises phases 1-3 below
+are one: they compile and prove today).
 
-- **Promises — math proofing for security (phases 1-2 landed).**
+- **Promises — math proofing for security (phases 1-3 landed).**
   A function states what the caller must guarantee (`promise`)
   and what it guarantees back (`ensures`, `ret` = the result);
   a struct states what always holds of it (`invariant` after
@@ -2335,7 +2335,8 @@ are one: they compile and prove today; only phase 3 remains).
   keywords `promise`/`ensures`/`invariant`; `extern fn`
   clauses rejected) and always shape-validate them: pure
   non-`!io`, params/return `i64`/`[]i64`/struct of
-  `i64`/`[]i64` fields, `ensures` required with `promise`,
+  `i64`/`[]i64` fields or `!T` of those, `ensures` required
+  with `promise`,
   linear subset, invariants typechecked in scope.
 
   ```
@@ -2376,9 +2377,15 @@ are one: they compile and prove today; only phase 3 remains).
   `--prove` no proof runs. Try `python3 tokc.py
   proof/examples/ledger.tok --prove` — supply conservation, no
   negative balances, all proved; a false minting promise is
-  caught with a counterexample. Still future: phase 3
-  proved-fn calls, element mutation, division/modulo in
-  promises. Full design: `docs/PROOF.md`. A proof proves the
+  caught with a counterexample. Phase 3 has landed too:
+  proved functions may call other proved functions (the
+  callee's `promise` is checked at the call site, its
+  `ensures` assumed; recursion is partial correctness —
+  termination is not proved), mutate and read slice elements
+  (`xs[i] += 1` with bounds proved and `sum` updated), divide
+  (nonzero divisor proved, so no divide-by-zero trap), and
+  return `!T` error values (`ok(ret)`/`err(ret)` in clauses).
+  Full design: `docs/PROOF.md`. A proof proves the
   promise you wrote — writing promises worth proving is the
   discipline.
 

@@ -264,6 +264,6 @@ patching, proof receipts); **tok-ui** (token-lean UI framework in
 Tok — one source to HTML+CSS, native scene, and a draw list every
 host paints the same way); and **promises** (new: math proofing
 for security — `promise`/`ensures`/`invariant` clauses proved before the code
-runs, compile-time only, zero runtime cost and zero wasm size; phases 1-2
+runs, compile-time only, zero runtime cost and zero wasm size; phases 1-3
 landed in both compilers, `--prove` proves before codegen). See
 `README.md` and `docs/PROOF.md`.

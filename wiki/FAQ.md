@@ -53,9 +53,9 @@ never beats defined: no UB tricks.
 
 Raw pointers
 (`ptr T`),
-slices/arrays of `!T`, named arenas with free, and promises
-phase 3 (proved-fn calls, element mutation, division —
-phases 1-2 `--prove` have landed, above). Nested
+slices/arrays of `!T`, and named arenas with free.
+(Promises phases 1-3 `--prove` have landed, above: proved-fn
+calls, element mutation, division/modulo, `!T`.) Nested
 slices (`[][]u8` string tables) have landed.
 These are designed in `SPEC.md` and flagged **[spec]** there.
 The implemented subset is multi-file (`use "file.tok"`),
@@ -130,7 +130,7 @@ function (and `invariant`s on structs/loops), a computer checks
 a mathematical proof before the code runs — every input,
 overflow included, or it does not ship. No slowdown: checking
 is compile-time only, zero runtime cost, assembly identical
-modulo source comments. Phases 1-2 have landed in both
+modulo source comments. Phases 1-3 have landed in both
 compilers: clauses/invariants are always shape-validated and
 `--prove` proves them before codegen (ledger supply
 conservation, struct/loop invariants, `sum(xs)`/`each(xs)`);

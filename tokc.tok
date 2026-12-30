@@ -13401,8 +13401,9 @@ fn gen_runtime_x86_windows() {
 }
 
 // ------------------------------------------------------------- prove
-// Promises (docs/PROOF.md), phase 2: promise/ensures clauses,
-// struct invariants, loop invariants and the promise-only
+// Promises (docs/PROOF.md), phase 3: promise/ensures clauses,
+// struct invariants, loop invariants, proved-fn calls, element
+// mutation, division/modulo, !T values and the promise-only
 // sum(xs)/each(xs) builtins on a pure fn signature, proved at
 // compile time with --prove. Mirrors tokc.py exactly (same
 // subset, same verdicts): linear arithmetic, Fourier-Motzkin
@@ -13418,7 +13419,11 @@ pv_name_off := 0
 pv_name_len := 0
 pv_proved := true
 pv_reason := 0  // 1 initiation, 2 preservation, 3 loop overflow,
-                // 4 loop condition overflow
+                // 4 loop condition overflow, 5 index bounds,
+                // 6 division by zero, 7 division overflow,
+                // 8 call promise (name in pv_reason_name_*)
+pv_reason_name_off := 0
+pv_reason_name_len := 0
 pv_dim_next := 0
 pv_ghost_on := false
 pv_ghost_seen := 0
@@ -13448,10 +13453,71 @@ pv_slice_n := 0
 pv_base_slice := alloc(i64, 64)
 pv_nbase := 0
 // each(xs) bounds recorded from assumptions
-pv_each_id := alloc(i64, 256)
-pv_each_dir := alloc(i64, 256)
-pv_each_form := alloc(i64, 256)
+pv_each_id := alloc(i64, 1024)
+pv_each_dir := alloc(i64, 1024)
+pv_each_form := alloc(i64, 1024)
+pv_each_gen := alloc(i64, 1024)
+pv_slice_eachgen := alloc(i64, 256)
 pv_neach := 0
+// element read cache (slice id + index form -> value form),
+// invalidated by generation on mutation/havoc
+pv_elem_id := alloc(i64, 1)
+pv_elem_idx := alloc(i64, 1)
+pv_elem_val := alloc(i64, 1)
+pv_elem_gen := alloc(i64, 1)
+pv_nelem := 0
+pv_elem_gen_cur := 0
+// !T values: immutable tag/payload/code blocks (copy on write)
+pv_rv_ty := alloc(i64, 1)
+pv_rv_tag := alloc(i64, 1)
+pv_rv_pay := alloc(i64, 1)
+pv_rv_code := alloc(i64, 1)
+pv_rv_n := 0
+// fns that may mutate slice elements (fixpoint, per fn index)
+pv_mutates := alloc(i64, 1024)
+// fresh slice ids from pv_fresh_value (empty/nonempty arms)
+pv_fresh_id := alloc(i64, 64)
+pv_nfresh := 0
+// RHS continuation frames (call/match/try branching) + call
+// argument descriptors; stack discipline, lazy pools
+pv_act_kind := alloc(i64, 1)
+pv_act_next := alloc(i64, 1)
+pv_act_a := alloc(i64, 1)
+pv_act_b := alloc(i64, 1)
+pv_act_c := alloc(i64, 1)
+pv_act_d := alloc(i64, 1)
+pv_act_e := alloc(i64, 1)
+pv_act_f := alloc(i64, 1)
+pv_act_g := alloc(i64, 1)
+pv_act_top := 0
+pv_arg_ty := alloc(i64, 1)
+pv_arg_kind := alloc(i64, 1)
+pv_arg_form := alloc(i64, 1)
+pv_arg_top := 0
+pv_cc_top := 0
+pv_cc_e := alloc(i64, 1)
+pv_cc_callee := alloc(i64, 1)
+pv_cc_base := alloc(i64, 1)
+pv_cc_act := alloc(i64, 1)
+pv_cc_ctx := alloc(i64, 1)
+pv_cc_rty := alloc(i64, 1)
+pv_cc_rkind := alloc(i64, 1)
+pv_cc_rform := alloc(i64, 1)
+pv_cc_ens_start := alloc(i64, 1)
+pv_cc_ens_n := alloc(i64, 1)
+pv_cc_ens_ngoal := alloc(i64, 1)
+pv_cc_inv_start := alloc(i64, 1)
+pv_cc_inv_n := alloc(i64, 1)
+pv_cc_inv_ngoal := alloc(i64, 1)
+pv_cc_eg_id := alloc(i64, 1)
+pv_cc_eg_dir := alloc(i64, 1)
+pv_cc_eg_form := alloc(i64, 1)
+pv_cc_ig_id := alloc(i64, 1)
+pv_cc_ig_dir := alloc(i64, 1)
+pv_cc_ig_form := alloc(i64, 1)
+pv_mut_rest := 0
+pv_mut_cont := 0
+pv_mut_ctx := 0
 // split_each scratch: rest conjuncts + each goals
 pv_rest := alloc(i64, 256)
 pv_nrest := 0
@@ -13492,6 +13558,9 @@ pv_snap_slice := alloc(i64, 128)
 pv_snap_dim := alloc(i64, 128)
 pv_snap_ncons := alloc(i64, 128)
 pv_snap_nob := alloc(i64, 128)
+pv_snap_nelem := alloc(i64, 128)
+pv_snap_elemgen := alloc(i64, 128)
+pv_saved_eachgen := alloc(i64, 1)
 pv_snap_top := 0
 // loop contexts (preservation end-of-body dispatch)
 pv_lctx_kind := alloc(i64, 64)
@@ -13517,6 +13586,9 @@ pv_nlv := 0
 pv_outer_off := alloc(i64, 256)
 pv_outer_len := alloc(i64, 256)
 pv_nouter := 0
+pv_whole_off := alloc(i64, 256)
+pv_whole_len := alloc(i64, 256)
+pv_nwhole := 0
 pv_bnd_off := alloc(i64, 256)
 pv_bnd_len := alloc(i64, 256)
 pv_nbnd := 0
@@ -13541,12 +13613,12 @@ pv_ret_off := 0 - 1
 pv_ret_len := 0
 
 fn pv_die_big() !io {
-  die(0, "promise proof too big (phase 2 limit)")
+  die(0, "promise proof too big (phase 3 limit)")
 }
 fn pv_err_tail() !io {
   eprint(" in fn ")
   eprint(sub(src, pv_name_off, pv_name_off + pv_name_len))
-  eprint(" (phase 2 proves pure fns over i64/[]i64/struct fields, linear arithmetic; docs/PROOF.md)\n")
+  eprint(" (phase 3 proves pure fns over i64/[]i64/struct fields/!T, linear arithmetic; docs/PROOF.md)\n")
   exit(1)
 }
 fn pv_err(msg:[]u8, line:i64) !io {
@@ -13718,6 +13790,11 @@ fn pv_snap_push() -> i64 !io {
   pv_snap_dim[slot] = pv_dim_next
   pv_snap_ncons[slot] = pv_ncons
   pv_snap_nob[slot] = pv_nob
+  pv_snap_nelem[slot] = pv_nelem
+  pv_snap_elemgen[slot] = pv_elem_gen_cur
+  for i in 0..256 {
+    pv_saved_eachgen[slot * 256 + i] = pv_slice_eachgen[i]
+  }
   ret slot
 }
 fn pv_snap_restore(slot:i64) {
@@ -13734,6 +13811,21 @@ fn pv_snap_restore(slot:i64) {
   pv_dim_next = pv_snap_dim[slot]
   pv_ncons = pv_snap_ncons[slot]
   pv_nob = pv_snap_nob[slot]
+  pv_nelem = pv_snap_nelem[slot]
+  pv_elem_gen_cur = pv_snap_elemgen[slot]
+  for i in 0..256 {
+    pv_slice_eachgen[i] = pv_saved_eachgen[slot * 256 + i]
+  }
+}
+fn pv_snap_restore_env(slot:i64) {
+  pv_nenv = pv_snap_nenv[slot]
+  for i in 0..pv_nenv {
+    pv_env_off[i] = pv_saved_off[slot * 128 + i]
+    pv_env_len[i] = pv_saved_len[slot * 128 + i]
+    pv_env_form[i] = pv_saved_form[slot * 128 + i]
+    pv_env_kind[i] = pv_saved_kind[slot * 128 + i]
+    pv_env_ty[i] = pv_saved_ty[slot * 128 + i]
+  }
 }
 fn pv_snap_pop() { pv_snap_top -= 1 }
 // ---- types / struct values / slices
@@ -13742,6 +13834,7 @@ fn pv_is_struct_ty(ty:i64) -> bool {
 }
 fn pv_clause_ty(ty:i64) -> bool {
   if ty == TY_I64 || ty == 100 + TY_I64 { ret true }
+  if is_result_ty(ty) { ret pv_clause_ty(inner_ty(ty)) }
   if !pv_is_struct_ty(ty) { ret false }
   ti := ty - 1000
   for i in 0..tnmem[ti] {
@@ -13792,6 +13885,214 @@ fn pv_sum_form(id:i64) -> i64 !io {
 fn pv_len_form(id:i64) -> i64 !io {
   ret pf_var(pv_slice_lendim[id])
 }
+fn pv_print_ty(ty:i64) !io {
+  if ty == TY_I64 { eprint("i64"); ret }
+  if ty == TY_I32 { eprint("i32"); ret }
+  if ty == TY_U8 { eprint("u8"); ret }
+  if ty == TY_BOOL { eprint("bool"); ret }
+  if ty == TY_F64 { eprint("f64"); ret }
+  if ty == TY_VOID { eprint("void"); ret }
+  if is_result_ty(ty) {
+    eprint("!")
+    pv_print_ty(inner_ty(ty))
+    ret
+  }
+  if is_slice_ty(ty) {
+    eprint("[]")
+    pv_print_ty(elem_ty(ty))
+    ret
+  }
+  if is_decl_ty(ty) {
+    ti := ty - 1000
+    eprint(sub(src, tname_off[ti], tname_off[ti] + tname_len[ti]))
+    ret
+  }
+  eprint("i64")
+}
+fn pv_kind_of(ty:i64) -> i64 {
+  if ty == TY_I64 { ret 0 }
+  if ty == 100 + TY_I64 { ret 1 }
+  if is_result_ty(ty) { ret 4 }
+  if pv_is_struct_ty(ty) { ret 2 }
+  ret 3
+}
+fn pv_rv_new(ty:i64, tag:i64, pay:i64, code:i64) -> i64 !io {
+  if pv_rv_n >= 4096 { pv_die_big() }
+  rv := pv_rv_n
+  pv_rv_n += 1
+  pv_rv_ty[rv] = ty
+  pv_rv_tag[rv] = tag
+  pv_rv_pay[rv] = pay
+  pv_rv_code[rv] = code
+  ret rv
+}
+fn pv_fresh_value(ty:i64, base:bool) !io {
+  // descriptor in pv_val_*; entry cons pushed; fresh slice ids
+  // appended to pv_fresh_id (caller resets pv_nfresh)
+  if ty == TY_I64 {
+    form := pf_var(pv_alloc_dim())
+    pv_range_cons(form)
+    pv_val_ty = ty
+    pv_val_kind = 0
+    pv_val_form = form
+    ret
+  }
+  if ty == 100 + TY_I64 {
+    id := pv_new_slice(base)
+    if pv_nfresh >= 64 { pv_die_big() }
+    pv_fresh_id[pv_nfresh] = id
+    pv_nfresh += 1
+    pv_cons_ge0(pv_len_form(id))
+    pv_val_ty = ty
+    pv_val_kind = 1
+    pv_val_form = id
+    pv_val_id = id
+    ret
+  }
+  if is_result_ty(ty) {
+    inner := inner_ty(ty)
+    tag := pf_var(pv_alloc_dim())
+    pv_cons_ge0(tag)
+    pv_cons_ge0(pf_add(pf_const(1), tag, 0 - 1))
+    pv_fresh_value(inner, base)
+    pay := pv_val_form
+    code := pay
+    if inner != TY_I64 {
+      code = pf_var(pv_alloc_dim())
+      pv_range_cons(code)
+    }
+    rv := pv_rv_new(ty, tag, pay, code)
+    pv_val_ty = ty
+    pv_val_kind = 4
+    pv_val_form = rv
+    ret
+  }
+  sv := pv_sv_new(ty)
+  ti := ty - 1000
+  for j in 0..tnmem[ti] {
+    pv_fresh_value(mty[tmem0[ti] + j], base)
+    pv_svf[pv_sv_f0[sv] + j] = pv_val_form
+  }
+  pv_val_ty = ty
+  pv_val_kind = 2
+  pv_val_form = sv
+  pv_val_sv = sv
+}
+fn pv_env_remove(off:i64, n:i64) {
+  i := pv_env_find(off, n)
+  if i < 0 { ret }
+  for j in i..pv_nenv - 1 {
+    pv_env_off[j] = pv_env_off[j + 1]
+    pv_env_len[j] = pv_env_len[j + 1]
+    pv_env_form[j] = pv_env_form[j + 1]
+    pv_env_kind[j] = pv_env_kind[j + 1]
+    pv_env_ty[j] = pv_env_ty[j + 1]
+  }
+  pv_nenv -= 1
+}
+fn pv_rebind_slice(old:i64, new_id:i64) !io {
+  // every env alias of slice identity old moves to new_id
+  for i in 0..pv_nenv {
+    if pv_env_kind[i] == 1 && pv_env_form[i] == old {
+      pv_env_form[i] = new_id
+    } else if pv_env_kind[i] == 2 {
+      sv := pv_env_form[i]
+      ti := pv_sv_ty[sv] - 1000
+      hit := false
+      for j in 0..tnmem[ti] {
+        if mty[tmem0[ti] + j] == 100 + TY_I64 &&
+           pv_svf[pv_sv_f0[sv] + j] == old {
+          hit = true
+        }
+      }
+      if hit {
+        nsv := pv_sv_copy(sv)
+        for j in 0..tnmem[ti] {
+          if mty[tmem0[ti] + j] == 100 + TY_I64 &&
+             pv_svf[pv_sv_f0[nsv] + j] == old {
+            pv_svf[pv_sv_f0[nsv] + j] = new_id
+          }
+        }
+        pv_env_form[i] = nsv
+      }
+    } else if pv_env_kind[i] == 4 {
+      rv := pv_env_form[i]
+      inner := inner_ty(pv_rv_ty[rv])
+      if inner == 100 + TY_I64 && pv_rv_pay[rv] == old {
+        pv_env_form[i] = pv_rv_new(pv_rv_ty[rv], pv_rv_tag[rv],
+                                   new_id, pv_rv_code[rv])
+      } else if pv_is_struct_ty(inner) {
+        sv := pv_rv_pay[rv]
+        ti := inner - 1000
+        hit := false
+        for j in 0..tnmem[ti] {
+          if mty[tmem0[ti] + j] == 100 + TY_I64 &&
+             pv_svf[pv_sv_f0[sv] + j] == old {
+            hit = true
+          }
+        }
+        if hit {
+          nsv := pv_sv_copy(sv)
+          for j in 0..tnmem[ti] {
+            if mty[tmem0[ti] + j] == 100 + TY_I64 &&
+               pv_svf[pv_sv_f0[nsv] + j] == old {
+              pv_svf[pv_sv_f0[nsv] + j] = new_id
+            }
+          }
+          pv_env_form[i] = pv_rv_new(pv_rv_ty[rv],
+                                     pv_rv_tag[rv], nsv,
+                                     pv_rv_code[rv])
+        }
+      }
+    }
+  }
+}
+fn pv_havoc_slices(ids:[]i64, n:i64) !io {
+  // mutation frame: fresh identity per id, len kept, each
+  // bounds + element cache dropped
+  if n > 0 { pv_elem_gen_cur += 1 }
+  for k in 0..n {
+    old := ids[k]
+    new_id := pv_new_slice(false)
+    d := pf_add(pv_len_form(new_id), pv_len_form(old), 0 - 1)
+    pv_cons_ge0(d)
+    pv_cons_ge0(pf_scale(d, 0 - 1))
+    pv_rebind_slice(old, new_id)
+    pv_slice_eachgen[old] += 1
+  }
+}
+fn pv_goal_arm(c0:i64, c1:i64, c2:i64, c3:i64, n:i64,
+               reason:i64) !io {
+  // prove the negation arm (up to 4 constraints) unsatisfiable
+  // under the path constraints, else record the failure reason
+  start := pdnf_ncons
+  pdnf_push(c0)
+  if n > 1 { pdnf_push(c1) }
+  if n > 2 { pdnf_push(c2) }
+  if n > 3 { pdnf_push(c3) }
+  arm := pdnf_arm(start, n)
+  if !pv_fm_unsat(arm, 0 - 1) { pv_fail(reason) }
+}
+fn pv_proves_ge(form:i64, k:i64) -> bool !io {
+  // path cons |- form >= k ?
+  single := pc_new(pf_add(form, pf_const(1 - k), 1), 0)
+  ret pv_fm_unsat(0 - 1, single)
+}
+fn pv_act_new(kind:i64, next:i64) -> i64 !io {
+  if pv_act_top >= 8192 { pv_die_big() }
+  a := pv_act_top
+  pv_act_top += 1
+  pv_act_kind[a] = kind
+  pv_act_next[a] = next
+  pv_act_a[a] = 0
+  pv_act_b[a] = 0
+  pv_act_c[a] = 0
+  pv_act_d[a] = 0
+  pv_act_e[a] = 0
+  pv_act_f[a] = 0
+  pv_act_g[a] = 0
+  ret a
+}
 pv_buffers_ready := false
 fn pv_ensure_buffers() {
   // Prover pools are lazy: a promise-free compile (including
@@ -13815,6 +14116,47 @@ fn pv_ensure_buffers() {
   pv_saved_form = alloc(i64, 8192)
   pv_saved_kind = alloc(i64, 8192)
   pv_saved_ty = alloc(i64, 8192)
+  pv_saved_eachgen = alloc(i64, 16384)
+  pv_elem_id = alloc(i64, 4096)
+  pv_elem_idx = alloc(i64, 4096)
+  pv_elem_val = alloc(i64, 4096)
+  pv_elem_gen = alloc(i64, 4096)
+  pv_rv_ty = alloc(i64, 4096)
+  pv_rv_tag = alloc(i64, 4096)
+  pv_rv_pay = alloc(i64, 4096)
+  pv_rv_code = alloc(i64, 4096)
+  pv_act_kind = alloc(i64, 8192)
+  pv_act_next = alloc(i64, 8192)
+  pv_act_a = alloc(i64, 8192)
+  pv_act_b = alloc(i64, 8192)
+  pv_act_c = alloc(i64, 8192)
+  pv_act_d = alloc(i64, 8192)
+  pv_act_e = alloc(i64, 8192)
+  pv_act_f = alloc(i64, 8192)
+  pv_act_g = alloc(i64, 8192)
+  pv_arg_ty = alloc(i64, 4096)
+  pv_arg_kind = alloc(i64, 4096)
+  pv_arg_form = alloc(i64, 4096)
+  pv_cc_e = alloc(i64, 128)
+  pv_cc_callee = alloc(i64, 128)
+  pv_cc_base = alloc(i64, 128)
+  pv_cc_act = alloc(i64, 128)
+  pv_cc_ctx = alloc(i64, 128)
+  pv_cc_rty = alloc(i64, 128)
+  pv_cc_rkind = alloc(i64, 128)
+  pv_cc_rform = alloc(i64, 128)
+  pv_cc_ens_start = alloc(i64, 128)
+  pv_cc_ens_n = alloc(i64, 128)
+  pv_cc_ens_ngoal = alloc(i64, 128)
+  pv_cc_inv_start = alloc(i64, 128)
+  pv_cc_inv_n = alloc(i64, 128)
+  pv_cc_inv_ngoal = alloc(i64, 128)
+  pv_cc_eg_id = alloc(i64, 8192)
+  pv_cc_eg_dir = alloc(i64, 8192)
+  pv_cc_eg_form = alloc(i64, 8192)
+  pv_cc_ig_id = alloc(i64, 8192)
+  pv_cc_ig_dir = alloc(i64, 8192)
+  pv_cc_ig_form = alloc(i64, 8192)
 }
 fn pv_reset() {
   pv_ensure_buffers()
@@ -13837,6 +14179,14 @@ fn pv_reset() {
   pv_snap_top = 0
   pv_lctx_n = 0
   pv_orig_snap = 0 - 1
+  pv_nelem = 0
+  pv_elem_gen_cur = 0
+  pv_rv_n = 0
+  pv_act_top = 0
+  pv_arg_top = 0
+  pv_cc_top = 0
+  pv_nfresh = 0
+  for i in 0..256 { pv_slice_eachgen[i] = 0 }
 }
 fn pv_env_init(f:i64) !io {
   pv_reset()
@@ -13846,30 +14196,11 @@ fn pv_env_init(f:i64) !io {
   for i in 0..fnparams[f] {
     p := fparam0[f] + i
     ty := pty[p]
-    if ty == TY_I64 {
-      form := pf_var(pv_alloc_dim())
-      pv_env_bind(pname_off[p], pname_len[p], 0, ty, form)
-      pv_range_cons(form)
-    } else if ty == 100 + TY_I64 {
-      id := pv_new_slice(true)
-      pv_env_bind(pname_off[p], pname_len[p], 1, ty, id)
-      pv_cons_ge0(pv_len_form(id))
-    } else if pv_clause_ty(ty) {
-      sv := pv_sv_new(ty)
-      ti := ty - 1000
-      for j in 0..tnmem[ti] {
-        mt := mty[tmem0[ti] + j]
-        if mt == TY_I64 {
-          form := pf_var(pv_alloc_dim())
-          pv_svf[pv_sv_f0[sv] + j] = form
-          pv_range_cons(form)
-        } else {
-          id := pv_new_slice(true)
-          pv_svf[pv_sv_f0[sv] + j] = id
-          pv_cons_ge0(pv_len_form(id))
-        }
-      }
-      pv_env_bind(pname_off[p], pname_len[p], 2, ty, sv)
+    if pv_clause_ty(ty) {
+      pv_nfresh = 0
+      pv_fresh_value(ty, true)
+      pv_env_bind(pname_off[p], pname_len[p], pv_val_kind, ty,
+                  pv_val_form)
     } else {
       pv_env_bind(pname_off[p], pname_len[p], 3, ty, 0)
     }
@@ -13915,16 +14246,29 @@ fn pv_unsupported(what:[]u8, e:i64) !io {
   eprint(")")
   pv_err_tail()
 }
+fn pv_err_var_ty(off:i64, n:i64, ty:i64, post:[]u8,
+                 line:i64) !io {
+  die_head(line)
+  eprint("promise proof: variable ")
+  eprint(sub(src, off, off + n))
+  eprint(" is ")
+  pv_print_ty(ty)
+  eprint(post)
+  pv_err_tail()
+}
 fn pv_slice_id(e:i64) -> i64 !io {
   if ntag[e] == ND_VAR {
     i := pv_env_find(noff[e], nnlen[e])
     if i < 0 {
       pv_err_name("unknown variable ", noff[e], nnlen[e], nline[e])
     }
-    if pv_env_kind[i] != 1 {
-      pv_err_name("variable ", noff[e], nnlen[e], nline[e])
+    if pv_env_kind[i] == 1 { ret pv_env_form[i] }
+    if pv_env_kind[i] == 4 &&
+       inner_ty(pv_env_ty[i]) == 100 + TY_I64 {
+      ret pv_rv_pay[pv_env_form[i]]
     }
-    ret pv_env_form[i]
+    pv_err_var_ty(noff[e], nnlen[e], pv_env_ty[i], ", not []i64",
+                  nline[e])
   }
   if ntag[e] == ND_FIELD && ntag[nchild[e]] == ND_VAR {
     base := nchild[e]
@@ -13933,19 +14277,123 @@ fn pv_slice_id(e:i64) -> i64 !io {
       pv_err_name("unknown variable ", noff[base], nnlen[base],
                   nline[e])
     }
-    if pv_env_kind[i] != 2 {
-      pv_err_name("variable ", noff[base], nnlen[base], nline[e])
+    sv := 0 - 1
+    ty := 0
+    if pv_env_kind[i] == 2 {
+      sv = pv_env_form[i]
+      ty = pv_env_ty[i]
+    } else if pv_env_kind[i] == 4 &&
+              pv_is_struct_ty(inner_ty(pv_env_ty[i])) {
+      sv = pv_rv_pay[pv_env_form[i]]
+      ty = inner_ty(pv_env_ty[i])
+    } else {
+      pv_err_var_ty(noff[base], nnlen[base], pv_env_ty[i],
+                    ", not a struct", nline[e])
     }
-    ty := pv_env_ty[i]
     m := find_member(ty - 1000, noff[e], nnlen[e])
-    if m < 0 { pv_err("struct has no such field", nline[e]) }
-    if mty[m] != 100 + TY_I64 {
-      pv_err("field is not []i64", nline[e])
+    if m < 0 {
+      die_head(nline[e])
+      eprint("promise proof: ")
+      pv_print_ty(ty)
+      eprint(" has no field ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      pv_err_tail()
     }
-    ret pv_svf[pv_sv_f0[pv_env_form[i]] + (m - tmem0[ty - 1000])]
+    if mty[m] != 100 + TY_I64 {
+      die_head(nline[e])
+      eprint("promise proof: field ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      eprint(" is not []i64")
+      pv_err_tail()
+    }
+    ret pv_svf[pv_sv_f0[sv] + (m - tmem0[ty - 1000])]
   }
   pv_err("sum/len/each needs a []i64 variable or field", nline[e])
   ret 0
+}
+fn pv_each_cons(sid:i64, v:i64) !io {
+  // recorded each-bounds for sid constrain element form v
+  for j in 0..pv_neach {
+    if pv_each_id[j] != sid { continue }
+    if pv_each_gen[j] != pv_slice_eachgen[sid] { continue }
+    rhs := pv_each_form[j]
+    if pv_each_dir[j] > 0 {
+      pv_cons_ge0(pf_add(v, rhs, 0 - 1))
+    } else {
+      pv_cons_ge0(pf_add(rhs, v, 0 - 1))
+    }
+  }
+}
+fn pv_form_eq(a:i64, b:i64) -> bool {
+  for i in 0..33 {
+    if pf[a * 33 + i] != pf[b * 33 + i] { ret false }
+  }
+  ret true
+}
+fn pv_div_forms(a:i64, b:i64, collect:bool, is_mod:bool,
+                line:i64) -> i64 !io {
+  // a / b or a % b: trap goals, fresh q/r, const-divisor
+  // identity, sign facts (mirrors tokc.py exactly)
+  pv_goal_arm(pc_new(pf_scale(b, 0 - 1), 0), pc_new(b, 0),
+              0, 0, 2, 6)
+  hi := 9223372036854775807
+  pv_goal_arm(pc_new(pf_add(pf_scale(a, 0 - 1),
+                            pf_const(0 - hi), 1), 0),
+              pc_new(pf_add(a, pf_const(hi), 1), 0),
+              pc_new(pf_add(pf_scale(b, 0 - 1),
+                            pf_const(0 - 2), 1), 0),
+              pc_new(b, 0), 4, 7)
+  bpos := pv_proves_ge(b, 1)
+  bneg := pv_proves_ge(pf_scale(b, 0 - 1), 1)
+  apos := pv_proves_ge(a, 0)
+  aneg := pv_proves_ge(pf_scale(a, 0 - 1), 0)
+  q := pf_var(pv_alloc_dim())
+  r := pf_var(pv_alloc_dim())
+  pv_range_cons(q)
+  pv_range_cons(r)
+  if pf_isconst(b) {
+    c := pf[b * 33 + 32]
+    if c != 0 {
+      eq := pf_add(pf_add(a, pf_scale(q, c), 0 - 1), r, 0 - 1)
+      pv_cons_ge0(eq)
+      pv_cons_ge0(pf_scale(eq, 0 - 1))
+      m := c - 1
+      if c < 0 { m = 0 - (c + 1) }
+      pv_cons_ge0(pf_add(pf_const(m), r, 0 - 1))
+      pv_cons_ge0(pf_add(r, pf_const(m), 1))
+    }
+  }
+  if apos {
+    pv_cons_ge0(r)
+    if bpos {
+      pv_cons_ge0(q)
+      pv_cons_ge0(pf_add(a, q, 0 - 1))
+      pv_cons_gt0(pf_add(b, r, 0 - 1))
+      pv_cons_ge0(pf_add(a, r, 0 - 1))
+    }
+    if bneg {
+      pv_cons_ge0(pf_scale(q, 0 - 1))
+      pv_cons_gt0(pf_add(pf_scale(b, 0 - 1), r, 0 - 1))
+    }
+  }
+  if aneg {
+    pv_cons_ge0(pf_scale(r, 0 - 1))
+    if bpos {
+      pv_cons_ge0(pf_scale(q, 0 - 1))
+      pv_cons_gt0(pf_add(r, b, 1))
+      pv_cons_ge0(pf_add(q, a, 0 - 1))
+    }
+    if bneg {
+      pv_cons_ge0(q)
+      pv_cons_gt0(pf_add(r, b, 1))
+    }
+  }
+  if collect {
+    pv_push_ob(q)
+    pv_push_ob(r)
+  }
+  if is_mod { ret r }
+  ret q
 }
 fn pv_lin(e:i64, clause:bool, collect:bool) -> i64 !io {
   if ntag[e] == ND_INT {
@@ -13965,14 +14413,12 @@ fn pv_lin(e:i64, clause:bool, collect:bool) -> i64 !io {
     if i < 0 {
       pv_err_name("unknown variable ", noff[e], nnlen[e], nline[e])
     }
-    if pv_env_kind[i] != 0 {
-      die_head(nline[e])
-      eprint("promise proof: variable ")
-      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
-      eprint(" is not i64")
-      pv_err_tail()
+    if pv_env_kind[i] == 0 { ret pv_env_form[i] }
+    if pv_env_kind[i] == 4 && inner_ty(pv_env_ty[i]) == TY_I64 {
+      ret pv_rv_pay[pv_env_form[i]]
     }
-    ret pv_env_form[i]
+    pv_err_var_ty(noff[e], nnlen[e], pv_env_ty[i], ", not i64",
+                  nline[e])
   }
   if ntag[e] == ND_FIELD && ntag[nchild[e]] == ND_VAR {
     base := nchild[e]
@@ -13981,14 +14427,36 @@ fn pv_lin(e:i64, clause:bool, collect:bool) -> i64 !io {
       pv_err_name("unknown variable ", noff[base], nnlen[base],
                   nline[e])
     }
-    if pv_env_kind[i] != 2 {
-      pv_err_name("variable ", noff[base], nnlen[base], nline[e])
+    sv := 0 - 1
+    ty := 0
+    if pv_env_kind[i] == 2 {
+      sv = pv_env_form[i]
+      ty = pv_env_ty[i]
+    } else if pv_env_kind[i] == 4 &&
+              pv_is_struct_ty(inner_ty(pv_env_ty[i])) {
+      sv = pv_rv_pay[pv_env_form[i]]
+      ty = inner_ty(pv_env_ty[i])
+    } else {
+      pv_err_var_ty(noff[base], nnlen[base], pv_env_ty[i],
+                    ", not a struct", nline[e])
     }
-    ty := pv_env_ty[i]
     m := find_member(ty - 1000, noff[e], nnlen[e])
-    if m < 0 { pv_err("struct has no such field", nline[e]) }
-    if mty[m] != TY_I64 { pv_err("field is not i64", nline[e]) }
-    ret pv_svf[pv_sv_f0[pv_env_form[i]] + (m - tmem0[ty - 1000])]
+    if m < 0 {
+      die_head(nline[e])
+      eprint("promise proof: ")
+      pv_print_ty(ty)
+      eprint(" has no field ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      pv_err_tail()
+    }
+    if mty[m] != TY_I64 {
+      die_head(nline[e])
+      eprint("promise proof: field ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      eprint(" is not i64")
+      pv_err_tail()
+    }
+    ret pv_svf[pv_sv_f0[sv] + (m - tmem0[ty - 1000])]
   }
   if ntag[e] == ND_CALL &&
      (src_eq(noff[e], nnlen[e], "sum") ||
@@ -13999,24 +14467,83 @@ fn pv_lin(e:i64, clause:bool, collect:bool) -> i64 !io {
     }
     if src_eq(noff[e], nnlen[e], "sum") && !clause {
       if find_fn(noff[e], nnlen[e]) >= 0 {
-        pv_err("unsupported expression (call); calls between proved fns are phase 3", nline[e])
+        pv_err("unsupported expression (call); a proved-fn call must be the whole right-hand side of a declaration, assignment or ret", nline[e])
       }
       pv_err("sum is promise-only (docs/PROOF.md): it has no runtime value", nline[e])
     }
     if arg_count(e) != 1 {
-      pv_err("sum/len takes one slice", nline[e])
+      die_head(nline[e])
+      eprint("promise proof: ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      eprint("(xs) takes one slice")
+      pv_err_tail()
     }
     id := pv_slice_id(arg_at(e, 0))
     if src_eq(noff[e], nnlen[e], "sum") { ret pv_sum_form(id) }
     ret pv_len_form(id)
   }
+  if ntag[e] == ND_CALL && src_eq(noff[e], nnlen[e], "err") &&
+     clause {
+    if arg_count(e) != 1 || ntag[arg_at(e, 0)] != ND_VAR {
+      pv_err("err(x) in a clause needs a !T variable", nline[e])
+    }
+    a0 := arg_at(e, 0)
+    i := pv_env_find(noff[a0], nnlen[a0])
+    if i < 0 || pv_env_kind[i] != 4 {
+      pv_err("err(x) in a clause needs a !T variable", nline[e])
+    }
+    ret pv_rv_code[pv_env_form[i]]
+  }
+  if ntag[e] == ND_CALL && src_eq(noff[e], nnlen[e], "ok") {
+    pv_err("ok(x) in a clause is a boolean predicate over a !T variable, not an i64 value", nline[e])
+  }
   if ntag[e] == ND_CALL {
-    pv_err("unsupported expression (call); calls between proved fns are phase 3", nline[e])
+    pv_err("unsupported expression (call); a proved-fn call must be the whole right-hand side of a declaration, assignment or ret", nline[e])
+  }
+  if ntag[e] == ND_INDEX {
+    if clause {
+      pv_err("element read in a clause is not supported (use sum/each)", nline[e])
+    }
+    sid := pv_slice_id(nchild[e])
+    idx := pv_lin(nnext[nchild[e]], clause, collect)
+    if collect { pv_push_ob(idx) }
+    pv_goal_arm(pc_new(idx, 0 - 1), 0, 0, 0, 1, 5)
+    pv_goal_arm(pc_new(pf_add(pv_len_form(sid), idx, 0 - 1), 0),
+                0, 0, 0, 1, 5)
+    for j in 0..pv_nelem {
+      if pv_elem_gen[j] == pv_elem_gen_cur &&
+         pv_elem_id[j] == sid &&
+         pv_form_eq(pv_elem_idx[j], idx) {
+        v := pv_elem_val[j]
+        pv_range_cons(v)
+        pv_each_cons(sid, v)
+        ret v
+      }
+    }
+    v := pf_var(pv_alloc_dim())
+    if pv_nelem >= 4096 { pv_die_big() }
+    pv_elem_id[pv_nelem] = sid
+    pv_elem_idx[pv_nelem] = idx
+    pv_elem_val[pv_nelem] = v
+    pv_elem_gen[pv_nelem] = pv_elem_gen_cur
+    pv_nelem += 1
+    pv_range_cons(v)
+    pv_each_cons(sid, v)
+    ret v
   }
   if ntag[e] == ND_UN && na[e] == sym('-') {
     r := pf_scale(pv_lin(nchild[e], clause, collect), 0 - 1)
     if collect { pv_push_ob(r) }
     ret r
+  }
+  if ntag[e] == ND_BIN &&
+     (na[e] == sym('/') || na[e] == sym('%')) {
+    if clause {
+      pv_err("division in a clause is not supported (phase 3 proves division in the body)", nline[e])
+    }
+    a := pv_lin(nchild[e], clause, collect)
+    b := pv_lin(nnext[nchild[e]], clause, collect)
+    ret pv_div_forms(a, b, collect, na[e] == sym('%'), nline[e])
   }
   if ntag[e] == ND_BIN &&
      (na[e] == sym('+') || na[e] == sym('-') || na[e] == sym('*')) {
@@ -14083,6 +14610,30 @@ fn pv_formula(e:i64, neg:bool, clause:bool,
   }
   if ntag[e] == ND_UN && na[e] == sym('!') {
     ret pv_formula(nchild[e], !neg, clause, collect)
+  }
+  if ntag[e] == ND_CALL && src_eq(noff[e], nnlen[e], "ok") {
+    if !clause {
+      pv_err("ok(x) predicate is clause-only; use match or ? in the body", nline[e])
+    }
+    if arg_count(e) != 1 || ntag[arg_at(e, 0)] != ND_VAR {
+      pv_err("ok(x) in a clause needs a !T variable", nline[e])
+    }
+    a0 := arg_at(e, 0)
+    i := pv_env_find(noff[a0], nnlen[a0])
+    if i < 0 || pv_env_kind[i] != 4 {
+      pv_err("ok(x) in a clause needs a !T variable", nline[e])
+    }
+    tag := pv_rv_tag[pv_env_form[i]]
+    start := pdnf_narms
+    c0 := pdnf_ncons
+    if neg {
+      pdnf_push(pc_new(pf_add(pf_const(1), tag, 0 - 1), 0))
+    } else {
+      pdnf_push(pc_new(tag, 0))
+    }
+    pdnf_arm(c0, 1)
+    pv_dnf_n = 1
+    ret start
   }
   if ntag[e] == ND_BIN && is_cmp(na[e]) {
     d := pf_add(pv_lin(nchild[e], clause, collect),
@@ -14254,10 +14805,11 @@ fn pv_split_each(e:i64) !io {
 fn pv_record_goals() !io {
   // assume the each-goals: record bounds + constant axioms
   for i in 0..pv_ngoal {
-    if pv_neach >= 256 { pv_die_big() }
+    if pv_neach >= 1024 { pv_die_big() }
     pv_each_id[pv_neach] = pv_goal_id[i]
     pv_each_dir[pv_neach] = pv_goal_dir[i]
     pv_each_form[pv_neach] = pv_goal_form[i]
+    pv_each_gen[pv_neach] = pv_slice_eachgen[pv_goal_id[i]]
     pv_neach += 1
     rhs := pv_goal_form[i]
     if pf_isconst(rhs) {
@@ -14274,7 +14826,8 @@ fn pv_check_goals() -> bool !io {
     ok := false
     for j in 0..pv_neach {
       if pv_each_id[j] != pv_goal_id[i] ||
-         pv_each_dir[j] != pv_goal_dir[i] {
+         pv_each_dir[j] != pv_goal_dir[i] ||
+         pv_each_gen[j] != pv_slice_eachgen[pv_goal_id[i]] {
         continue
       }
       diff := 0
@@ -14662,7 +15215,11 @@ fn pv_eval_struct(e:i64) -> i64 !io {
     ti := find_type(noff[e], nnlen[e])
     if ti < 0 || !pv_clause_ty(1000 + ti) ||
        !pv_is_struct_ty(1000 + ti) {
-      pv_err("struct is not a proved struct (fields must be i64/[]i64)", nline[e])
+      die_head(nline[e])
+      eprint("promise proof: struct ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      eprint(" is not a proved struct (fields must be i64/[]i64)")
+      pv_err_tail()
     }
     ty := 1000 + ti
     pv_val_ty = ty
@@ -14684,10 +15241,12 @@ fn pv_eval_struct(e:i64) -> i64 !io {
   pv_unsupported("expression", e)
   ret 0
 }
-fn pv_eval_value(e:i64) !io {
-  // pv_val_ty/kind/form/sv/id
+fn pv_eval_value(e:i64, expected:i64) !io {
+  // descriptor in pv_val_ty/kind/form (form = scalar form /
+  // slice id / struct value / !T value by kind)
   if ntag[e] == ND_STRUCTLIT {
-    pv_val_sv = pv_eval_struct(e)
+    pv_val_form = pv_eval_struct(e)
+    pv_val_sv = pv_val_form
     pv_val_kind = 2
     ret
   }
@@ -14696,11 +15255,19 @@ fn pv_eval_value(e:i64) !io {
     if i >= 0 && pv_env_kind[i] == 1 {
       pv_val_ty = 100 + TY_I64
       pv_val_kind = 1
-      pv_val_id = pv_env_form[i]
+      pv_val_form = pv_env_form[i]
+      pv_val_id = pv_val_form
+      ret
+    }
+    if i >= 0 && pv_env_kind[i] == 4 {
+      pv_val_ty = pv_env_ty[i]
+      pv_val_kind = 4
+      pv_val_form = pv_env_form[i]
       ret
     }
     if i >= 0 && pv_env_kind[i] == 2 {
-      pv_val_sv = pv_sv_copy(pv_env_form[i])
+      pv_val_form = pv_sv_copy(pv_env_form[i])
+      pv_val_sv = pv_val_form
       pv_val_ty = pv_env_ty[i]
       pv_val_kind = 2
       ret
@@ -14715,11 +15282,63 @@ fn pv_eval_value(e:i64) !io {
       if m >= 0 && mty[m] == 100 + TY_I64 {
         pv_val_ty = 100 + TY_I64
         pv_val_kind = 1
-        pv_val_id = pv_svf[pv_sv_f0[pv_env_form[i]] +
-                           (m - tmem0[ty - 1000])]
+        pv_val_form = pv_svf[pv_sv_f0[pv_env_form[i]] +
+                             (m - tmem0[ty - 1000])]
+        pv_val_id = pv_val_form
         ret
       }
     }
+  }
+  if ntag[e] == ND_CALL &&
+     (src_eq(noff[e], nnlen[e], "ok") ||
+      src_eq(noff[e], nnlen[e], "err")) {
+    if expected < 0 || !is_result_ty(expected) {
+      die_head(nline[e])
+      eprint("promise proof: ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      eprint("(...) in a proved fn needs a !T context (ret or assignment)")
+      pv_err_tail()
+    }
+    inner := inner_ty(expected)
+    if arg_count(e) != 1 {
+      die_head(nline[e])
+      eprint("promise proof: ")
+      eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+      eprint("(...) takes one value")
+      pv_err_tail()
+    }
+    if src_eq(noff[e], nnlen[e], "ok") {
+      pv_eval_value(arg_at(e, 0), inner)
+      if pv_val_ty != inner {
+        die_head(nline[e])
+        eprint("promise proof: ok value is ")
+        pv_print_ty(pv_val_ty)
+        eprint(", expected ")
+        pv_print_ty(inner)
+        pv_err_tail()
+      }
+      pay := pv_val_form
+      code := pay
+      if inner != TY_I64 { code = pf_const(0) }
+      rv := pv_rv_new(expected, pf_const(0), pay, code)
+      pv_val_ty = expected
+      pv_val_kind = 4
+      pv_val_form = rv
+      ret
+    }
+    v := pv_lin(arg_at(e, 0), false, true)
+    pv_push_ob(v)
+    pay := v
+    if inner != TY_I64 {
+      pv_nfresh = 0
+      pv_fresh_value(inner, false)
+      pay = pv_val_form
+    }
+    rv := pv_rv_new(expected, pf_const(1), pay, v)
+    pv_val_ty = expected
+    pv_val_kind = 4
+    pv_val_form = rv
+    ret
   }
   v := pv_lin(e, false, true)
   pv_push_ob(v)
@@ -14728,10 +15347,662 @@ fn pv_eval_value(e:i64) !io {
   pv_val_form = v
 }
 fn pv_bind_value(off:i64, n:i64) !io {
-  form := pv_val_form
-  if pv_val_kind == 1 { form = pv_val_id }
-  if pv_val_kind == 2 { form = pv_val_sv }
-  pv_env_bind(off, n, pv_val_kind, pv_val_ty, form)
+  pv_env_bind(off, n, pv_val_kind, pv_val_ty, pv_val_form)
+}
+fn pv_bind_desc(off:i64, n:i64, ty:i64, kind:i64, form:i64) !io {
+  pv_env_bind(off, n, kind, ty, form)
+}
+fn pv_value_slice_ids(ty:i64, kind:i64, form:i64,
+                      ids:[]i64, n:i64) -> i64 {
+  if ty == 100 + TY_I64 {
+    ids[n] = form
+    ret n + 1
+  }
+  if is_result_ty(ty) {
+    if inner_ty(ty) == TY_I64 { ret n }
+    ret pv_value_slice_ids(inner_ty(ty), pv_kind_of(inner_ty(ty)),
+                           pv_rv_pay[form], ids, n)
+  }
+  if pv_is_struct_ty(ty) {
+    ti := ty - 1000
+    for j in 0..tnmem[ti] {
+      if mty[tmem0[ti] + j] == 100 + TY_I64 {
+        ids[n] = pv_svf[pv_sv_f0[form] + j]
+        n += 1
+      }
+    }
+  }
+  ret n
+}
+fn pv_compound(cur:i64, op:i64, rhs:i64, s:i64) -> i64 !io {
+  if op == TK_DIVEQ || op == TK_MODEQ {
+    b := pv_lin(rhs, false, true)
+    ret pv_div_forms(cur, b, true, op == TK_MODEQ, nline[s])
+  }
+  v := pv_lin(rhs, false, true)
+  if op == sym('=') { ret v }
+  if op == TK_PLUSEQ { ret pf_add(cur, v, 1) }
+  if op == TK_MINUSEQ { ret pf_add(cur, v, 0 - 1) }
+  if op == TK_MULEQ {
+    if pf_isconst(v) { ret pf_scale(cur, pf[v * 33 + 32]) }
+    if pf_isconst(cur) { ret pf_scale(v, pf[cur * 33 + 32]) }
+    pv_err("nonlinear term rejected", nline[s])
+  }
+  pv_unsupported_assign(op, s)
+  ret v
+}
+fn pv_mutate(sid:i64, idx:i64, old:i64, value:i64) !io {
+  rest := pv_mut_rest
+  cont := pv_mut_cont
+  ctx := pv_mut_ctx
+  // xs[idx] = value: fresh identity for every alias,
+  // sum' = sum - old + value, len kept, each bounds kept only
+  // where the new value proves them (or weakened by delta)
+  new_id := pv_new_slice(false)
+  eq := pf_add(pf_add(pv_sum_form(new_id), pv_sum_form(sid),
+                      0 - 1), old, 1)
+  eq = pf_add(eq, value, 0 - 1)
+  pv_cons_ge0(eq)
+  pv_cons_ge0(pf_scale(eq, 0 - 1))
+  leq := pf_add(pv_len_form(new_id), pv_len_form(sid), 0 - 1)
+  pv_cons_ge0(leq)
+  pv_cons_ge0(pf_scale(leq, 0 - 1))
+  pv_rebind_slice(sid, new_id)
+  delta := pf_add(value, old, 0 - 1)
+  n0 := pv_neach
+  for j in 0..n0 {
+    if pv_each_id[j] != sid { continue }
+    if pv_each_gen[j] != pv_slice_eachgen[sid] { continue }
+    d := pv_each_dir[j]
+    rhs := pv_each_form[j]
+    diff := pf_add(rhs, value, 0 - 1)
+    if d > 0 { diff = pf_add(value, rhs, 0 - 1) }
+    keep := 0 - 1
+    if pv_fm_unsat(0 - 1, pc_new(diff, 0 - 1)) {
+      keep = rhs
+    } else if d < 0 && pv_proves_ge(delta, 0) {
+      keep = pf_add(rhs, delta, 1)
+    } else if d > 0 && pv_proves_ge(pf_scale(delta, 0 - 1), 0) {
+      keep = pf_add(rhs, delta, 1)
+    }
+    if keep >= 0 {
+      if pv_neach >= 1024 { pv_die_big() }
+      pv_each_id[pv_neach] = new_id
+      pv_each_dir[pv_neach] = d
+      pv_each_form[pv_neach] = keep
+      pv_each_gen[pv_neach] = pv_slice_eachgen[new_id]
+      pv_neach += 1
+    }
+  }
+  pv_elem_gen_cur += 1
+  if pv_nelem >= 4096 { pv_die_big() }
+  pv_elem_id[pv_nelem] = new_id
+  pv_elem_idx[pv_nelem] = idx
+  pv_elem_val[pv_nelem] = value
+  pv_elem_gen[pv_nelem] = pv_elem_gen_cur
+  pv_nelem += 1
+  pv_paths(rest, cont, ctx)
+}
+// ---- whole-RHS evaluation with branching (proved-fn call /
+// match / try / plain value), continuation frames pv_act_*
+// kinds: 1 decl, 2 assign var, 3 assign field, 4 assign index,
+// 5 ret, 6 call arg, 7 match, 8 try, 9 remove binding
+fn pv_rhs(e:i64, expected:i64, act:i64, ctx:i64) !io {
+  if ntag[e] == ND_CALL &&
+     !src_eq(noff[e], nnlen[e], "ok") &&
+     !src_eq(noff[e], nnlen[e], "err") &&
+     !src_eq(noff[e], nnlen[e], "sum") &&
+     !src_eq(noff[e], nnlen[e], "len") &&
+     !src_eq(noff[e], nnlen[e], "each") {
+    pv_call_rhs(e, act, ctx)
+    ret
+  }
+  if ntag[e] == ND_TRY {
+    frame := pv_act_new(8, act)
+    pv_act_b[frame] = ctx
+    pv_act_c[frame] = nline[e]
+    pv_rhs(nchild[e], 0 - 1, frame, ctx)
+    pv_act_top -= 1
+    ret
+  }
+  if ntag[e] == ND_MATCH {
+    frame := pv_act_new(7, act)
+    pv_act_a[frame] = e
+    pv_act_b[frame] = expected
+    pv_rhs(nchild[e], 0 - 1, frame, ctx)
+    pv_act_top -= 1
+    ret
+  }
+  pv_eval_value(e, expected)
+  pv_apply(act, pv_val_ty, pv_val_kind, pv_val_form)
+}
+fn pv_call_rhs(e:i64, act:i64, ctx:i64) !io {
+  callee := find_fn(noff[e], nnlen[e])
+  if callee < 0 {
+    die_head(nline[e])
+    eprint("promise proof: unsupported expression (call to ")
+    eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+    eprint("); only proved fns can be called in a proved fn")
+    pv_err_tail()
+  }
+  has_clauses := fpromise[callee] >= 0 || fensures[callee] >= 0
+  inv_ret := pv_struct_inv(fret[callee]) >= 0
+  if fio[callee] != 0 || fbody[callee] < 0 {
+    die_head(nline[e])
+    eprint("promise proof: call to ")
+    eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+    eprint(" in a proved fn: callee must be pure")
+    pv_err_tail()
+  }
+  if !has_clauses && !inv_ret {
+    die_head(nline[e])
+    eprint("promise proof: call to unproved fn ")
+    eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+    eprint(" in a proved fn (give it promise/ensures)")
+    pv_err_tail()
+  }
+  if arg_count(e) != fnparams[callee] {
+    die_head(nline[e])
+    eprint("promise proof: call to ")
+    eprint(sub(src, noff[e], noff[e] + nnlen[e]))
+    eprint(" takes ")
+    eprint(fnparams[callee])
+    eprint(" arguments")
+    pv_err_tail()
+  }
+  base := pv_arg_top
+  if base + fnparams[callee] > 4096 { pv_die_big() }
+  pv_arg_top = base + fnparams[callee]
+  if fnparams[callee] == 0 {
+    pv_call_finish(e, callee, base, act, ctx)
+  } else {
+    frame := pv_act_new(6, act)
+    pv_act_a[frame] = e
+    pv_act_b[frame] = callee
+    pv_act_c[frame] = 0
+    pv_act_d[frame] = base
+    pv_rhs(arg_at(e, 0), pty[fparam0[callee]], frame, ctx)
+    pv_act_top -= 1
+  }
+  pv_arg_top = base
+}
+fn pv_call_finish(e:i64, callee:i64, base:i64, act:i64,
+                  ctx:i64) !io {
+  // promise + struct-arg invariants checked at the call site
+  if fpromise[callee] >= 0 {
+    snap := pv_snap_push()
+    for i in 0..fnparams[callee] {
+      p := fparam0[callee] + i
+      pv_bind_desc(pname_off[p], pname_len[p], pv_arg_ty[base + i],
+                   pv_arg_kind[base + i], pv_arg_form[base + i])
+    }
+    if !pv_prove_clause(fpromise[callee]) {
+      if pv_reason == 0 {
+        pv_reason_name_off = fname_off[callee]
+        pv_reason_name_len = fname_len[callee]
+      }
+      pv_fail(8)
+    }
+    pv_snap_restore(snap)
+    pv_snap_pop()
+  }
+  for i in 0..fnparams[callee] {
+    ptyv := pty[fparam0[callee] + i]
+    if pv_struct_inv(ptyv) >= 0 {
+      if !pv_prove_struct_inv(ptyv, pv_arg_form[base + i]) {
+        if pv_reason == 0 {
+          pv_reason_name_off = fname_off[callee]
+          pv_reason_name_len = fname_len[callee]
+        }
+        pv_fail(8)
+      }
+    }
+    if is_result_ty(ptyv) &&
+       pv_struct_inv(inner_ty(ptyv)) >= 0 {
+      rv := pv_arg_form[base + i]
+      ncons0 := pv_ncons
+      pv_cons_le(pv_rv_tag[rv], 0)
+      ok := pv_prove_struct_inv(inner_ty(ptyv), pv_rv_pay[rv])
+      pv_ncons = ncons0
+      if !ok {
+        if pv_reason == 0 {
+          pv_reason_name_off = fname_off[callee]
+          pv_reason_name_len = fname_len[callee]
+        }
+        pv_fail(8)
+      }
+    }
+  }
+  // fresh return value + empty/nonempty arms for fresh slices
+  pv_nfresh = 0
+  pv_fresh_value(fret[callee], false)
+  rty := pv_val_ty
+  rkind := pv_val_kind
+  rform := pv_val_form
+  fresh := alloc(i64, 64)
+  nfresh := pv_nfresh
+  for i in 0..nfresh { fresh[i] = pv_fresh_id[i] }
+  // ensures arms/goals in callee entry env (params + ret)
+  ens_start := 0 - 1
+  ens_n := 0
+  ens_goals := alloc(i64, 192)
+  ens_ngoal := 0
+  if fensures[callee] >= 0 {
+    snap := pv_snap_push()
+    for i in 0..fnparams[callee] {
+      p := fparam0[callee] + i
+      pv_bind_desc(pname_off[p], pname_len[p], pv_arg_ty[base + i],
+                   pv_arg_kind[base + i], pv_arg_form[base + i])
+    }
+    pv_ret_off = 0 - 1
+    pv_ret_len = 0
+    pv_find_ret(fensures[callee])
+    if pv_ret_off >= 0 {
+      pv_bind_desc(pv_ret_off, pv_ret_len, rty, rkind, rform)
+    }
+    pv_assume_arms(fensures[callee])
+    ens_start = pv_arm_start
+    ens_n = pv_arm_n
+    ens_ngoal = pv_ngoal
+    for i in 0..ens_ngoal {
+      ens_goals[i * 3] = pv_goal_id[i]
+      ens_goals[i * 3 + 1] = pv_goal_dir[i]
+      ens_goals[i * 3 + 2] = pv_goal_form[i]
+    }
+    pv_snap_restore(snap)
+    pv_snap_pop()
+  }
+  // return struct invariant arms (plain or under ok)
+  inv_start := 0 - 1
+  inv_n := 0
+  inv_goals := alloc(i64, 192)
+  inv_ngoal := 0
+  inv_ty := fret[callee]
+  if is_result_ty(inv_ty) { inv_ty = inner_ty(inv_ty) }
+  if pv_struct_inv(inv_ty) >= 0 &&
+     (pv_is_struct_ty(fret[callee]) || is_result_ty(fret[callee])) {
+    sv := rform
+    if is_result_ty(fret[callee]) { sv = pv_rv_pay[rform] }
+    pv_assume_struct_arms(inv_ty, sv)
+    inv_start = pv_arm_start
+    inv_n = pv_arm_n
+    inv_ngoal = pv_ngoal
+    for i in 0..inv_ngoal {
+      inv_goals[i * 3] = pv_goal_id[i]
+      inv_goals[i * 3 + 1] = pv_goal_dir[i]
+      inv_goals[i * 3 + 2] = pv_goal_form[i]
+    }
+  }
+  if pv_cc_top >= 128 { pv_die_big() }
+  cc := pv_cc_top
+  pv_cc_top += 1
+  pv_cc_e[cc] = e
+  pv_cc_callee[cc] = callee
+  pv_cc_base[cc] = base
+  pv_cc_act[cc] = act
+  pv_cc_ctx[cc] = ctx
+  pv_cc_rty[cc] = rty
+  pv_cc_rkind[cc] = rkind
+  pv_cc_rform[cc] = rform
+  pv_cc_ens_start[cc] = ens_start
+  pv_cc_ens_n[cc] = ens_n
+  pv_cc_ens_ngoal[cc] = ens_ngoal
+  pv_cc_inv_start[cc] = inv_start
+  pv_cc_inv_n[cc] = inv_n
+  pv_cc_inv_ngoal[cc] = inv_ngoal
+  for i in 0..ens_ngoal {
+    pv_cc_eg_id[cc * 64 + i] = ens_goals[i * 3]
+    pv_cc_eg_dir[cc * 64 + i] = ens_goals[i * 3 + 1]
+    pv_cc_eg_form[cc * 64 + i] = ens_goals[i * 3 + 2]
+  }
+  for i in 0..inv_ngoal {
+    pv_cc_ig_id[cc * 64 + i] = inv_goals[i * 3]
+    pv_cc_ig_dir[cc * 64 + i] = inv_goals[i * 3 + 1]
+    pv_cc_ig_form[cc * 64 + i] = inv_goals[i * 3 + 2]
+  }
+  snap0 := pv_snap_push()
+  masks := 1
+  for i in 0..nfresh { masks *= 2 }
+  for mask in 0..masks {
+    pv_snap_restore(snap0)
+    for i in 0..nfresh {
+      id := fresh[i]
+      lenf := pv_len_form(id)
+      if (mask >> i) & 1 == 0 {
+        pv_cons_ge0(pf_scale(lenf, 0 - 1))
+        pv_cons_ge0(pv_sum_form(id))
+        pv_cons_ge0(pf_scale(pv_sum_form(id), 0 - 1))
+      } else {
+        pv_cons_gt0(lenf)
+      }
+    }
+    pv_call_stage(1, cc)
+  }
+  pv_snap_restore(snap0)
+  pv_snap_pop()
+  pv_cc_top -= 1
+}
+fn pv_record_cc_goals(cc:i64, which:i64) !io {
+  ngoal := pv_cc_ens_ngoal[cc]
+  if which == 1 { ngoal = pv_cc_inv_ngoal[cc] }
+  pv_ngoal = ngoal
+  for i in 0..ngoal {
+    if which == 0 {
+      pv_goal_id[i] = pv_cc_eg_id[cc * 64 + i]
+      pv_goal_dir[i] = pv_cc_eg_dir[cc * 64 + i]
+      pv_goal_form[i] = pv_cc_eg_form[cc * 64 + i]
+    } else {
+      pv_goal_id[i] = pv_cc_ig_id[cc * 64 + i]
+      pv_goal_dir[i] = pv_cc_ig_dir[cc * 64 + i]
+      pv_goal_form[i] = pv_cc_ig_form[cc * 64 + i]
+    }
+  }
+  pv_record_goals()
+}
+fn pv_call_stage(stage:i64, cc:i64) !io {
+  if stage == 1 {
+    if pv_cc_ens_start[cc] < 0 {
+      pv_call_stage(2, cc)
+      ret
+    }
+    snap := pv_snap_push()
+    for i in 0..pv_cc_ens_n[cc] {
+      pv_snap_restore(snap)
+      pv_record_cc_goals(cc, 0)
+      pv_push_arm(pv_cc_ens_start[cc] + i)
+      pv_call_stage(2, cc)
+    }
+    pv_snap_restore(snap)
+    pv_snap_pop()
+    ret
+  }
+  if stage == 2 {
+    if pv_cc_inv_start[cc] < 0 {
+      pv_call_stage(3, cc)
+      ret
+    }
+    snap := pv_snap_push()
+    if is_result_ty(pv_cc_rty[cc]) {
+      // err arm: invariant owed only on ok
+      pv_snap_restore(snap)
+      pv_cons_ge0(pf_add(pv_rv_tag[pv_cc_rform[cc]],
+                         pf_const(0 - 1), 1))
+      pv_call_stage(3, cc)
+      for i in 0..pv_cc_inv_n[cc] {
+        pv_snap_restore(snap)
+        pv_cons_le(pv_rv_tag[pv_cc_rform[cc]], 0)
+        pv_record_cc_goals(cc, 1)
+        pv_push_arm(pv_cc_inv_start[cc] + i)
+        pv_call_stage(3, cc)
+      }
+    } else {
+      for i in 0..pv_cc_inv_n[cc] {
+        pv_snap_restore(snap)
+        pv_record_cc_goals(cc, 1)
+        pv_push_arm(pv_cc_inv_start[cc] + i)
+        pv_call_stage(3, cc)
+      }
+    }
+    pv_snap_restore(snap)
+    pv_snap_pop()
+    ret
+  }
+  // stage 3: mutation frame, overflow obligations, apply
+  callee := pv_cc_callee[cc]
+  base := pv_cc_base[cc]
+  rty := pv_cc_rty[cc]
+  rform := pv_cc_rform[cc]
+  if pv_mutates[callee] != 0 {
+    ids := alloc(i64, 256)
+    nids := 0
+    for i in 0..fnparams[callee] {
+      nids = pv_value_slice_ids(pv_arg_ty[base + i],
+                                pv_arg_kind[base + i],
+                                pv_arg_form[base + i], ids, nids)
+    }
+    pv_havoc_slices(ids, nids)
+  }
+  if rty == TY_I64 { pv_push_ob(rform) }
+  if pv_is_struct_ty(rty) {
+    ti := rty - 1000
+    for j in 0..tnmem[ti] {
+      if mty[tmem0[ti] + j] == TY_I64 {
+        pv_push_ob(pv_svf[pv_sv_f0[rform] + j])
+      }
+    }
+  }
+  if is_result_ty(rty) && inner_ty(rty) == TY_I64 {
+    pv_push_ob(pv_rv_pay[rform])
+  }
+  pv_apply(pv_cc_act[cc], rty, pv_cc_rkind[cc], rform)
+}
+fn pv_apply(act:i64, ty:i64, kind:i64, form:i64) !io {
+  akind := pv_act_kind[act]
+  if akind == 1 {
+    // decl: a/b name, c rest, d cont, e ctx
+    pv_bind_desc(pv_act_a[act], pv_act_b[act], ty, kind, form)
+    pv_paths(pv_act_c[act], pv_act_d[act], pv_act_e[act])
+    ret
+  }
+  if akind == 2 {
+    // assign var: a/b name, c rest, d cont, e ctx, f line
+    i := pv_env_find(pv_act_a[act], pv_act_b[act])
+    if ty != pv_env_ty[i] {
+      die_head(pv_act_f[act])
+      eprint("promise proof: assignment is ")
+      pv_print_ty(ty)
+      eprint(", variable is ")
+      pv_print_ty(pv_env_ty[i])
+      pv_err_tail()
+    }
+    pv_env_kind[i] = kind
+    pv_env_form[i] = form
+    pv_paths(pv_act_c[act], pv_act_d[act], pv_act_e[act])
+    ret
+  }
+  if akind == 3 {
+    // assign field: a/b base, c member, d rest, e cont, f ctx,
+    // g line
+    i := pv_env_find(pv_act_a[act], pv_act_b[act])
+    bty := pv_env_ty[i]
+    m := pv_act_c[act]
+    if ty != mty[m] {
+      die_head(pv_act_g[act])
+      eprint("promise proof: assignment is ")
+      pv_print_ty(ty)
+      eprint(", field is ")
+      pv_print_ty(mty[m])
+      pv_err_tail()
+    }
+    sv := pv_sv_copy(pv_env_form[i])
+    pv_svf[pv_sv_f0[sv] + (m - tmem0[bty - 1000])] = form
+    pv_env_form[i] = sv
+    pv_paths(pv_act_d[act], pv_act_e[act], pv_act_f[act])
+    ret
+  }
+  if akind == 4 {
+    // assign index: a target node, b idx, c old, d sid,
+    // e rest, f cont, g ctx
+    tgt := pv_act_a[act]
+    if ty != TY_I64 {
+      pv_err("element assignment is not i64", nline[tgt])
+    }
+    sid1 := pv_slice_id(nchild[tgt])
+    old := pv_act_c[act]
+    if sid1 != pv_act_d[act] {
+      old = pf_var(pv_alloc_dim())
+      pv_range_cons(old)
+      pv_each_cons(sid1, old)
+    }
+    pv_mut_rest = pv_act_e[act]
+    pv_mut_cont = pv_act_f[act]
+    pv_mut_ctx = pv_act_g[act]
+    pv_mutate(sid1, pv_act_b[act], old, form)
+    ret
+  }
+  if akind == 5 {
+    // ret: a ctx, b line
+    if ty != fret[pv_fn] {
+      die_head(pv_act_b[act])
+      eprint("promise proof: ret is ")
+      pv_print_ty(ty)
+      eprint(", fn returns ")
+      pv_print_ty(fret[pv_fn])
+      pv_err_tail()
+    }
+    pv_ret_ty = ty
+    pv_ret_kind = kind
+    pv_ret_form = form
+    pv_ret_sv = form
+    pv_ret_id = form
+    if pv_is_struct_ty(ty) {
+      ti := ty - 1000
+      for j in 0..tnmem[ti] {
+        if mty[tmem0[ti] + j] == TY_I64 {
+          pv_push_ob(pv_svf[pv_sv_f0[form] + j])
+        }
+      }
+    }
+    pv_leaf()
+    ret
+  }
+  if akind == 6 {
+    // call arg: a call node, b callee, c arg index, d arg base
+    e := pv_act_a[act]
+    callee := pv_act_b[act]
+    ai := pv_act_c[act]
+    base := pv_act_d[act]
+    ptyv := pty[fparam0[callee] + ai]
+    if ty != ptyv {
+      die_head(nline[e])
+      eprint("promise proof: argument ")
+      eprint(ai + 1)
+      eprint(" to ")
+      eprint(sub(src, fname_off[callee],
+                 fname_off[callee] + fname_len[callee]))
+      eprint(" is ")
+      pv_print_ty(ty)
+      eprint(", expected ")
+      pv_print_ty(ptyv)
+      pv_err_tail()
+    }
+    pv_arg_ty[base + ai] = ty
+    pv_arg_kind[base + ai] = kind
+    pv_arg_form[base + ai] = form
+    if ai + 1 >= fnparams[callee] {
+      pv_call_finish(e, callee, base, pv_act_next[act],
+                     pv_act_e[act])
+    } else {
+      frame := pv_act_new(6, pv_act_next[act])
+      pv_act_a[frame] = e
+      pv_act_b[frame] = callee
+      pv_act_c[frame] = ai + 1
+      pv_act_d[frame] = base
+      pv_act_e[frame] = pv_act_e[act]
+      pv_rhs(arg_at(e, ai + 1), pty[fparam0[callee] + ai + 1],
+             frame, pv_act_e[act])
+      pv_act_top -= 1
+    }
+    ret
+  }
+  if akind == 7 {
+    // match: a node, b expected, c ctx (in e)
+    e := pv_act_a[act]
+    if !is_result_ty(ty) {
+      pv_err("match in a proved fn needs a !T value (phase 3)",
+             nline[e])
+    }
+    rv := form
+    inner := inner_ty(ty)
+    snap := pv_snap_push()
+    arm := nnext[nchild[e]]
+    for arm >= 0 {
+      pv_snap_restore(snap)
+      if nc[arm] != 0 {
+        pv_err("match block arms in a proved fn are not supported (phase 3)", nline[e])
+      }
+      variant := 0
+      if nnlen[arm] == 0 { variant = 3 }
+      else if src_eq(noff[arm], nnlen[arm], "Ok") { variant = 1 }
+      else if src_eq(noff[arm], nnlen[arm], "Err") { variant = 2 }
+      if variant == 0 {
+        pv_err("match in a proved fn needs Ok/Err arms (phase 3)",
+               nline[e])
+      }
+      bty := 0 - 1
+      bform := 0
+      if variant == 1 {
+        pv_cons_le(pv_rv_tag[rv], 0)
+        bty = inner
+        bform = pv_rv_pay[rv]
+      } else if variant == 2 {
+        pv_cons_ge0(pf_add(pv_rv_tag[rv], pf_const(0 - 1), 1))
+        bty = TY_I64
+        bform = pv_rv_code[rv]
+      }
+      act2 := pv_act_next[act]
+      frame := 0 - 1
+      if nb[arm] > 0 {
+        if pv_env_find(na[arm], nb[arm]) >= 0 {
+          die_head(nline[e])
+          eprint("promise proof: match binding ")
+          eprint(sub(src, na[arm], na[arm] + nb[arm]))
+          eprint(" shadows an existing variable in proved fn (rename it)")
+          pv_err_tail()
+        }
+        pv_bind_desc(na[arm], nb[arm], bty, pv_kind_of(bty),
+                     bform)
+        frame = pv_act_new(9, act2)
+        pv_act_a[frame] = na[arm]
+        pv_act_b[frame] = nb[arm]
+        act2 = frame
+      }
+      pv_rhs(nchild[arm], pv_act_b[act], act2, pv_act_e[act])
+      if frame >= 0 { pv_act_top -= 1 }
+      arm = nnext[arm]
+    }
+    pv_snap_restore(snap)
+    pv_snap_pop()
+    ret
+  }
+  if akind == 8 {
+    // try: b ctx, c line
+    if !is_result_ty(ty) {
+      pv_err("? needs a !T value", pv_act_c[act])
+    }
+    rv := form
+    snap := pv_snap_push()
+    // err arm propagates as ret
+    pv_cons_ge0(pf_add(pv_rv_tag[rv], pf_const(0 - 1), 1))
+    if pv_act_b[act] >= 0 {
+      pv_err("ret inside proved loop is not supported (phase 3)",
+             pv_act_c[act])
+    }
+    if ty != fret[pv_fn] {
+      pv_err("? propagates Err, so the fn must return the same !T type", pv_act_c[act])
+    }
+    erv := pv_rv_new(ty, pf_const(1), pv_rv_pay[rv],
+                     pv_rv_code[rv])
+    pv_ret_ty = ty
+    pv_ret_kind = 4
+    pv_ret_form = erv
+    pv_ret_sv = erv
+    pv_ret_id = erv
+    pv_leaf()
+    pv_snap_restore(snap)
+    // ok arm: payload value
+    pv_cons_le(pv_rv_tag[rv], 0)
+    pv_apply(pv_act_next[act], inner_ty(ty),
+             pv_kind_of(inner_ty(ty)), pv_rv_pay[rv])
+    pv_snap_restore(snap)
+    pv_snap_pop()
+    ret
+  }
+  if akind == 9 {
+    pv_env_remove(pv_act_a[act], pv_act_b[act])
+    pv_apply(pv_act_next[act], ty, kind, form)
+    ret
+  }
 }
 // ---- loop body analysis
 fn pv_name_in(off:i64, n:i64, which:i64) -> bool {
@@ -14739,12 +16010,14 @@ fn pv_name_in(off:i64, n:i64, which:i64) -> bool {
   if which == 1 { cnt = pv_ndecl }
   if which == 2 { cnt = pv_nlv }
   if which == 3 { cnt = pv_nbnd }
+  if which == 4 { cnt = pv_nwhole }
   for i in 0..cnt {
     o := pv_asg_off[i]
     l := pv_asg_len[i]
     if which == 1 { o = pv_decl_off[i]; l = pv_decl_len[i] }
     if which == 2 { o = pv_lv_off[i]; l = pv_lv_len[i] }
     if which == 3 { o = pv_bnd_off[i]; l = pv_bnd_len[i] }
+    if which == 4 { o = pv_whole_off[i]; l = pv_whole_len[i] }
     if name_eq(off, n, o, l) { ret true }
   }
   ret false
@@ -14753,6 +16026,7 @@ fn pv_collect_names(body:i64) !io {
   pv_nasg = 0
   pv_ndecl = 0
   pv_nlv = 0
+  pv_nwhole = 0
   pv_collect_block(body)
   pv_nouter = 0
   for i in 0..pv_nasg {
@@ -14772,10 +16046,48 @@ fn pv_collect_names(body:i64) !io {
     }
   }
 }
+fn pv_asg_add(off:i64, n:i64, whole:bool) {
+  if pv_nasg < 256 {
+    pv_asg_off[pv_nasg] = off
+    pv_asg_len[pv_nasg] = n
+    pv_nasg += 1
+  }
+  if whole && pv_nwhole < 256 {
+    pv_whole_off[pv_nwhole] = off
+    pv_whole_len[pv_nwhole] = n
+    pv_nwhole += 1
+  }
+}
+fn pv_scan_mut_calls(e:i64) {
+  // mutating-call arguments count as assigned (mutation frame)
+  if e < 0 { ret }
+  if ntag[e] == ND_CALL {
+    callee := find_fn(noff[e], nnlen[e])
+    if callee >= 0 && pv_mutates[callee] != 0 {
+      a := nchild[e]
+      for a >= 0 {
+        if ntag[a] == ND_VAR {
+          pv_asg_add(noff[a], nnlen[a], false)
+        } else if ntag[a] == ND_FIELD &&
+                  ntag[nchild[a]] == ND_VAR {
+          base := nchild[a]
+          pv_asg_add(noff[base], nnlen[base], false)
+        }
+        a = nnext[a]
+      }
+    }
+  }
+  c := nchild[e]
+  for c >= 0 {
+    pv_scan_mut_calls(c)
+    c = nnext[c]
+  }
+}
 fn pv_collect_block(blk:i64) !io {
   st := nchild[blk]
   for st >= 0 {
     tag := ntag[st]
+    pv_scan_mut_calls(st)
     if tag == ND_DECL {
       if pv_ndecl < 256 {
         pv_decl_off[pv_ndecl] = noff[st]
@@ -14785,18 +16097,19 @@ fn pv_collect_block(blk:i64) !io {
     } else if tag == ND_ASSIGN {
       tgt := nchild[st]
       if ntag[tgt] == ND_VAR {
-        if pv_nasg < 256 {
-          pv_asg_off[pv_nasg] = noff[tgt]
-          pv_asg_len[pv_nasg] = nnlen[tgt]
-          pv_nasg += 1
-        }
+        pv_asg_add(noff[tgt], nnlen[tgt], true)
       } else if ntag[tgt] == ND_FIELD &&
                 ntag[nchild[tgt]] == ND_VAR {
         base := nchild[tgt]
-        if pv_nasg < 256 {
-          pv_asg_off[pv_nasg] = noff[base]
-          pv_asg_len[pv_nasg] = nnlen[base]
-          pv_nasg += 1
+        pv_asg_add(noff[base], nnlen[base], true)
+      } else if ntag[tgt] == ND_INDEX {
+        base_e := nchild[tgt]
+        if ntag[base_e] == ND_VAR {
+          pv_asg_add(noff[base_e], nnlen[base_e], false)
+        } else if ntag[base_e] == ND_FIELD &&
+                  ntag[nchild[base_e]] == ND_VAR {
+          base := nchild[base_e]
+          pv_asg_add(noff[base], nnlen[base], false)
         }
       }
     } else if tag == ND_IF {
@@ -14827,15 +16140,15 @@ fn pv_no_jump(blk:i64) !io {
   for st >= 0 {
     tag := ntag[st]
     if tag == ND_RET {
-      pv_err("ret inside proved loop is not supported (phase 2)",
+      pv_err("ret inside proved loop is not supported (phase 3)",
              nline[st])
     }
     if tag == ND_BREAK {
-      pv_err("break inside proved loop is not supported (phase 2)",
+      pv_err("break inside proved loop is not supported (phase 3)",
              nline[st])
     }
     if tag == ND_CONT {
-      pv_err("continue inside proved loop is not supported (phase 2)",
+      pv_err("continue inside proved loop is not supported (phase 3)",
              nline[st])
     }
     if tag == ND_IF {
@@ -14852,7 +16165,9 @@ fn pv_no_jump(blk:i64) !io {
   }
 }
 fn pv_havoc_outer() !io {
-  // havoc assigned outer vars in the current env; range cons
+  // havoc assigned/mutated outer vars in the current env;
+  // mutated slices keep len, lose sum/each/element facts
+  pv_elem_gen_cur += 1
   for i in 0..pv_nouter {
     idx := pv_env_find(pv_outer_off[i], pv_outer_len[i])
     if idx < 0 { continue }
@@ -14861,17 +16176,31 @@ fn pv_havoc_outer() !io {
       form := pf_var(pv_alloc_dim())
       pv_env_form[idx] = form
       pv_range_cons(form)
+    } else if pv_env_kind[idx] == 1 {
+      ids := alloc(i64, 1)
+      ids[0] = pv_env_form[idx]
+      pv_havoc_slices(ids, 1)
+    } else if pv_env_kind[idx] == 4 {
+      pv_nfresh = 0
+      pv_fresh_value(ty, false)
+      pv_env_form[idx] = pv_val_form
     } else if pv_env_kind[idx] == 2 {
       sv := pv_sv_copy(pv_env_form[idx])
       ti := ty - 1000
+      ids := alloc(i64, 64)
+      nids := 0
       for j in 0..tnmem[ti] {
         if mty[tmem0[ti] + j] == TY_I64 {
           form := pf_var(pv_alloc_dim())
           pv_svf[pv_sv_f0[sv] + j] = form
           pv_range_cons(form)
+        } else {
+          ids[nids] = pv_svf[pv_sv_f0[sv] + j]
+          nids += 1
         }
       }
       pv_env_form[idx] = sv
+      pv_havoc_slices(ids, nids)
     }
   }
 }
@@ -14900,29 +16229,42 @@ fn pv_leaf() !io {
     leaf_neach := pv_neach
     leaf_ncons := pv_ncons
     leaf_nob := pv_nob
+    leaf_nelem := pv_nelem
+    leaf_elemgen := pv_elem_gen_cur
+    leaf_eachgen := alloc(i64, 256)
+    for i in 0..256 { leaf_eachgen[i] = pv_slice_eachgen[i] }
     pv_snap_restore(pv_orig_snap)
     pv_neach = leaf_neach
     pv_ncons = leaf_ncons
     pv_nob = leaf_nob
+    pv_nelem = leaf_nelem
+    pv_elem_gen_cur = leaf_elemgen
+    for i in 0..256 { pv_slice_eachgen[i] = leaf_eachgen[i] }
     // bind ret by name from the ensures clause text
     pv_ret_off = 0 - 1
     pv_ret_len = 0
     pv_find_ret(fensures[pv_fn])
     if pv_ret_off >= 0 {
-      form := pv_ret_form
-      if pv_ret_kind == 1 { form = pv_ret_id }
-      if pv_ret_kind == 2 { form = pv_ret_sv }
       pv_env_bind(pv_ret_off, pv_ret_len, pv_ret_kind,
-                  pv_ret_ty, form)
+                  pv_ret_ty, pv_ret_form)
     }
     if !pv_prove_clause(fensures[pv_fn]) { pv_proved = false }
     pv_snap_restore(snap)
     pv_snap_pop()
   }
   if pv_struct_inv(fret[pv_fn]) >= 0 {
-    if !pv_prove_struct_inv(fret[pv_fn], pv_ret_sv) {
+    if !pv_prove_struct_inv(fret[pv_fn], pv_ret_form) {
       pv_proved = false
     }
+  }
+  if is_result_ty(fret[pv_fn]) &&
+     pv_struct_inv(inner_ty(fret[pv_fn])) >= 0 {
+    ncons0 := pv_ncons
+    pv_cons_le(pv_rv_tag[pv_ret_form], 0)
+    ok := pv_prove_struct_inv(inner_ty(fret[pv_fn]),
+                              pv_rv_pay[pv_ret_form])
+    pv_ncons = ncons0
+    if !ok { pv_proved = false }
   }
 }
 fn pv_find_ret(e:i64) {
@@ -14973,28 +16315,18 @@ fn pv_paths(first:i64, cont:i64, ctx:i64) !io {
   tag := ntag[s]
   if tag == ND_RET {
     if ctx >= 0 {
-      pv_err("ret inside proved loop is not supported (phase 2)",
+      pv_err("ret inside proved loop is not supported (phase 3)",
              nline[s])
     }
     if nchild[s] < 0 { pv_err("ret with no value", nline[s]) }
-    pv_eval_value(nchild[s])
-    if pv_val_ty != fret[pv_fn] {
-      pv_err("ret type does not match fn return type", nline[s])
-    }
-    pv_ret_ty = pv_val_ty
-    pv_ret_kind = pv_val_kind
-    pv_ret_form = pv_val_form
-    pv_ret_sv = pv_val_sv
-    pv_ret_id = pv_val_id
-    if pv_val_kind == 2 {
-      ti := pv_val_ty - 1000
-      for j in 0..tnmem[ti] {
-        if mty[tmem0[ti] + j] == TY_I64 {
-          pv_push_ob(pv_svf[pv_sv_f0[pv_val_sv] + j])
-        }
-      }
-    }
-    pv_leaf()
+    snap := pv_snap_push()
+    frame := pv_act_new(5, 0 - 1)
+    pv_act_a[frame] = ctx
+    pv_act_b[frame] = nline[s]
+    pv_rhs(nchild[s], fret[pv_fn], frame, ctx)
+    pv_act_top -= 1
+    pv_snap_restore(snap)
+    pv_snap_pop()
     ret
   }
   if tag == ND_DECL {
@@ -15002,21 +16334,25 @@ fn pv_paths(first:i64, cont:i64, ctx:i64) !io {
       die_head(nline[s])
       eprint("promise proof: redeclaration of ")
       eprint(sub(src, noff[s], noff[s] + nnlen[s]))
-      eprint(" in proved fn is not supported (rename the local; phase 2)")
+      eprint(" in proved fn is not supported (rename the local; phase 3)")
       pv_err_tail()
     }
     snap := pv_snap_push()
-    pv_eval_value(nchild[s])
-    pv_bind_value(noff[s], nnlen[s])
-    pv_paths(rest, cont, ctx)
+    frame := pv_act_new(1, 0 - 1)
+    pv_act_a[frame] = noff[s]
+    pv_act_b[frame] = nnlen[s]
+    pv_act_c[frame] = rest
+    pv_act_d[frame] = cont
+    pv_act_e[frame] = ctx
+    pv_rhs(nchild[s], 0 - 1, frame, ctx)
+    pv_act_top -= 1
     pv_snap_restore(snap)
     pv_snap_pop()
     ret
   }
   if tag == ND_ASSIGN {
     snap := pv_snap_push()
-    pv_assign(s, ctx)
-    pv_paths(rest, cont, ctx)
+    pv_assign(s, rest, cont, ctx)
     pv_snap_restore(snap)
     pv_snap_pop()
     ret
@@ -15025,19 +16361,29 @@ fn pv_paths(first:i64, cont:i64, ctx:i64) !io {
     cond := nchild[s]
     then_blk := nnext[cond]
     else_blk := nnext[then_blk]
+    pre_ncons := pv_ncons
     a0 := pv_formula(cond, false, false, true)
     an := pv_dnf_n
+    acon := alloc(i64, 256)
+    nacon := 0
+    for i in pre_ncons..pv_ncons {
+      acon[nacon] = pv_cons[i]
+      nacon += 1
+    }
+    pv_ncons = pre_ncons
+    b0 := pv_formula(cond, true, false, false)
+    bn := pv_dnf_n
+    pv_ncons = pre_ncons
     snap := pv_snap_push()
     for i in 0..an {
       pv_snap_restore(snap)
+      for k in 0..nacon { pv_push_cons(acon[k]) }
       pv_push_arm(a0 + i)
       pv_paths(nchild[then_blk], eff_cont, ctx)
     }
-    pv_snap_restore(snap)
-    b0 := pv_formula(cond, true, false, false)
-    bn := pv_dnf_n
     for i in 0..bn {
       pv_snap_restore(snap)
+      for k in 0..nacon { pv_push_cons(acon[k]) }
       pv_push_arm(b0 + i)
       pv_paths(nchild[else_blk], eff_cont, ctx)
     }
@@ -15051,25 +16397,47 @@ fn pv_paths(first:i64, cont:i64, ctx:i64) !io {
     ret
   }
   if tag == ND_BREAK {
-    pv_err("break inside proved loop is not supported (phase 2)",
+    pv_err("break inside proved loop is not supported (phase 3)",
            nline[s])
   }
   if tag == ND_CONT {
-    pv_err("continue inside proved loop is not supported (phase 2)",
+    pv_err("continue inside proved loop is not supported (phase 3)",
            nline[s])
   }
   die_head(nline[s])
   eprint("promise proof: unsupported statement (")
   eprint(pv_tag_name(tag))
-  eprint("); calls are phase 3")
+  eprint(") in proved fn")
   pv_err_tail()
 }
-fn pv_assign(s:i64, ctx:i64) !io {
+fn pv_assign(s:i64, rest:i64, cont:i64, ctx:i64) !io {
   tgt := nchild[s]
   rhs := nnext[tgt]
   op := na[s]
   if ntag[tgt] == ND_INDEX {
-    pv_err("element mutation xs[i] = ... in proved fn is rejected (it would stale sum(xs); phase 2)", nline[s])
+    sid := pv_slice_id(nchild[tgt])
+    idx := pv_lin(nnext[nchild[tgt]], false, true)
+    old := pv_lin(tgt, false, true)
+    if op == sym('=') {
+      frame := pv_act_new(4, 0 - 1)
+      pv_act_a[frame] = tgt
+      pv_act_b[frame] = idx
+      pv_act_c[frame] = old
+      pv_act_d[frame] = sid
+      pv_act_e[frame] = rest
+      pv_act_f[frame] = cont
+      pv_act_g[frame] = ctx
+      pv_rhs(rhs, TY_I64, frame, ctx)
+      pv_act_top -= 1
+      ret
+    }
+    v := pv_compound(old, op, rhs, s)
+    pv_push_ob(v)
+    pv_mut_rest = rest
+    pv_mut_cont = cont
+    pv_mut_ctx = ctx
+    pv_mutate(sid, idx, old, v)
+    ret
   }
   if ntag[tgt] == ND_VAR {
     idx := pv_env_find(noff[tgt], nnlen[tgt])
@@ -15078,52 +16446,36 @@ fn pv_assign(s:i64, ctx:i64) !io {
                   nline[s])
     }
     ty := pv_env_ty[idx]
-    if pv_env_kind[idx] == 0 {
-      v := pv_lin(rhs, false, true)
-      cur := pv_env_form[idx]
-      if op == TK_PLUSEQ { v = pf_add(cur, v, 1) }
-      else if op == TK_MINUSEQ { v = pf_add(cur, v, 0 - 1) }
-      else if op == TK_MULEQ {
-        if pf_isconst(v) { v = pf_scale(cur, pf[v * 33 + 32]) }
-        else if pf_isconst(cur) {
-          v = pf_scale(v, pf[cur * 33 + 32])
-        } else {
-          pv_err("nonlinear term rejected", nline[s])
-        }
-      } else if op != sym('=') {
-        pv_unsupported_assign(op, s)
-      }
+    if op != sym('=') {
+      if ty != TY_I64 { pv_unsupported_assign(op, s) }
+      v := pv_compound(pv_env_form[idx], op, rhs, s)
       pv_push_ob(v)
       pv_env_form[idx] = v
+      pv_paths(rest, cont, ctx)
       ret
     }
-    if op != sym('=') { pv_unsupported_assign(op, s) }
-    if pv_env_kind[idx] == 1 {
-      pv_env_form[idx] = pv_slice_id(rhs)
-      ret
-    }
-    if pv_env_kind[idx] == 2 {
-      sv := pv_eval_struct(rhs)
-      if pv_val_ty != ty {
-        pv_err("assignment type does not match variable type",
-               nline[s])
-      }
-      if ctx >= 0 {
-        ti := ty - 1000
-        for j in 0..tnmem[ti] {
-          if mty[tmem0[ti] + j] == 100 + TY_I64 {
-            die_head(nline[s])
-            eprint("promise proof: assignment to struct ")
-            eprint(sub(src, noff[tgt], noff[tgt] + nnlen[tgt]))
-            eprint(" with slice fields inside proved loop is not supported (phase 2)")
-            pv_err_tail()
-          }
+    if ctx >= 0 && pv_is_struct_ty(ty) {
+      ti := ty - 1000
+      for j in 0..tnmem[ti] {
+        if mty[tmem0[ti] + j] == 100 + TY_I64 {
+          die_head(nline[s])
+          eprint("promise proof: assignment to struct ")
+          eprint(sub(src, noff[tgt], noff[tgt] + nnlen[tgt]))
+          eprint(" with slice fields inside proved loop is not supported (phase 3)")
+          pv_err_tail()
         }
       }
-      pv_env_form[idx] = sv
-      ret
     }
-    pv_err("assignment to a non-i64 variable in proved fn is not supported", nline[s])
+    frame := pv_act_new(2, 0 - 1)
+    pv_act_a[frame] = noff[tgt]
+    pv_act_b[frame] = nnlen[tgt]
+    pv_act_c[frame] = rest
+    pv_act_d[frame] = cont
+    pv_act_e[frame] = ctx
+    pv_act_f[frame] = nline[s]
+    pv_rhs(rhs, ty, frame, ctx)
+    pv_act_top -= 1
+    ret
   }
   if ntag[tgt] == ND_FIELD && ntag[nchild[tgt]] == ND_VAR {
     base := nchild[tgt]
@@ -15134,38 +16486,44 @@ fn pv_assign(s:i64, ctx:i64) !io {
     }
     ty := pv_env_ty[idx]
     m := find_member(ty - 1000, noff[tgt], nnlen[tgt])
-    if m < 0 { pv_err("struct has no such field", nline[s]) }
-    sv := pv_sv_copy(pv_env_form[idx])
-    slot := pv_sv_f0[sv] + (m - tmem0[ty - 1000])
-    if mty[m] == TY_I64 {
-      v := pv_lin(rhs, false, true)
-      cur := pv_svf[slot]
-      if op == TK_PLUSEQ { v = pf_add(cur, v, 1) }
-      else if op == TK_MINUSEQ { v = pf_add(cur, v, 0 - 1) }
-      else if op == TK_MULEQ {
-        if pf_isconst(v) { v = pf_scale(cur, pf[v * 33 + 32]) }
-        else if pf_isconst(cur) {
-          v = pf_scale(v, pf[cur * 33 + 32])
-        } else {
-          pv_err("nonlinear term rejected", nline[s])
-        }
-      } else if op != sym('=') {
-        pv_unsupported_assign(op, s)
-      }
-      pv_push_ob(v)
-      pv_svf[slot] = v
-    } else {
-      if op != sym('=') { pv_unsupported_assign(op, s) }
-      if ctx >= 0 {
-        die_head(nline[s])
-        eprint("promise proof: assignment to slice field ")
-        eprint(sub(src, noff[tgt], noff[tgt] + nnlen[tgt]))
-        eprint(" inside proved loop is not supported (phase 2)")
-        pv_err_tail()
-      }
-      pv_svf[slot] = pv_slice_id(rhs)
+    if m < 0 {
+      die_head(nline[s])
+      eprint("promise proof: ")
+      pv_print_ty(ty)
+      eprint(" has no field ")
+      eprint(sub(src, noff[tgt], noff[tgt] + nnlen[tgt]))
+      pv_err_tail()
     }
-    pv_env_form[idx] = sv
+    fty := mty[m]
+    if op != sym('=') {
+      if fty != TY_I64 { pv_unsupported_assign(op, s) }
+      cur := pv_svf[pv_sv_f0[pv_env_form[idx]] +
+                    (m - tmem0[ty - 1000])]
+      v := pv_compound(cur, op, rhs, s)
+      pv_push_ob(v)
+      sv := pv_sv_copy(pv_env_form[idx])
+      pv_svf[pv_sv_f0[sv] + (m - tmem0[ty - 1000])] = v
+      pv_env_form[idx] = sv
+      pv_paths(rest, cont, ctx)
+      ret
+    }
+    if fty == 100 + TY_I64 && ctx >= 0 {
+      die_head(nline[s])
+      eprint("promise proof: assignment to slice field ")
+      eprint(sub(src, noff[tgt], noff[tgt] + nnlen[tgt]))
+      eprint(" inside proved loop is not supported (phase 3)")
+      pv_err_tail()
+    }
+    frame := pv_act_new(3, 0 - 1)
+    pv_act_a[frame] = noff[base]
+    pv_act_b[frame] = nnlen[base]
+    pv_act_c[frame] = m
+    pv_act_d[frame] = rest
+    pv_act_e[frame] = cont
+    pv_act_f[frame] = ctx
+    pv_act_g[frame] = nline[s]
+    pv_rhs(rhs, fty, frame, ctx)
+    pv_act_top -= 1
     ret
   }
   pv_err("assignment to a non-variable", nline[s])
@@ -15196,13 +16554,16 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
   pv_no_jump(body)
   pv_collect_names(body)
   for i in 0..pv_nouter {
+    if !pv_name_in(pv_outer_off[i], pv_outer_len[i], 4) {
+      continue
+    }
     idx := pv_env_find(pv_outer_off[i], pv_outer_len[i])
     if idx >= 0 && pv_env_kind[idx] == 1 {
       die_head(nline[s])
       eprint("promise proof: assignment to slice variable ")
       eprint(sub(src, pv_outer_off[i],
                  pv_outer_off[i] + pv_outer_len[i]))
-      eprint(" inside proved loop is not supported (phase 2)")
+      eprint(" inside proved loop is not supported (phase 3)")
       pv_err_tail()
     }
   }
@@ -15243,8 +16604,15 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
       }
     }
     ob_start := pv_nob
+    pre_ncons := pv_ncons
     lo := pv_lin(lo_e, false, true)
     hi := pv_lin(hi_e, false, true)
+    bound_acons := alloc(i64, 256)
+    nbound_acons := 0
+    for i in pre_ncons..pv_ncons {
+      bound_acons[nbound_acons] = pv_cons[i]
+      nbound_acons += 1
+    }
     pv_push_ob(lo)
     pv_push_ob(hi)
     bound_obs := alloc(i64, 256)
@@ -15259,6 +16627,7 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     if !pv_prove_clause(inv) { pv_fail(1) }
     pv_snap_restore(snap0)
     // preservation
+    for k in 0..nbound_acons { pv_push_cons(bound_acons[k]) }
     pv_collect_names(body)
     pv_havoc_outer()
     iform := pf_var(pv_alloc_dim())
@@ -15284,6 +16653,7 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     pv_snap_pop()
     // exit case A: not ran
     pv_snap_restore(snap0)
+    for k in 0..nbound_acons { pv_push_cons(bound_acons[k]) }
     pv_env_bind(noff[s], nnlen[s], 0, TY_I64, lo)
     pv_cons_ge0(pf_add(lo, hi, 0 - 1))
     pv_assume_arms(inv)
@@ -15301,6 +16671,7 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     pv_snap_pop()
     // exit case B: ran, i = hi, assigned havoced
     pv_snap_restore(snap0)
+    for k in 0..nbound_acons { pv_push_cons(bound_acons[k]) }
     pv_collect_names(body)
     pv_havoc_outer()
     pv_env_bind(noff[s], nnlen[s], 0, TY_I64, hi)
@@ -15359,6 +16730,17 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     }
     sumf := pv_sum_form(sid)
     lenf := pv_len_form(sid)
+    cap_dir := alloc(i64, 1024)
+    cap_form := alloc(i64, 1024)
+    ncap := 0
+    for i in 0..pv_neach {
+      if pv_each_id[i] == sid &&
+         pv_each_gen[i] == pv_slice_eachgen[sid] {
+        cap_dir[ncap] = pv_each_dir[i]
+        cap_form[ncap] = pv_each_form[i]
+        ncap += 1
+      }
+    }
     // initiation seen=0 count=0
     pv_ghost_seen = pf_const(0)
     pv_ghost_count = pf_const(0)
@@ -15377,10 +16759,9 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     pv_range_cons(xform)
     pv_cons_ge0(countf)
     pv_cons_gt0(pf_add(lenf, countf, 0 - 1))
-    for i in 0..pv_neach {
-      if pv_each_id[i] != sid { continue }
-      rhs := pv_each_form[i]
-      if pv_each_dir[i] > 0 {
+    for i in 0..ncap {
+      rhs := cap_form[i]
+      if cap_dir[i] > 0 {
         pv_cons_ge0(pf_add(xform, rhs, 0 - 1))
       } else {
         pv_cons_ge0(pf_add(rhs, xform, 0 - 1))
@@ -15388,13 +16769,13 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
       if pf_isconst(rhs) {
         c := pf[rhs * 33 + 32]
         ax := pf_add(seenf, pf_scale(countf, c), 0 - 1)
-        if pv_each_dir[i] > 0 { pv_cons_ge0(ax) }
+        if cap_dir[i] > 0 { pv_cons_ge0(ax) }
         else { pv_cons_ge0(pf_scale(ax, 0 - 1)) }
         rem := pf_add(pf_add(lenf, countf, 0 - 1),
                       pf_const(1), 0 - 1)
         ax2 := pf_add(pf_add(sumf, seenf, 0 - 1), xform, 0 - 1)
         ax2 = pf_add(ax2, pf_scale(rem, c), 0 - 1)
-        if pv_each_dir[i] > 0 { pv_cons_ge0(ax2) }
+        if cap_dir[i] > 0 { pv_cons_ge0(ax2) }
         else { pv_cons_ge0(pf_scale(ax2, 0 - 1)) }
       }
     }
@@ -15448,8 +16829,16 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     pv_collect_names(body)
     pv_havoc_outer()
     ob_start := pv_nob
+    pre_ncons := pv_ncons
     cond_a0 := pv_formula(cond, false, false, true)
     cond_an := pv_dnf_n
+    cond_acons := alloc(i64, 256)
+    ncond_acons := 0
+    for i in pre_ncons..pv_ncons {
+      cond_acons[ncond_acons] = pv_cons[i]
+      ncond_acons += 1
+    }
+    pv_ncons = pre_ncons
     cond_obs_n := pv_nob - ob_start
     cond_obs := alloc(i64, 256)
     for i in 0..cond_obs_n {
@@ -15471,6 +16860,7 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
       pv_nob = ob_start
       for j in 0..cond_an {
         snap_c := pv_snap_push()
+        for k in 0..ncond_acons { pv_push_cons(cond_acons[k]) }
         pv_push_arm(cond_a0 + j)
         pv_lctx_ob0[lctx] = pv_nob
         pv_paths(nchild[body], 0 - 1, lctx)
@@ -15485,8 +16875,16 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
     pv_snap_restore(snap0)
     pv_collect_names(body)
     pv_havoc_outer()
+    pre_ncons = pv_ncons
     neg_a0 := pv_formula(cond, true, false, false)
     neg_an := pv_dnf_n
+    neg_acons := alloc(i64, 256)
+    nneg_acons := 0
+    for i in pre_ncons..pv_ncons {
+      neg_acons[nneg_acons] = pv_cons[i]
+      nneg_acons += 1
+    }
+    pv_ncons = pre_ncons
     pv_assume_arms(inv)
     arm_start = pv_arm_start
     arm_n = pv_arm_n
@@ -15496,6 +16894,7 @@ fn pv_exec_loop(s:i64, rest:i64, cont:i64, ctx:i64) !io {
       for j in 0..neg_an {
         pv_snap_restore(snap_e)
         pv_push_arm(arm_start + i)
+        for k in 0..nneg_acons { pv_push_cons(neg_acons[k]) }
         pv_push_arm(neg_a0 + j)
         pv_paths(rest, cont, ctx)
       }
@@ -15649,7 +17048,11 @@ fn pv_cex_bad(e:i64) -> bool {
   tag := ntag[e]
   if tag == ND_CALL || tag == ND_FIELD || tag == ND_STRUCTLIT ||
      tag == ND_FORRANGE || tag == ND_FORSLICE ||
-     tag == ND_FORCOND || tag == ND_INDEX {
+     tag == ND_FORCOND || tag == ND_INDEX || tag == ND_MATCH ||
+     tag == ND_TRY {
+    ret true
+  }
+  if tag == ND_BIN && (na[e] == sym('/') || na[e] == sym('%')) {
     ret true
   }
   c := nchild[e]
@@ -15702,11 +17105,11 @@ fn pv_validate_fn(f:i64) !io {
   if fio[f] != 0 { pv_err("!io fns cannot carry promises yet", fline[f]) }
   if fbody[f] < 0 { pv_err("extern fns cannot carry promises", fline[f]) }
   if !pv_clause_ty(fret[f]) {
-    pv_err("params and return must be i64, []i64 or a struct of i64/[]i64 fields", fline[f])
+    pv_err("params and return must be i64, []i64, a struct of i64/[]i64 fields, or !T of those", fline[f])
   }
   for i in 0..fnparams[f] {
     if !pv_clause_ty(pty[fparam0[f] + i]) {
-      pv_err("params and return must be i64, []i64 or a struct of i64/[]i64 fields", fline[f])
+      pv_err("params and return must be i64, []i64, a struct of i64/[]i64 fields, or !T of those", fline[f])
     }
   }
   if fensures[f] < 0 {
@@ -15718,38 +17121,14 @@ fn pv_validate_fn(f:i64) !io {
     pv_formula_list(false)
   }
   // ensures: ret bound at entry-value params
-  if fret[f] == TY_I64 {
-    pv_ret_off = 0 - 1
-    pv_ret_len = 0
-    pv_find_ret(fensures[f])
-    if pv_ret_off >= 0 {
-      pv_env_bind(pv_ret_off, pv_ret_len, 0, TY_I64,
-                  pf_var(pv_alloc_dim()))
-    }
-  } else if fret[f] == 100 + TY_I64 {
-    pv_ret_off = 0 - 1
-    pv_ret_len = 0
-    pv_find_ret(fensures[f])
-    if pv_ret_off >= 0 {
-      pv_env_bind(pv_ret_off, pv_ret_len, 1, fret[f],
-                  pv_new_slice(false))
-    }
-  } else {
-    sv := pv_sv_new(fret[f])
-    ti := fret[f] - 1000
-    for j in 0..tnmem[ti] {
-      if mty[tmem0[ti] + j] == TY_I64 {
-        pv_svf[pv_sv_f0[sv] + j] = pf_var(pv_alloc_dim())
-      } else {
-        pv_svf[pv_sv_f0[sv] + j] = pv_new_slice(false)
-      }
-    }
-    pv_ret_off = 0 - 1
-    pv_ret_len = 0
-    pv_find_ret(fensures[f])
-    if pv_ret_off >= 0 {
-      pv_env_bind(pv_ret_off, pv_ret_len, 2, fret[f], sv)
-    }
+  pv_nfresh = 0
+  pv_fresh_value(fret[f], false)
+  pv_ret_off = 0 - 1
+  pv_ret_len = 0
+  pv_find_ret(fensures[f])
+  if pv_ret_off >= 0 {
+    pv_env_bind(pv_ret_off, pv_ret_len, pv_val_kind, fret[f],
+                pv_val_form)
   }
   pv_split_each(fensures[f])
   pv_formula_list(false)
@@ -15793,6 +17172,31 @@ fn pv_prove_branches(f:i64, stage:i64) !io {
   // empty-slice arms per base slice, then the body
   if stage < fnparams[f] {
     ty := pty[fparam0[f] + stage]
+    if is_result_ty(ty) && pv_struct_inv(inner_ty(ty)) >= 0 {
+      idx := pv_env_find(pname_off[fparam0[f] + stage],
+                         pname_len[fparam0[f] + stage])
+      rv := pv_env_form[idx]
+      snap := pv_snap_push()
+      // err arm: invariant assumed only on ok
+      pv_cons_ge0(pf_add(pv_rv_tag[rv], pf_const(0 - 1), 1))
+      pv_prove_branches(f, stage + 1)
+      pv_snap_restore(snap)
+      pv_cons_le(pv_rv_tag[rv], 0)
+      pv_assume_struct_arms(inner_ty(ty), pv_rv_pay[rv])
+      arm_start := pv_arm_start
+      arm_n := pv_arm_n
+      pv_record_goals()
+      snap2 := pv_snap_push()
+      for i in 0..arm_n {
+        pv_snap_restore(snap2)
+        pv_push_arm(arm_start + i)
+        pv_prove_branches(f, stage + 1)
+      }
+      pv_snap_restore(snap)
+      pv_snap_pop()
+      pv_snap_pop()
+      ret
+    }
     if pv_struct_inv(ty) >= 0 {
       idx := pv_env_find(pname_off[fparam0[f] + stage],
                          pname_len[fparam0[f] + stage])
@@ -15853,7 +17257,38 @@ fn pv_prove_branches(f:i64, stage:i64) !io {
   }
   pv_paths(nchild[fbody[f]], 0 - 1, 0 - 1)
 }
+fn pv_scan_mutating(e:i64) -> bool {
+  if e < 0 { ret false }
+  if ntag[e] == ND_ASSIGN && ntag[nchild[e]] == ND_INDEX {
+    ret true
+  }
+  if ntag[e] == ND_CALL {
+    callee := find_fn(noff[e], nnlen[e])
+    if callee >= 0 && pv_mutates[callee] != 0 { ret true }
+  }
+  c := nchild[e]
+  for c >= 0 {
+    if pv_scan_mutating(c) { ret true }
+    c = nnext[c]
+  }
+  ret false
+}
+fn pv_compute_mutates() {
+  for f in 0..nfns { pv_mutates[f] = 0 }
+  changed := true
+  for changed {
+    changed = false
+    for f in 0..nfns {
+      if fbody[f] >= 0 && pv_mutates[f] == 0 &&
+         pv_scan_mutating(fbody[f]) {
+        pv_mutates[f] = 1
+        changed = true
+      }
+    }
+  }
+}
 fn prove_promises() !io {
+  pv_compute_mutates()
   validate_promises()
   for f in 0..nfns {
     has_clauses := fpromise[f] >= 0 || fensures[f] >= 0
@@ -15903,6 +17338,17 @@ fn prove_promises() !io {
         eprint(": overflow in loop body not proved\n")
       } else if reason == 4 {
         eprint(": overflow in loop condition not proved\n")
+      } else if reason == 5 {
+        eprint(": index bounds not proved\n")
+      } else if reason == 6 {
+        eprint(": division by zero not proved impossible\n")
+      } else if reason == 7 {
+        eprint(": division overflow not proved impossible\n")
+      } else if reason == 8 {
+        eprint(": promise of ")
+        eprint(sub(src, pv_reason_name_off,
+                   pv_reason_name_off + pv_reason_name_len))
+        eprint(" not proved at call site\n")
       } else if pv_cex_found {
         eprint(": counterexample ")
         for i in 0..fnparams[f] {
@@ -15916,7 +17362,7 @@ fn prove_promises() !io {
         eprint(pv_cex_ret)
         eprint("\n")
       } else {
-        eprint(" (no small counterexample; the promise may still be true, but phase 2 cannot prove it)\n")
+        eprint(" (no small counterexample; the promise may still be true, but phase 3 cannot prove it)\n")
       }
       exit(1)
     }
@@ -16313,7 +17759,7 @@ fn main() !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if lit_eq(a, "--version") { print("tokc 0.6.0\n"); exit(0) }
+    if lit_eq(a, "--version") { print("tokc 0.7.0\n"); exit(0) }
     else if lit_eq(a, "--help") || lit_eq(a, "-h") {
       usage_text(false)
       exit(0)

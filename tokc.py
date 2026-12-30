@@ -51,7 +51,7 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.6.0"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.7.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
@@ -8675,7 +8675,7 @@ def _needs_float_prelude(src):
     return False
 
 # ---------------------------------------------------------------- prove
-# Promises (docs/PROOF.md), phase 2: promise/ensures clauses on a
+# Promises (docs/PROOF.md), phase 3: promise/ensures clauses on a
 # pure fn signature, struct invariants, loop invariants, and the
 # promise-only sum(xs)/each(xs) builtins, proved at compile time
 # with --prove. Linear arithmetic only; exact rational
@@ -8729,19 +8729,23 @@ def _fm_unsat(cons):
                 new.append((comb, s1 or s2))
         cons = new
         if len(cons) > 4000:
-            raise Err("promise proof too big (phase 2 limit)")
+            raise Err("promise proof too big (phase 3 limit)")
 
 def _prove_err(fn, msg, line=None):
     raise Err(f"promise proof: {msg} in fn {fn[2]} "
-              f"(phase 2 proves pure fns over i64/[]i64/struct "
-              f"fields, linear arithmetic; docs/PROOF.md)",
+              f"(phase 3 proves pure fns over i64/[]i64/struct "
+              f"fields/!T, linear arithmetic; docs/PROOF.md)",
               line if line is not None else fn[1])
 
 class _PCtx:
     """One fn being validated/proved: types, slice identities
     (sum/len atoms per identity), havoc counter, verdict."""
-    def __init__(s, fn, types, user_fns):
+    def __init__(s, fn, types, user_fns, fns=None, mutates=None):
         s.fn = fn; s.types = types; s.user_fns = user_fns
+        s.fns = fns or {}
+        s.mutates = mutates or set()
+        s.pcons = []      # path cons at current eval site
+        s.acons = []      # facts accumulated by div/read eval
         s.slice_atoms = []      # id -> (sum_key, len_key)
         s.base_slices = []
         s.havoc_n = 0
@@ -8768,18 +8772,31 @@ class _PCtx:
         return ty in s.types and s.types[ty]["kind"] == "struct"
     def clause_ty(s, ty):
         if ty in ("i64", "[]i64"): return True
+        if ty.startswith("!") and not ty.startswith("!io"):
+            return s.clause_ty(ty[1:])
         return s.is_struct(ty) and all(
             mt in ("i64", "[]i64") for _, mt in s.members(ty))
+    def goal(s, cons, neg_arms, reason):
+        """Prove a side goal (nonzero/bounds) or record failure."""
+        if not all(_fm_unsat(cons + arm) for arm in neg_arms):
+            s.fail(reason)
+    def proves_ge(s, cons, form, k):
+        # cons |- form >= k ?
+        return _fm_unsat(cons + [(_ladd(_lin(k - 1), form,
+                                         -1), False)])
 
 def _pstate():
     return {"scalars": {}, "structs": {}, "slices": {},
-            "types": {}, "each": {}}
+            "types": {}, "each": {}, "results": {},
+            "elems": {}}
 def _pcopy(st):
     return {"scalars": dict(st["scalars"]),
             "structs": {k: (ty, dict(f))
                         for k, (ty, f) in st["structs"].items()},
             "slices": dict(st["slices"]),
             "types": dict(st["types"]),
+            "results": dict(st["results"]),
+            "elems": dict(st["elems"]),
             "each": {k: list(v) for k, v in st["each"].items()}}
 def _range_cons(form):
     return [(_ladd(form, _lin(-_I64LO)), False),
@@ -8788,6 +8805,9 @@ def _range_cons(form):
 def _slice_id(ctx, e, st):
     if e[0] == "var":
         if e[2] in st["slices"]: return st["slices"][e[2]]
+        if e[2] in st["results"] and \
+           st["results"][e[2]][0] == "[]i64":
+            return st["results"][e[2]][2]
         if e[2] in st["types"]:
             ctx.err(f"variable {e[2]} is {st['types'][e[2]]}, "
                     f"not []i64", e[1])
@@ -8796,6 +8816,14 @@ def _slice_id(ctx, e, st):
         base = e[2][2]
         if base in st["structs"]:
             ty, fields = st["structs"][base]
+            if e[3] not in fields:
+                ctx.err(f"{ty} has no field {e[3]}", e[1])
+            if dict(ctx.members(ty))[e[3]] != "[]i64":
+                ctx.err(f"field {e[3]} is not []i64", e[1])
+            return fields[e[3]]
+        if base in st["results"] and \
+           ctx.is_struct(st["results"][base][0]):
+            ty, fields = st["results"][base][2]
             if e[3] not in fields:
                 ctx.err(f"{ty} has no field {e[3]}", e[1])
             if dict(ctx.members(ty))[e[3]] != "[]i64":
@@ -8817,6 +8845,9 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
     if tag == "var":
         if ghosts and e[2] in ghosts: return ghosts[e[2]]
         if e[2] in st["scalars"]: return st["scalars"][e[2]]
+        if e[2] in st["results"] and \
+           st["results"][e[2]][0] == "i64":
+            return st["results"][e[2]][2]
         if e[2] in st["types"]:
             ctx.err(f"variable {e[2]} is {st['types'][e[2]]}, "
                     f"not i64", e[1])
@@ -8825,6 +8856,14 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
         base = e[2][2]
         if base in st["structs"]:
             ty, fields = st["structs"][base]
+            if e[3] not in fields:
+                ctx.err(f"{ty} has no field {e[3]}", e[1])
+            if dict(ctx.members(ty))[e[3]] != "i64":
+                ctx.err(f"field {e[3]} is not i64", e[1])
+            return fields[e[3]]
+        if base in st["results"] and \
+           ctx.is_struct(st["results"][base][0]):
+            ty, fields = st["results"][base][2]
             if e[3] not in fields:
                 ctx.err(f"{ty} has no field {e[3]}", e[1])
             if dict(ctx.members(ty))[e[3]] != "i64":
@@ -8840,22 +8879,122 @@ def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
                     "conjunct comparison, e.g. each(xs) >= 0", e[1])
         if e[2] == "sum" and not clause:
             if e[2] in ctx.user_fns:
-                ctx.err("unsupported expression (call); calls "
-                        "between proved fns are phase 3", e[1])
+                ctx.err("unsupported expression (call); a proved-fn "
+                        "call must be the whole right-hand side of "
+                        "a declaration, assignment or ret", e[1])
             ctx.err("sum is promise-only (docs/PROOF.md): it has "
                     "no runtime value", e[1])
         if len(e[3]) != 1:
             ctx.err(f"{e[2]}(xs) takes one slice", e[1])
         i = _slice_id(ctx, e[3][0], st)
         return ctx.sum_form(i) if e[2] == "sum" else ctx.len_form(i)
+    if tag == "call" and e[2] == "err" and clause:
+        if len(e[3]) != 1 or e[3][0][0] != "var" or \
+           e[3][0][2] not in st["results"]:
+            ctx.err("err(x) in a clause needs a !T variable",
+                    e[1])
+        return st["results"][e[3][0][2]][3]
+    if tag == "call" and e[2] == "ok":
+        ctx.err("ok(x) in a clause is a boolean predicate over "
+                "a !T variable, not an i64 value", e[1])
     if tag == "call":
-        ctx.err("unsupported expression (call); calls between "
-                "proved fns are phase 3", e[1])
+        ctx.err("unsupported expression (call); a proved-fn call "
+                "must be the whole right-hand side of a "
+                "declaration, assignment or ret", e[1])
+    if tag == "index":
+        if clause:
+            ctx.err("element read in a clause is not supported "
+                    "(use sum/each)", e[1])
+        sid = _slice_id(ctx, e[2], st)
+        idx = _lin_ev(ctx, e[3], st, clause, obs, ghosts)
+        if obs is not None: obs.append(idx)
+        cons = ctx.pcons + ctx.acons
+        lenf = ctx.len_form(sid)
+        ctx.goal(cons,
+                 [[(_lmul(idx, _Frac(-1)), True)],
+                  [(_ladd(idx, lenf, -1), False)]],
+                 "index bounds not proved")
+        key = (sid, frozenset(idx.items()))
+        if key in st["elems"]:
+            v = st["elems"][key]
+            ctx.acons += _range_cons(v)
+            for d, rhs in st["each"].get(sid, []):
+                ctx.acons.append(
+                    (_ladd(v, rhs, -1) if d > 0
+                     else _ladd(rhs, v, -1), False))
+            return v
+        v = ctx.havoc()
+        st["elems"][key] = v
+        ctx.acons += _range_cons(v)
+        for d, rhs in st["each"].get(sid, []):
+            ctx.acons.append(
+                (_ladd(v, rhs, -1) if d > 0
+                 else _ladd(rhs, v, -1), False))
+        return v
     if tag == "un" and e[2] == "-":
         r = _lmul(_lin_ev(ctx, e[3], st, clause, obs, ghosts),
                   _Frac(-1))
         if obs is not None: obs.append(r)
         return r
+    if tag == "bin" and e[2] in ("/", "%"):
+        if clause:
+            ctx.err("division in a clause is not supported "
+                    "(phase 3 proves division in the body)", e[1])
+        a = _lin_ev(ctx, e[3], st, clause, obs, ghosts)
+        b = _lin_ev(ctx, e[4], st, clause, obs, ghosts)
+        cons = ctx.pcons + ctx.acons
+        # b != 0, and not (a == i64lo && b == -1): both trap
+        ctx.goal(cons, [[(_ladd(b, _lin(0)), False),
+                         (_lmul(b, _Frac(-1)), False)]],
+                 "division by zero not proved impossible")
+        ctx.goal(cons,
+                 [[(_ladd(a, _lin(-_I64LO - 1)), False),
+                   (_ladd(_lin(_I64LO + 1), a, -1), False),
+                   (_ladd(b, _lin(2)), False),
+                   (_lmul(_ladd(b, _lin(0)), _Frac(-1)), False)]],
+                 "division overflow not proved impossible")
+        q, r = ctx.havoc(), ctx.havoc()
+        ctx.acons += _range_cons(q) + _range_cons(r)
+        if _isconst(b):
+            c = b.get(None, _Frac(0))
+            if c != 0:
+                # a == c*q + r, |r| < |c| (exact once the sign
+                # of a is known, below)
+                eq = _ladd(a, _lmul(q, c), -1)
+                eq = _ladd(eq, r, -1)
+                ctx.acons += [(eq, False),
+                              (_lmul(eq, _Frac(-1)), False),
+                              (_ladd(_lin(abs(c) - 1), r, -1),
+                               False),
+                              (_ladd(r, _lin(abs(c) - 1)), False)]
+        # sign facts that are linear once signs are proved
+        bpos = ctx.proves_ge(cons, b, 1)
+        bneg = ctx.proves_ge(cons, _lmul(b, _Frac(-1)), 1)
+        apos = ctx.proves_ge(cons, a, 0)
+        aneg = ctx.proves_ge(cons, _lmul(a, _Frac(-1)), 0)
+        if apos:
+            ctx.acons.append((r, False))
+            if bpos:
+                ctx.acons += [(q, False),
+                              (_ladd(a, q, -1), False),
+                              (_ladd(b, r, -1), True),
+                              (_ladd(a, r, -1), False)]
+            if bneg:
+                ctx.acons += [(_lmul(q, _Frac(-1)), False),
+                              (_ladd(_lmul(b, _Frac(-1)), r, -1),
+                               True)]
+        if aneg:
+            ctx.acons.append((_lmul(r, _Frac(-1)), False))
+            if bpos:
+                ctx.acons += [(_lmul(q, _Frac(-1)), False),
+                              (_ladd(r, b), True),
+                              (_ladd(q, a, -1), False)]
+            if bneg:
+                ctx.acons += [(q, False),
+                              (_ladd(r, b), True)]
+        if obs is not None:
+            obs.append(q); obs.append(r)
+        return q if e[2] == "/" else r
     if tag == "bin" and e[2] in ("+", "-", "*"):
         a = _lin_ev(ctx, e[3], st, clause, obs, ghosts)
         b = _lin_ev(ctx, e[4], st, clause, obs, ghosts)
@@ -8882,6 +9021,18 @@ def _formula(ctx, e, st, neg=False, clause=True, obs=None,
         return a + b
     if e[0] == "un" and e[2] == "!":
         return _formula(ctx, e[3], st, not neg, clause, obs, ghosts)
+    if e[0] == "call" and e[2] == "ok":
+        if not clause:
+            ctx.err("ok(x) predicate is clause-only; use match "
+                    "or ? in the body", e[1])
+        if len(e[3]) != 1 or e[3][0][0] != "var" or \
+           e[3][0][2] not in st["results"]:
+            ctx.err("ok(x) in a clause needs a !T variable", e[1])
+        tag = st["results"][e[3][0][2]][1]
+        # ok <=> tag == 0
+        if neg:
+            return [[(_ladd(tag, _lin(-1)), False)]]
+        return [[(_lmul(tag, _Frac(-1)), False)]]
     if e[0] == "bin" and e[2] in ("==", "!=", ">=", "<=", ">", "<"):
         d = _ladd(_lin_ev(ctx, e[3], st, clause, obs, ghosts),
                   _lin_ev(ctx, e[4], st, clause, obs, ghosts), -1)
@@ -9057,14 +9208,17 @@ def _eval_struct(ctx, e, st, obs):
         return ty, fields
     ctx.err(f"unsupported expression ({e[0]})", e[1])
 
-def _eval_value(ctx, e, st, obs):
-    """(type, value): i64 form, []i64 slice id, struct value."""
+def _eval_value(ctx, e, st, obs, expected=None):
+    """(type, value): i64 form, []i64 slice id, struct value,
+    !T (inner_ty, tag_form, payload)."""
     if e[0] == "structlit":
         ty, fields = _eval_struct(ctx, e, st, obs)
         return ty, (ty, fields)
     if e[0] == "var" and e[2] in st["types"]:
         ty = st["types"][e[2]]
         if ty == "[]i64": return ty, st["slices"][e[2]]
+        if ty in st["results"] or e[2] in st["results"]:
+            return ty, st["results"][e[2]]
         if ctx.is_struct(ty):
             return ty, (ty, dict(st["structs"][e[2]][1]))
     if e[0] == "field" and e[2][0] == "var" and \
@@ -9073,6 +9227,28 @@ def _eval_value(ctx, e, st, obs):
         if e[3] in fields and \
            dict(ctx.members(bty))[e[3]] == "[]i64":
             return "[]i64", fields[e[3]]
+    if e[0] == "call" and e[2] in ("ok", "err"):
+        if expected is None or not expected.startswith("!"):
+            ctx.err(f"{e[2]}(...) in a proved fn needs a !T "
+                    f"context (ret or assignment)", e[1])
+        inner = expected[1:]
+        if len(e[3]) != 1:
+            ctx.err(f"{e[2]}(...) takes one value", e[1])
+        if e[2] == "ok":
+            ty, value = _eval_value(ctx, e[3][0], st, obs, inner)
+            if ty != inner:
+                ctx.err(f"ok value is {ty}, expected {inner}",
+                        e[1])
+            code = value if inner == "i64" else _lin(0)
+            return expected, (inner, _lin(0), value, code)
+        v = _lin_ev(ctx, e[3][0], st, obs=obs)
+        obs.append(v)
+        if inner == "i64":
+            payload = v
+        else:
+            payload, pcons, _ = _fresh_value(ctx, inner)
+            ctx.acons += pcons
+        return expected, (inner, _lin(1), payload, v)
     v = _lin_ev(ctx, e, st, obs=obs)
     obs.append(v)
     return "i64", v
@@ -9080,24 +9256,325 @@ def _eval_value(ctx, e, st, obs):
 def _bind(st, name, ty, value):
     st["types"][name] = ty
     st["scalars"].pop(name, None); st["slices"].pop(name, None)
-    st["structs"].pop(name, None)
+    st["structs"].pop(name, None); st["results"].pop(name, None)
     if ty == "i64": st["scalars"][name] = value
     elif ty == "[]i64": st["slices"][name] = value
+    elif ty.startswith("!"): st["results"][name] = value
     else: st["structs"][name] = value
 
-def _assigned(body):
-    """Names assigned in a loop body (var targets + field bases),
-    names declared in it, and nested loop variables."""
-    assigned, declared, loopvars = set(), set(), set()
+def _fresh_value(ctx, ty, named=None):
+    """Fresh symbolic value of clause type ty + entry cons +
+    fresh slice ids (empty/nonempty branching owed by caller).
+    named: atom name prefix (params/ret) or None for havoc."""
+    cons, fresh = [], []
+    def atom(suffix=""):
+        return _atom(named + suffix) if named else ctx.havoc()
+    if ty == "i64":
+        v = atom(); cons += _range_cons(v); return v, cons, fresh
+    if ty == "[]i64":
+        i = ctx.new_slice(); fresh.append(i)
+        cons.append((ctx.len_form(i), False))
+        return i, cons, fresh
+    if ty.startswith("!"):
+        inner = ty[1:]
+        tag = atom("\0tag") if named else ctx.havoc()
+        cons += [(tag, False), (_ladd(_lin(1), tag, -1), False)]
+        payload, c2, f2 = _fresh_value(ctx, inner, named)
+        if inner == "i64":
+            code = payload
+        else:
+            code = atom("\0err") if named else ctx.havoc()
+            cons += _range_cons(code)
+        return (inner, tag, payload, code), cons + c2, \
+            fresh + f2
+    fields = {}
+    for fname, fty in ctx.members(ty):
+        v, c2, f2 = _fresh_value(
+            ctx, fty, named + "." + fname if named else None)
+        fields[fname] = v; cons += c2; fresh += f2
+    return (ty, fields), cons, fresh
+
+def _empty_arms(ctx, fresh):
+    """Yield cons arms: each fresh slice empty (len=sum=0) or
+    nonempty (len>=1), like base slices in _prove_fn."""
+    if not fresh:
+        yield []; return
+    i = fresh[0]
+    lenf, sumf = ctx.len_form(i), ctx.sum_form(i)
+    empty = [(_lmul(lenf, _Frac(-1)), False), (sumf, False),
+             (_lmul(sumf, _Frac(-1)), False)]
+    nonempty = [(_ladd(lenf, _lin(-1)), False)]
+    for arm in (empty, nonempty):
+        for rest in _empty_arms(ctx, fresh[1:]):
+            yield arm + rest
+
+def _value_slice_ids(ctx, ty, value):
+    if ty == "[]i64": return [value]
+    if ty.startswith("!"):
+        return _value_slice_ids(ctx, value[0], value[2]) \
+            if value[0] != "i64" else []
+    if ctx.is_struct(ty):
+        return [value[1][f] for f, mt in ctx.members(ty)
+                if mt == "[]i64"]
+    return []
+
+def _havoc_slices(ctx, st, ids):
+    """Copy of st with slice ids havoced (mutation frame):
+    aliases rebind to a fresh identity, len preserved, each
+    bounds and element cache dropped. Returns (st, cons)."""
+    st2 = _pcopy(st); cons = []
+    for old in ids:
+        new = ctx.new_slice()
+        cons.append((_ladd(ctx.len_form(new),
+                           ctx.len_form(old), -1), False))
+        cons.append((_ladd(ctx.len_form(old),
+                           ctx.len_form(new), -1), False))
+        for name in list(st2["slices"]):
+            if st2["slices"][name] == old:
+                st2["slices"][name] = new
+        for name, (ty, fields) in list(st2["structs"].items()):
+            if old in fields.values():
+                fields = {k: (new if v == old else v)
+                          for k, v in fields.items()}
+                st2["structs"][name] = (ty, fields)
+        for name, (inner, tag, payload, code) in \
+                list(st2["results"].items()):
+            if inner == "[]i64" and payload == old:
+                st2["results"][name] = (inner, tag, new, code)
+            elif ctx.is_struct(inner) and \
+                    old in payload[1].values():
+                fields = {k: (new if v == old else v)
+                          for k, v in payload[1].items()}
+                st2["results"][name] = (inner, tag,
+                                        (inner, fields), code)
+        st2["each"].pop(old, None)
+    if ids: st2["elems"] = {}
+    return st2, cons
+
+def _rhs_arms(ctx, e, st, cons, obs, expected=None):
+    """Yield (ty, value, st, cons, obs) for a whole right-hand
+    side: plain value, proved-fn call, match, try ?, ok/err.
+    Branching: call ensures arms, match arms, try ok arm (the
+    err arm is yielded as ty None with the ret value)."""
+    ctx.pcons = cons; ctx.acons = []
+    if e[0] == "call" and e[2] not in ("ok", "err", "sum",
+                                       "len", "each"):
+        yield from _call_arms(ctx, e, st, cons, obs)
+        return
+    if e[0] == "try":
+        for ty, value, st1, cons1, obs1 in _rhs_arms(
+                ctx, e[2], st, cons, obs):
+            if not ty.startswith("!"):
+                ctx.err("? needs a !T value", e[1])
+            inner, tag, payload, code = value
+            # err arm: propagate as ret (ty None marker)
+            yield None, (ty, (inner, _lin(1), payload, code)), \
+                st1, \
+                cons1 + [(_ladd(tag, _lin(-1)), False)], obs1
+            # ok arm: payload value
+            yield inner, payload, st1, \
+                cons1 + [(_lmul(tag, _Frac(-1)), False)], obs1
+        return
+    if e[0] == "match":
+        for ty, value, st1, cons1, obs1 in _rhs_arms(
+                ctx, e[2], st, cons, obs):
+            if not ty.startswith("!"):
+                ctx.err("match in a proved fn needs a !T value "
+                        "(phase 3)", e[1])
+            inner, tag, payload, code = value
+            for variant, binding, arm_e, is_block in e[3]:
+                if is_block:
+                    ctx.err("match block arms in a proved fn "
+                            "are not supported (phase 3)", e[1])
+                if variant not in ("Ok", "Err", None):
+                    ctx.err("match in a proved fn needs Ok/Err "
+                            "arms (phase 3)", e[1])
+                st2 = _pcopy(st1); cons2 = list(cons1)
+                if variant == "Ok":
+                    cons2.append((_lmul(tag, _Frac(-1)), False))
+                    bty, bval = inner, payload
+                elif variant == "Err":
+                    cons2.append((_ladd(tag, _lin(-1)), False))
+                    bty, bval = "i64", code
+                else:
+                    bty = bval = None
+                if binding:
+                    if binding in st2["types"]:
+                        ctx.err(f"match binding {binding} shadows "
+                                f"an existing variable in proved "
+                                f"fn (rename it)", e[1])
+                    _bind(st2, binding, bty, bval)
+                for ty2, v2, st3, cons3, obs3 in _rhs_arms(
+                        ctx, arm_e, st2, cons2, obs1, expected):
+                    if binding:
+                        st3 = _pcopy(st3)
+                        for k in ("types", "scalars", "slices",
+                                  "structs", "results"):
+                            st3[k].pop(binding, None)
+                    yield ty2, v2, st3, cons3, obs3
+        return
+    ty, value = _eval_value(ctx, e, st, obs, expected)
+    yield ty, value, st, cons + ctx.acons, obs
+
+def _call_arms(ctx, e, st, cons, obs):
+    """Proved-fn call as whole RHS: check callee promise (and
+    struct invariants) at the call site, assume ensures (and
+    return invariant) as facts, havoc mutated slice args.
+    Recursion is partial correctness, like for-cond."""
+    name = e[2]
+    callee = ctx.fns.get(name)
+    if callee is None:
+        ctx.err(f"unsupported expression (call to {name}); only "
+                f"proved fns can be called in a proved fn", e[1])
+    cl = _clauses(callee)
+    inv_ret = ctx.is_struct(callee[4]) and \
+        ctx.invariant(callee[4]) is not None
+    if callee[5] or callee[6] is None:
+        ctx.err(f"call to {name} in a proved fn: callee must "
+                f"be pure", e[1])
+    if not cl and not inv_ret:
+        ctx.err(f"call to unproved fn {name} in a proved fn "
+                f"(give it promise/ensures)", e[1])
+    if len(e[3]) != len(callee[3]):
+        ctx.err(f"call to {name} takes {len(callee[3])} "
+                f"arguments", e[1])
+    # evaluate args (branching: nested call/match/try args)
+    def eval_args(i, st1, cons1, obs1, acc):
+        if i == len(e[3]):
+            yield acc, None, st1, cons1, obs1; return
+        for ty, value, st2, cons2, obs2 in _rhs_arms(
+                ctx, e[3][i], st1, cons1, obs1,
+                callee[3][i][1]):
+            if ty is None:
+                yield None, value, st2, cons2, obs2; continue
+            if ty != callee[3][i][1]:
+                ctx.err(f"argument {i + 1} to {name} is {ty}, "
+                        f"expected {callee[3][i][1]}", e[1])
+            yield from eval_args(i + 1, st2, cons2, obs2,
+                                 acc + [(ty, value)])
+    for args, propagated, st1, cons1, obs1 in eval_args(
+            0, st, cons, obs, []):
+        if args is None:   # try ? err propagation in an arg
+            yield None, propagated, st1, cons1, obs1
+            continue
+        # callee entry state: params at arg values
+        entry = _pstate(); entry["each"] = st1["each"]
+        for (pname, pty), (ty, value) in zip(callee[3], args):
+            _bind(entry, pname, pty, value)
+        promise, ensures = cl if cl else (None, None)
+        if promise is not None and not _prove_clause(
+                ctx, promise, entry, cons1, bounds_st=st1):
+            ctx.fail(f"promise of {name} not proved at call "
+                     f"site")
+        for (pname, pty), (ty, value) in zip(callee[3], args):
+            if ctx.is_struct(pty) and \
+                    ctx.invariant(pty) is not None:
+                if not _prove_struct_inv(ctx, pty, value, st1,
+                                         cons1):
+                    ctx.fail(f"promise of {name} not proved at "
+                             f"call site")
+            if pty.startswith("!") and \
+                    ctx.is_struct(pty[1:]) and \
+                    ctx.invariant(pty[1:]) is not None:
+                tag = value[1]
+                if not _prove_struct_inv(
+                        ctx, pty[1:], value[2], st1,
+                        cons1 + [(_lmul(tag, _Frac(-1)),
+                                  False)]):
+                    ctx.fail(f"promise of {name} not proved at "
+                             f"call site")
+        ret_ty = callee[4]
+        value, vcons, fresh = _fresh_value(ctx, ret_ty)
+        branches = [(st1, cons1 + vcons + arm)
+                    for arm in _empty_arms(ctx, fresh)]
+        if ensures is not None:
+            nxt = []
+            for stb, consb in branches:
+                stc = _pcopy(entry); stc["each"] = stb["each"]
+                _bind(stc, "ret", ret_ty, value)
+                for stc2, cons2 in _assume_clause(
+                        ctx, ensures, stc, consb):
+                    stb2 = _pcopy(stb)
+                    stb2["each"] = stc2["each"]
+                    nxt.append((stb2, cons2))
+            branches = nxt
+        if inv_ret:
+            nxt = []
+            for stb, consb in branches:
+                for stb2, cons2 in _assume_struct_inv(
+                        ctx, ret_ty, value, stb, consb):
+                    nxt.append((stb2, cons2))
+            branches = nxt
+        if ret_ty.startswith("!") and \
+                ctx.is_struct(ret_ty[1:]) and \
+                ctx.invariant(ret_ty[1:]) is not None:
+            nxt = []
+            for stb, consb in branches:
+                tag = value[1]
+                nxt.append((stb, consb +
+                            [(_ladd(tag, _lin(-1)), False)]))
+                for stb2, cons2 in _assume_struct_inv(
+                        ctx, ret_ty[1:], value[2], stb,
+                        consb + [(_lmul(tag, _Frac(-1)),
+                                  False)]):
+                    nxt.append((stb2, cons2))
+            branches = nxt
+        # mutation frame: callee may mutate slice args
+        if name in ctx.mutates:
+            ids = []
+            for (pname, pty), (ty, avalue) in zip(callee[3],
+                                                  args):
+                ids += _value_slice_ids(ctx, pty, avalue)
+            nxt = []
+            for stb, consb in branches:
+                stb2, hcons = _havoc_slices(ctx, stb, ids)
+                nxt.append((stb2, consb + hcons))
+            branches = nxt
+        robs = list(obs1)
+        if ret_ty == "i64": robs.append(value)
+        elif ctx.is_struct(ret_ty):
+            robs += [value[1][f] for f, mt in
+                     ctx.members(ret_ty) if mt == "i64"]
+        elif ret_ty.startswith("!") and value[0] == "i64":
+            robs.append(value[2])
+        for stb, consb in branches:
+            yield ret_ty, value, stb, consb, robs
+
+
+def _assigned(body, mutates=None):
+    """Names assigned/mutated in a loop body, names declared,
+    nested loop variables, and whole-variable assignments
+    (slice rebinding in a loop stays rejected; element
+    mutation and mutating calls havoc instead)."""
+    assigned, declared, loopvars, whole = set(), set(), set(), set()
+    mutates = mutates or set()
+    def base_name(e):
+        if e[0] == "var": return e[2]
+        if e[0] == "field" and e[2][0] == "var": return e[2][2]
+        return None
+    def scan_expr(e):
+        if isinstance(e, tuple):
+            if e and e[0] == "call" and e[2] in mutates:
+                for a in e[3]:
+                    n = base_name(a)
+                    if n: assigned.add(n)
+            for y in e[2:]: scan_expr(y)
+        elif isinstance(e, list):
+            for y in e: scan_expr(y)
     def walk(stmts):
         for s in stmts:
             tag = s[0]
+            scan_expr(s)
             if tag == "decl": declared.add(s[2])
             elif tag == "assign":
                 t = s[2]
-                if t[0] == "var": assigned.add(t[2])
-                elif t[0] == "field" and t[2][0] == "var":
-                    assigned.add(t[2][2])
+                if t[0] == "var":
+                    assigned.add(t[2]); whole.add(t[2])
+                elif t[0] in ("field", "index"):
+                    n = base_name(t[2]) if t[0] == "index" \
+                        else base_name(t)
+                    if n: assigned.add(n)
+                    if t[0] == "field" and n: whole.add(n)
             elif tag == "if": walk(s[3]); walk(s[4])
             elif tag == "forrange":
                 loopvars.add(s[2]); walk(s[5])
@@ -9105,7 +9582,7 @@ def _assigned(body):
                 loopvars.add(s[2]); walk(s[4])
             elif tag == "forcond": walk(s[3])
     walk(body)
-    return assigned, declared, loopvars
+    return assigned, declared, loopvars, whole
 
 def _no_jump(ctx, body):
     for s in body:
@@ -9123,22 +9600,35 @@ def _no_jump(ctx, body):
         elif tag == "forcond": _no_jump(ctx, s[3])
 
 def _havoc(ctx, st, names):
-    """Copy of st with assigned vars havoced (fresh atoms);
-    returns (state, extra range constraints). Slice identities
-    are kept (slice assignment in a proved loop is rejected)."""
+    """Copy of st with assigned/mutated vars havoced (fresh
+    atoms/identities); returns (state, extra constraints).
+    Mutated slices keep len, lose sum/each/element facts."""
     st2 = _pcopy(st); cons = []
+    st2["elems"] = {}
     for name in sorted(names):
         if name not in st2["types"]: continue
         ty = st2["types"][name]
         if ty == "i64":
             f = ctx.havoc(); st2["scalars"][name] = f
             cons += _range_cons(f)
+        elif ty == "[]i64":
+            old = st2["slices"][name]
+            st2, hcons = _havoc_slices(ctx, st2, [old])
+            cons += hcons
+        elif ty.startswith("!"):
+            value, vcons, _ = _fresh_value(ctx, ty)
+            st2["results"][name] = value; cons += vcons
         elif ctx.is_struct(ty):
             fields = dict(st2["structs"][name][1])
             for fname, fty in ctx.members(ty):
                 if fty == "i64":
                     f = ctx.havoc(); fields[fname] = f
                     cons += _range_cons(f)
+                else:
+                    st2, hcons = _havoc_slices(
+                        ctx, st2, [fields[fname]])
+                    cons += hcons
+                    fields = dict(st2["structs"][name][1])
             st2["structs"][name] = (ty, fields)
     return st2, cons
 
@@ -9152,14 +9642,16 @@ def _exec_loop(ctx, s, st, cons, obs):
         ctx.err("loop without invariant in proved fn "
                 "(state an invariant clause)", line)
     _no_jump(ctx, body)
-    assigned, declared, loopvars = _assigned(body)
+    assigned, declared, loopvars, whole = _assigned(
+        body, ctx.mutates)
     outer = assigned - declared - loopvars
-    # slice identity must be stable across the loop
-    for name in sorted(outer):
+    # whole-slice rebinding must be stable across the loop;
+    # element mutation / mutating calls havoc the identity
+    for name in sorted(outer & whole):
         ty = st["types"].get(name)
         if ty == "[]i64":
             ctx.err(f"assignment to slice variable {name} inside "
-                    f"proved loop is not supported (phase 2)", line)
+                    f"proved loop is not supported (phase 3)", line)
         if ty and ctx.is_struct(ty) and \
            any(mt == "[]i64" for _, mt in ctx.members(ty)):
             # field assignment to an i64 field is fine (havoc
@@ -9189,8 +9681,10 @@ def _exec_loop(ctx, s, st, cons, obs):
             ctx.err(f"assignment to loop bound variable {bad[0]} "
                     f"inside proved loop is rejected", line)
         bobs = []
+        ctx.pcons = cons; ctx.acons = []
         lo = _lin_ev(ctx, s[3], st, obs=bobs)
         hi = _lin_ev(ctx, s[4], st, obs=bobs)
+        cons = cons + ctx.acons
         obs = obs + bobs + [lo, hi]
         # initiation: invariant at i = lo
         st0 = _pcopy(st); _bind(st0, var, "i64", lo)
@@ -9303,13 +9797,16 @@ def _exec_loop(ctx, s, st, cons, obs):
     stp, hcons = _havoc(ctx, st, outer)
     cons_p = cons + hcons
     cobs = []
+    ctx.pcons = cons_p; ctx.acons = []
     cond_dnf = _formula(ctx, s[2], stp, clause=False, obs=cobs)
+    cond_acons = ctx.acons
     for stp2, cons_p2 in _assume_clause(ctx, inv, stp, cons_p):
         if not _check_obs(ctx, cons_p2, cobs):
             ctx.fail("overflow in loop condition not proved")
         for arm in cond_dnf:
             for kind, _, ste, conse, obse in _exec_stmts(
-                    ctx, body, stp2, cons_p2 + arm, [],
+                    ctx, body, stp2,
+                    cons_p2 + cond_acons + arm, [],
                     in_loop=True):
                 if kind != "end": continue
                 if not _prove_clause(ctx, inv, ste, conse):
@@ -9318,10 +9815,37 @@ def _exec_loop(ctx, s, st, cons, obs):
                 if not _check_obs(ctx, conse, obse):
                     ctx.fail("overflow in loop body not proved")
     ste0, hcons = _havoc(ctx, st, outer)
+    ctx.pcons = cons + hcons; ctx.acons = []
     neg_dnf = _formula(ctx, s[2], ste0, neg=True, clause=False)
+    neg_acons = ctx.acons
     for ste, conse in _assume_clause(ctx, inv, ste0, cons + hcons):
         for arm in neg_dnf:
-            yield ste, conse + arm, obs
+            yield ste, conse + neg_acons + arm, obs
+
+def _compound(ctx, cur, op, rhs, st, cons, obs, line):
+    """Compound-assign value form; obs/cons via ctx.acons."""
+    ctx.pcons = cons; ctx.acons = []
+    if op in ("/=", "%="):
+        v = _lin_ev(ctx, ("bin", line, op[0],
+                          ("var", line, "\0cur"), rhs),
+                    {**st, "scalars": {**st["scalars"],
+                                       "\0cur": cur}},
+                    obs=obs)
+        return v, cons + ctx.acons
+    v = _lin_ev(ctx, rhs, st, obs=obs)
+    if op == "=": pass
+    elif op == "+=": v = _ladd(cur, v)
+    elif op == "-=": v = _ladd(cur, v, -1)
+    elif op == "*=":
+        if _isconst(v):
+            v = _lmul(cur, v.get(None, _Frac(0)))
+        elif _isconst(cur):
+            v = _lmul(v, cur.get(None, _Frac(0)))
+        else:
+            ctx.err("nonlinear term rejected", line)
+    else:
+        ctx.err(f"unsupported assignment {op}", line)
+    return v, cons + ctx.acons
 
 def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
     """Yield (kind, ret_value, state, cons, obs) per path;
@@ -9333,77 +9857,135 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
     if tag == "ret":
         if in_loop:
             ctx.err("ret inside proved loop is not supported "
-                    "(phase 2)", s[1])
+                    "(phase 3)", s[1])
         if s[2] is None: ctx.err("ret with no value", s[1])
-        robs = []
-        ty, value = _eval_value(ctx, s[2], st, robs)
-        if ty != ctx.fn[4]:
-            ctx.err(f"ret is {ty}, fn returns {ctx.fn[4]}", s[1])
-        if ctx.is_struct(ty):
-            robs += [value[1][f] for f, mt in ctx.members(ty)
-                     if mt == "i64"]
-        yield "ret", value, st, cons, obs + robs
+        for ty, value, st1, cons1, obs1 in _rhs_arms(
+                ctx, s[2], st, cons, [], ctx.fn[4]):
+            if ty is None:
+                ty, value = value
+            if ty != ctx.fn[4]:
+                ctx.err(f"ret is {ty}, fn returns {ctx.fn[4]}",
+                        s[1])
+            robs = list(obs1)
+            if ctx.is_struct(ty):
+                robs += [value[1][f] for f, mt in
+                         ctx.members(ty) if mt == "i64"]
+            yield "ret", value, st1, cons1, obs + robs
         return
     if tag == "decl":
         if s[2] in st["types"]:
             ctx.err(f"redeclaration of {s[2]} in proved fn is "
-                    f"not supported (rename the local; phase 2)",
+                    f"not supported (rename the local; phase 3)",
                     s[1])
-        dobs = []
-        ty, value = _eval_value(ctx, s[3], st, dobs)
-        st2 = _pcopy(st); _bind(st2, s[2], ty, value)
-        yield from _exec_stmts(ctx, rest, st2, cons, obs + dobs,
-                               in_loop)
+        for ty, value, st1, cons1, obs1 in _rhs_arms(
+                ctx, s[3], st, cons, []):
+            if ty is None:
+                if in_loop:
+                    ctx.err("ret inside proved loop is not "
+                            "supported (phase 3)", s[1])
+                rty, rvalue = value
+                if rty != ctx.fn[4]:
+                    ctx.err("? propagates Err, so the fn must "
+                            "return the same !T type", s[1])
+                yield "ret", rvalue, st1, cons1, obs + obs1
+                continue
+            st2 = _pcopy(st1); _bind(st2, s[2], ty, value)
+            yield from _exec_stmts(ctx, rest, st2, cons1,
+                                   obs + obs1, in_loop)
         return
     if tag == "assign":
         target, op, rhs = s[2], s[3], s[4]
-        aobs = []
         if target[0] == "index":
-            ctx.err("element mutation xs[i] = ... in proved fn "
-                    "is rejected (it would stale sum(xs); "
-                    "phase 2)", s[1])
+            # element mutation: sum updates, len kept, each
+            # bounds kept only where the new value proves them
+            sid = _slice_id(ctx, target[2], st)
+            aobs = []
+            ctx.pcons = cons; ctx.acons = []
+            idx = _lin_ev(ctx, target[3], st, obs=aobs)
+            cons1 = cons + ctx.acons
+            old = _lin_ev(ctx, target, st, obs=aobs)
+            cons1 = cons + ctx.acons
+            if op == "=":
+                for ty, value, st1, cons2, obs1 in _rhs_arms(
+                        ctx, rhs, st, cons1, aobs, "i64"):
+                    if ty is None:
+                        if in_loop:
+                            ctx.err("ret inside proved loop is "
+                                    "not supported (phase 3)",
+                                    s[1])
+                        rty, rvalue = value
+                        if rty != ctx.fn[4]:
+                            ctx.err("? propagates Err, so the "
+                                    "fn must return the same "
+                                    "!T type", s[1])
+                        yield "ret", rvalue, st1, cons2, \
+                            obs + obs1
+                        continue
+                    if ty != "i64":
+                        ctx.err("element assignment is not i64",
+                                s[1])
+                    sid1 = _slice_id(ctx, target[2], st1)
+                    old1, cons3 = old, cons2
+                    if sid1 != sid:
+                        old1 = ctx.havoc()
+                        cons3 = cons2 + _range_cons(old1)
+                        for d, rhs in st1["each"].get(sid1, []):
+                            cons3.append(
+                                (_ladd(old1, rhs, -1) if d > 0
+                                 else _ladd(rhs, old1, -1),
+                                 False))
+                    yield from _mutate(ctx, sid1, idx, old1,
+                                       value, st1, cons3,
+                                       obs + obs1, rest,
+                                       in_loop)
+                return
+            v, cons2 = _compound(ctx, old, op, rhs, st, cons1,
+                                 aobs, s[1])
+            aobs.append(v)
+            yield from _mutate(ctx, sid, idx, old, v, st, cons2,
+                               obs + aobs, rest, in_loop)
+            return
         if target[0] == "var":
             name = target[2]
             if name not in st["types"]:
                 ctx.err(f"unknown variable {name}", s[1])
             ty = st["types"][name]
-            st2 = _pcopy(st)
-            if ty == "i64":
-                v = _lin_ev(ctx, rhs, st, obs=aobs)
-                cur = st["scalars"][name]
-                if op == "=": pass
-                elif op == "+=": v = _ladd(cur, v)
-                elif op == "-=": v = _ladd(cur, v, -1)
-                elif op == "*=":
-                    if _isconst(v):
-                        v = _lmul(cur, v.get(None, _Frac(0)))
-                    elif _isconst(cur):
-                        v = _lmul(v, cur.get(None, _Frac(0)))
-                    else:
-                        ctx.err("nonlinear term rejected", s[1])
-                else:
+            if op != "=":
+                if ty != "i64":
                     ctx.err(f"unsupported assignment {op}", s[1])
-                aobs.append(v); _bind(st2, name, ty, v)
-            elif op != "=":
-                ctx.err(f"unsupported assignment {op}", s[1])
-            elif ty == "[]i64":
-                _bind(st2, name, ty, _slice_id(ctx, rhs, st))
-            elif ctx.is_struct(ty):
-                vty, value = _eval_struct(ctx, rhs, st, aobs)
+                aobs = []
+                v, cons1 = _compound(
+                    ctx, st["scalars"][name], op, rhs, st, cons,
+                    aobs, s[1])
+                aobs.append(v)
+                st2 = _pcopy(st); _bind(st2, name, ty, v)
+                yield from _exec_stmts(ctx, rest, st2, cons1,
+                                       obs + aobs, in_loop)
+                return
+            if in_loop and ctx.is_struct(ty) and any(
+                    mt == "[]i64" for _, mt in ctx.members(ty)):
+                ctx.err(f"assignment to struct {name} with "
+                        f"slice fields inside proved loop is not "
+                        f"supported (phase 3)", s[1])
+            for vty, value, st1, cons1, obs1 in _rhs_arms(
+                    ctx, rhs, st, cons, [], ty):
+                if vty is None:
+                    if in_loop:
+                        ctx.err("ret inside proved loop is not "
+                                "supported (phase 3)", s[1])
+                    rty, rvalue = value
+                    if rty != ctx.fn[4]:
+                        ctx.err("? propagates Err, so the fn "
+                                "must return the same !T type",
+                                s[1])
+                    yield "ret", rvalue, st1, cons1, obs + obs1
+                    continue
                 if vty != ty:
                     ctx.err(f"assignment is {vty}, variable is "
                             f"{ty}", s[1])
-                if in_loop and any(mt == "[]i64" for _, mt
-                                   in ctx.members(ty)):
-                    ctx.err(f"assignment to struct {name} with "
-                            f"slice fields inside proved loop is "
-                            f"not supported (phase 2)", s[1])
-                _bind(st2, name, ty, value)
-            else:
-                ctx.err(f"assignment to {ty} variable in proved "
-                        f"fn is not supported", s[1])
-            yield from _exec_stmts(ctx, rest, st2, cons,
-                                   obs + aobs, in_loop)
+                st2 = _pcopy(st1); _bind(st2, name, ty, value)
+                yield from _exec_stmts(ctx, rest, st2, cons1,
+                                       obs + obs1, in_loop)
             return
         if target[0] == "field" and target[2][0] == "var":
             base, fname = target[2][2], target[3]
@@ -9413,48 +9995,60 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
             if fname not in fields:
                 ctx.err(f"{ty} has no field {fname}", s[1])
             fty = dict(ctx.members(ty))[fname]
-            st2 = _pcopy(st)
-            fields2 = dict(st2["structs"][base][1])
-            if fty == "i64":
-                v = _lin_ev(ctx, rhs, st, obs=aobs)
-                cur = fields[fname]
-                if op == "=": pass
-                elif op == "+=": v = _ladd(cur, v)
-                elif op == "-=": v = _ladd(cur, v, -1)
-                elif op == "*=":
-                    if _isconst(v):
-                        v = _lmul(cur, v.get(None, _Frac(0)))
-                    elif _isconst(cur):
-                        v = _lmul(v, cur.get(None, _Frac(0)))
-                    else:
-                        ctx.err("nonlinear term rejected", s[1])
-                else:
+            if op != "=":
+                if fty != "i64":
                     ctx.err(f"unsupported assignment {op}", s[1])
-                aobs.append(v); fields2[fname] = v
-            elif op != "=":
-                ctx.err(f"unsupported assignment {op}", s[1])
-            else:
-                if in_loop:
-                    ctx.err(f"assignment to slice field {fname} "
-                            f"inside proved loop is not supported "
-                            f"(phase 2)", s[1])
-                fields2[fname] = _slice_id(ctx, rhs, st)
-            st2["structs"][base] = (ty, fields2)
-            yield from _exec_stmts(ctx, rest, st2, cons,
-                                   obs + aobs, in_loop)
+                aobs = []
+                v, cons1 = _compound(ctx, fields[fname], op,
+                                     rhs, st, cons, aobs, s[1])
+                aobs.append(v)
+                st2 = _pcopy(st)
+                fields2 = dict(st2["structs"][base][1])
+                fields2[fname] = v
+                st2["structs"][base] = (ty, fields2)
+                yield from _exec_stmts(ctx, rest, st2, cons1,
+                                       obs + aobs, in_loop)
+                return
+            if fty == "[]i64" and in_loop:
+                ctx.err(f"assignment to slice field {fname} "
+                        f"inside proved loop is not supported "
+                        f"(phase 3)", s[1])
+            for vty, value, st1, cons1, obs1 in _rhs_arms(
+                    ctx, rhs, st, cons, [], fty):
+                if vty is None:
+                    if in_loop:
+                        ctx.err("ret inside proved loop is not "
+                                "supported (phase 3)", s[1])
+                    rty, rvalue = value
+                    if rty != ctx.fn[4]:
+                        ctx.err("? propagates Err, so the fn "
+                                "must return the same !T type",
+                                s[1])
+                    yield "ret", rvalue, st1, cons1, obs + obs1
+                    continue
+                if vty != fty:
+                    ctx.err(f"assignment is {vty}, field is "
+                            f"{fty}", s[1])
+                st2 = _pcopy(st1)
+                fields2 = dict(st2["structs"][base][1])
+                fields2[fname] = value
+                st2["structs"][base] = (ty, fields2)
+                yield from _exec_stmts(ctx, rest, st2, cons1,
+                                       obs + obs1, in_loop)
             return
         ctx.err("assignment to a non-variable", s[1])
     if tag == "if":
         cobs = []
-        for branch, dnf in (
-                (s[3], _formula(ctx, s[2], st, clause=False,
-                                obs=cobs)),
-                (s[4], _formula(ctx, s[2], st, neg=True,
-                                clause=False))):
+        ctx.pcons = cons; ctx.acons = []
+        pos = _formula(ctx, s[2], st, clause=False, obs=cobs)
+        acon = ctx.acons
+        ctx.pcons = cons; ctx.acons = []
+        neg = _formula(ctx, s[2], st, neg=True, clause=False)
+        for branch, dnf in ((s[3], pos), (s[4], neg)):
             for arm in dnf:
-                yield from _exec_stmts(ctx, branch + rest, st,
-                                       cons + arm, obs + cobs,
-                                       in_loop)
+                yield from _exec_stmts(
+                    ctx, branch + rest, st,
+                    cons + acon + arm, obs + cobs, in_loop)
         return
     if tag in ("forrange", "forslice", "forcond"):
         for ste, conse, obse in _exec_loop(ctx, s, st, cons, obs):
@@ -9463,9 +10057,55 @@ def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
         return
     if tag in ("break", "continue"):
         ctx.err(f"{tag} inside proved loop is not supported "
-                f"(phase 2)", s[1])
-    ctx.err(f"unsupported statement ({tag}); calls are phase 3",
+                f"(phase 3)", s[1])
+    ctx.err(f"unsupported statement ({tag}) in proved fn",
             s[1])
+
+def _mutate(ctx, sid, idx, old, value, st, cons, obs, rest,
+            in_loop):
+    """xs[idx] = value: fresh slice identity for every alias,
+    sum' = sum - old + value, len kept, each bounds kept only
+    where value proves them, element cache updated."""
+    new = ctx.new_slice()
+    eq = _ladd(ctx.sum_form(new), ctx.sum_form(sid), -1)
+    eq = _ladd(eq, old)
+    eq = _ladd(eq, value, -1)
+    leq = _ladd(ctx.len_form(new), ctx.len_form(sid), -1)
+    cons = cons + [(eq, False), (_lmul(eq, _Frac(-1)), False),
+                   (leq, False), (_lmul(leq, _Frac(-1)), False)]
+    st2 = _pcopy(st)
+    for name in list(st2["slices"]):
+        if st2["slices"][name] == sid:
+            st2["slices"][name] = new
+    for name, (ty, fields) in list(st2["structs"].items()):
+        if sid in fields.values():
+            st2["structs"][name] = (ty, {
+                k: (new if v == sid else v)
+                for k, v in fields.items()})
+    for name, (inner, tg, payload, code) in \
+            list(st2["results"].items()):
+        if inner == "[]i64" and payload == sid:
+            st2["results"][name] = (inner, tg, new, code)
+        elif ctx.is_struct(inner) and sid in payload[1].values():
+            st2["results"][name] = (inner, tg, (inner, {
+                k: (new if v == sid else v)
+                for k, v in payload[1].items()}), code)
+    kept = []
+    delta = _ladd(value, old, -1)
+    for d, rhs in st["each"].get(sid, []):
+        diff = _ladd(value, rhs, -1) if d > 0 else \
+            _ladd(rhs, value, -1)
+        if _fm_unsat(cons + [(_lmul(diff, _Frac(-1)), True)]):
+            kept.append((d, rhs))
+        elif (d < 0 and ctx.proves_ge(cons, delta, 0)) or \
+                (d > 0 and ctx.proves_ge(
+                    cons, _lmul(delta, _Frac(-1)), 0)):
+            # weakened bound: other elements keep rhs, the
+            # mutated one moves by delta
+            kept.append((d, _ladd(rhs, delta)))
+    if kept: st2["each"][new] = kept
+    st2["elems"] = {(new, frozenset(idx.items())): value}
+    yield from _exec_stmts(ctx, rest, st2, cons, obs, in_loop)
 
 def _concrete(fn, e, vals):
     tag = e[0]
@@ -9512,7 +10152,10 @@ def _counterexample(fn, promise, ensures):
         if isinstance(x, tuple):
             if x and x[0] in ("call", "field", "structlit",
                               "forrange", "forslice", "forcond",
-                              "index"):
+                              "index", "match", "try"):
+                return True
+            if x and x[0] == "bin" and len(x) > 2 and \
+                    x[2] in ("/", "%"):
                 return True
             return any(bad(y) for y in x)
         if isinstance(x, list):
@@ -9552,23 +10195,11 @@ def _base_state(ctx):
     referencing them in the body is an error."""
     st = _pstate(); cons = []
     for name, ty in ctx.fn[3]:
-        if ty == "i64":
-            f = _atom(name); _bind(st, name, ty, f)
-            cons += _range_cons(f)
-        elif ty == "[]i64":
-            i = ctx.new_slice(base=True); _bind(st, name, ty, i)
-            cons.append((ctx.len_form(i), False))
-        elif ctx.clause_ty(ty):
-            fields = {}
-            for fname, fty in ctx.members(ty):
-                if fty == "i64":
-                    f = _atom(f"{name}.{fname}")
-                    fields[fname] = f; cons += _range_cons(f)
-                else:
-                    i = ctx.new_slice(base=True)
-                    fields[fname] = i
-                    cons.append((ctx.len_form(i), False))
-            _bind(st, name, ty, (ty, fields))
+        if ctx.clause_ty(ty):
+            value, vcons, fresh = _fresh_value(ctx, ty, name)
+            ctx.base_slices += fresh
+            _bind(st, name, ty, value)
+            cons += vcons
         else:
             st["types"][name] = ty
     return st, cons
@@ -9583,8 +10214,8 @@ def _validate_fn(ctx):
         ctx.err("extern fns cannot carry promises")
     if not ctx.clause_ty(f[4]) or \
        any(not ctx.clause_ty(t) for _, t in f[3]):
-        ctx.err("params and return must be i64, []i64 or a "
-                "struct of i64/[]i64 fields")
+        ctx.err("params and return must be i64, []i64, a "
+                "struct of i64/[]i64 fields, or !T of those")
     if ensures is None:
         ctx.err("promise without ensures proves nothing; "
                 "state what the fn guarantees")
@@ -9594,16 +10225,8 @@ def _validate_fn(ctx):
         _formula_list(ctx, rest, st)
     # ensures: params at their entry values, plus ret
     st2 = _pcopy(st)
-    if f[4] == "i64":
-        _bind(st2, "ret", "i64", _atom("ret"))
-    elif f[4] == "[]i64":
-        _bind(st2, "ret", "[]i64", ctx.new_slice())
-    else:
-        fields = {}
-        for fname, fty in ctx.members(f[4]):
-            fields[fname] = _atom(f"ret.{fname}") \
-                if fty == "i64" else ctx.new_slice()
-        _bind(st2, "ret", f[4], (f[4], fields))
+    value, _, _ = _fresh_value(ctx, f[4], "ret")
+    _bind(st2, "ret", f[4], value)
     rest, _ = _split_each(ctx, ensures, st2)
     _formula_list(ctx, rest, st2)
 
@@ -9665,6 +10288,18 @@ def _prove_fn(ctx):
                         for b2 in _assume_struct_inv(
                             ctx, ty, st1["structs"][name],
                             st1, cons1)]
+        elif ty.startswith("!") and ctx.is_struct(ty[1:]) and \
+                ctx.invariant(ty[1:]) is not None:
+            nxt = []
+            for st1, cons1 in branches:
+                inner, tag, payload, code = \
+                    st1["results"][name]
+                nxt.append((st1, cons1 +
+                            [(_ladd(tag, _lin(-1)), False)]))
+                nxt += list(_assume_struct_inv(
+                    ctx, ty[1:], payload, st1,
+                    cons1 + [(_lmul(tag, _Frac(-1)), False)]))
+            branches = nxt
     if promise:
         branches = [b2 for st1, cons1 in branches
                     for b2 in _assume_clause(ctx, promise,
@@ -9697,15 +10332,53 @@ def _prove_fn(ctx):
                 if not _prove_struct_inv(ctx, f[4], value,
                                          ste, conse):
                     ctx.fail()
+            if f[4].startswith("!") and \
+                    ctx.is_struct(f[4][1:]) and \
+                    ctx.invariant(f[4][1:]) is not None:
+                tag = value[1]
+                if not _prove_struct_inv(
+                        ctx, f[4][1:], value[2], ste,
+                        conse + [(_lmul(tag, _Frac(-1)),
+                                  False)]):
+                    ctx.fail()
     return ctx.proved
+
+def _mutating_fns(fns):
+    """Fns that may mutate slice elements, directly or via a
+    call (fixpoint; recursion-safe)."""
+    mutates = set()
+    def scan(x, direct):
+        found = direct
+        if isinstance(x, tuple):
+            if x and x[0] == "assign" and len(x) > 2 and \
+                    isinstance(x[2], tuple) and \
+                    x[2] and x[2][0] == "index":
+                found = True
+            if x and x[0] == "call" and len(x) > 2 and \
+                    x[2] in mutates:
+                found = True
+            for y in x[2:]: found = scan(y, found)
+        elif isinstance(x, list):
+            for y in x: found = scan(y, found)
+        return found
+    changed = True
+    while changed:
+        changed = False
+        for f in fns:
+            if f[0] == "fn" and f[6] is not None and \
+                    f[2] not in mutates and scan(f[6], False):
+                mutates.add(f[2]); changed = True
+    return mutates
 
 def prove_promises(fns):
     """--prove: prove every clause-carrying fn and every fn
     returning an invariant struct, or fail the build."""
     types = build_types(fns)
     user_fns = {f[2] for f in fns if f[0] == "fn"}
+    fn_map = {f[2]: f for f in fns if f[0] == "fn"}
+    mutates = _mutating_fns(fns)
     for f in validate_promises(fns):
-        ctx = _PCtx(f, types, user_fns)
+        ctx = _PCtx(f, types, user_fns, fn_map, mutates)
         if not _prove_fn(ctx):
             cl = _clauses(f)
             promise, ensures = cl if cl else (None, None)
@@ -9716,7 +10389,7 @@ def prove_promises(fns):
                     if ensures is not None else None
                 detail = f": counterexample {cex}" if cex else \
                     " (no small counterexample; the promise may " \
-                    "still be true, but phase 2 cannot prove it)"
+                    "still be true, but phase 3 cannot prove it)"
             raise Err(f"promise not proved for fn {f[2]}{detail}",
                       f[1])
 

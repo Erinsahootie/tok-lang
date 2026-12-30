@@ -9,7 +9,7 @@ design. Every ```tok block below is a complete program; plain fences are
 fragments. Generate only what this file marks implemented. Main selling features: **saving tokens** (this book), **tok-tools** (25
 token-saving AI tools in Tok + 28-tool MCP — use them),
 **tok-ui** (token-lean UI in Tok), **promises** (math proofing
-for security — §18, phases 1-2: EMIT allowed, prove with `--prove`).
+for security — §18, phases 1-3: EMIT allowed, prove with `--prove`).
 
 ```tok
 fn sum(xs:[]i64) -> i64 {
@@ -1136,7 +1136,7 @@ rationale and the full future spec (structs, match, errors, extern,
 named arenas) are in `SPEC.md`; when SPEC and this file disagree about
 what compiles today, this file (the subset) wins.
 
-## 18. Promises — math proofing for security [phases 1-2, EMIT with --prove]
+## 18. Promises — math proofing for security [phases 1-3, EMIT with --prove]
 
 `promise`/`ensures` on a fn signature plus struct/loop
 `invariant` clauses, proved before code runs, compile-time
@@ -1165,14 +1165,15 @@ fn total(xs:[]i64) -> i64
 }
 ```
 
-Status: **phases 1-2 landed in both compilers — EMIT allowed.**
+Status: **phases 1-3 landed in both compilers — EMIT allowed.**
 `promise`/`ensures`/`invariant` are reserved keywords, parsed
 by `tokc.py` AND `tokc.tok` (fn clauses after the effect,
 before the body, each at most once; one struct invariant after
 the fields; loop invariant before the loop body; `extern fn`
 clauses rejected). Clauses/invariants are **always
 shape-validated** (even without `--prove`): pure non-`!io` fn,
-params/return `i64`/`[]i64`/struct-of-`i64`/`[]i64`-fields,
+params/return `i64`/`[]i64`/struct-of-`i64`/`[]i64`-fields
+or `!T` of those,
 `ensures` required with `promise`, linear subset, invariant
 typechecked in scope (ghost `seen`/`count` only in a for-slice
 invariant; element var not referenceable there). Clause atoms:
@@ -1185,13 +1186,20 @@ assumed on entry, proved on exit even without clauses; loop
 invariants by initiation/preservation/exit (for-cond partial
 correctness only, termination NOT proved; no
 `ret`/`break`/`continue` in a proved loop; loop without
-invariant, element mutation, bound/slice mutation, and calls
-in a proved body rejected); linear arithmetic
+invariant and bound/slice mutation rejected); linear arithmetic
 (Fourier–Motzkin), overflow obligations on every intermediate,
 counterexample for i64-only fns, nonlinear rejected. Without
 `--prove` the proof is NOT run — always pass it for promise
 code. Zero runtime cost: assembly identical modulo source
 comments. Ledger example: `python3 tokc.py
-proof/examples/ledger.tok --prove`. Still future, DO NOT EMIT
-in a proved fn: phase 3 proved-fn calls, element mutation,
-division/modulo in promises.
+proof/examples/ledger.tok --prove`. Phase 3 landed: proved-fn calls (whole RHS of
+decl/assign/`ret` only; callee `promise` checked at the call
+site, `ensures` assumed; recursion is partial correctness),
+element mutation/reads `xs[i]` (bounds proved, `sum` updates,
+`each` bounds kept or weakened by the delta), division/modulo
+in the body (nonzero + no `i64lo / -1` proved; constant
+divisor exact, variable divisor sign facts), and `!T`
+params/return (`ok(ret)`/`err(ret)` in clauses, `ok(v)`/
+`err(c)`/`?`/`match` in the body). DO NOT EMIT in a proved
+fn: a call nested inside an expression, division or element
+reads inside a clause, a call to an unproved fn.

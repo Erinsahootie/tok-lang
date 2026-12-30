@@ -857,7 +857,7 @@ for name, src in ST_REJECT:
               f"code={r.returncode} err={r.stderr!r}")
 
 
-# ---- promises phases 1-2 (--prove parity, both compilers):
+# ---- promises phases 1-3 (--prove parity, both compilers):
 # clauses/invariants parsed + shape-validated always, proved
 # only with --prove, zero runtime cost (asm identical modulo
 # source comments). Same verdicts and counterexample wording.
@@ -1020,10 +1020,85 @@ PROVE_CASES += [
      "fn main() !io { print(1) }\n",
      [], 1, "invariant needs i64/[]i64 fields"),
     ("element-mutation",
-     "fn f(xs:[]i64) -> i64\n  promise len(xs) >= 1\n"
-     "  ensures ret >= 0\n{ xs[0] = 1; ret 0 }\n"
+     "fn f(xs:[]i64) -> i64\n  promise len(xs) >= 1 &&"
+     " each(xs) >= 0 && each(xs) <= 1000\n"
+     "  ensures ret >= 1\n{ xs[0] += 1; ret xs[0] }\n"
      "fn main() !io { print(f([1])) }\n",
-     ["--prove"], 1, "element mutation"),
+     ["--prove"], 0, ""),
+    ("element-mutation-bounds",
+     "fn f(xs:[]i64, i:i64) -> i64\n  promise i >= 0\n"
+     "  ensures ret >= 0\n{ xs[i] = 1; ret 0 }\n"
+     "fn main() !io { print(f([1], 0)) }\n",
+     ["--prove"], 1, "index bounds not proved"),
+    ("call-inc2",
+     "fn inc(x:i64) -> i64\n  promise x >= 0 && x < 1000\n"
+     "  ensures ret == x + 1\n{ ret x + 1 }\n"
+     "fn inc2(x:i64) -> i64\n  promise x >= 0 && x < 998\n"
+     "  ensures ret == x + 2\n{ y := inc(x); ret inc(y) }\n"
+     "fn main() !io { print(inc2(1)) }\n",
+     ["--prove"], 0, ""),
+    ("call-promise-fail",
+     "fn inc(x:i64) -> i64\n  promise x >= 0 && x < 1000\n"
+     "  ensures ret == x + 1\n{ ret x + 1 }\n"
+     "fn inc2(x:i64) -> i64\n  promise x >= 0 && x < 1000\n"
+     "  ensures ret == x + 2\n{ y := inc(x); ret inc(y) }\n"
+     "fn main() !io { print(inc2(1)) }\n",
+     ["--prove"], 1,
+     "promise of inc not proved at call site"),
+    ("call-unproved",
+     "fn g(x:i64) -> i64 { ret x + 1 }\n"
+     "fn f(x:i64) -> i64\n  promise x >= 0 && x < 1000\n"
+     "  ensures ret == x + 1\n{ y := g(x); ret y }\n"
+     "fn main() !io { print(f(1)) }\n",
+     ["--prove"], 1, "call to unproved fn g"),
+    ("division-half",
+     "fn half(a:i64) -> i64\n  promise a >= 0 && a <= 1000\n"
+     "  ensures ret >= 0 && ret * 2 <= a && a - ret * 2 <= 1\n"
+     "{ ret a / 2 }\nfn main() !io { print(half(7)) }\n",
+     ["--prove"], 0, ""),
+    ("division-by-zero",
+     "fn f(a:i64, b:i64) -> i64\n"
+     "  promise a >= 0 && a <= 1000\n  ensures ret >= 0\n"
+     "{ ret a / b }\nfn main() !io { print(f(1, 1)) }\n",
+     ["--prove"], 1,
+     "division by zero not proved impossible"),
+    ("modulo-sign",
+     "fn m(a:i64) -> i64\n  promise a <= 0 && a >= -1000\n"
+     "  ensures ret <= 0 && ret >= -2\n{ ret a % 3 }\n"
+     "fn main() !io { print(m(0 - 7)) }\n",
+     ["--prove"], 0, ""),
+    ("result-try",
+     "fn sdiv(a:i64, b:i64) -> !i64\n"
+     "  promise b >= 0 && a >= 0 && a <= 1000\n"
+     "  ensures (ok(ret) && ret >= 0) ||"
+     " (!ok(ret) && err(ret) == 1)\n"
+     "{ if b == 0 { ret err(1) } ret ok(a / b) }\n"
+     "fn use(a:i64, b:i64) -> !i64\n"
+     "  promise b >= 0 && a >= 0 && a <= 1000\n"
+     "  ensures (ok(ret) && ret >= 0) ||"
+     " (!ok(ret) && err(ret) == 1)\n"
+     "{ x := sdiv(a, b)?; ret ok(x) }\n"
+     "fn main() !io { print(1) }\n",
+     ["--prove"], 0, ""),
+    ("result-match",
+     "fn sdiv(a:i64, b:i64) -> !i64\n"
+     "  promise b >= 0 && a >= 0 && a <= 1000\n"
+     "  ensures (ok(ret) && ret >= 0) ||"
+     " (!ok(ret) && err(ret) == 1)\n"
+     "{ if b == 0 { ret err(1) } ret ok(a / b) }\n"
+     "fn use(a:i64, b:i64) -> i64\n"
+     "  promise b >= 0 && a >= 0 && a <= 1000\n"
+     "  ensures ret >= 0\n"
+     "{ x := match sdiv(a, b) { Ok(v) => v, Err(e) => e };"
+     " ret x }\n"
+     "fn main() !io { print(1) }\n",
+     ["--prove"], 0, ""),
+    ("call-recursion",
+     "fn down(n:i64) -> i64\n  promise n >= 0 && n <= 1000\n"
+     "  ensures ret >= 0\n"
+     "{ if n == 0 { ret 0 } m := down(n - 1); ret m }\n"
+     "fn main() !io { print(down(3)) }\n",
+     ["--prove"], 0, ""),
     ("bound-mutation",
      "fn f(n:i64) -> i64\n  promise n >= 0 && n <= 10\n"
      "  ensures ret >= 0\n"

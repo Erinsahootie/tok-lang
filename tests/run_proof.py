@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # GPL-3.0-or-later. Promise tests: phase-0 standalone checker
-# plus phase-1/2 tokc.py --prove (docs/PROOF.md). Both-compilers
+# plus phase-1/2/3 tokc.py --prove (docs/PROOF.md). Both-compilers
 # parity lives in tests/run_selfhost.py (prove/* cases).
 import subprocess, sys, tempfile, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "proof"))
@@ -296,6 +296,156 @@ stripped = tokprove.strip(LEDGER2 + TOTAL)
 case("phase2 tokprove strip removes invariants",
      "invariant" not in stripped and "promise" not in stripped
      and "ensures" not in stripped)
+
+
+# ---- phase 3: proved-fn calls, element mutation, division, !T
+P3 = """
+fn inc(x:i64) -> i64
+  promise x >= 0 && x < 1000
+  ensures ret == x + 1
+{ ret x + 1 }
+fn inc2(x:i64) -> i64
+  promise x >= 0 && x < 998
+  ensures ret == x + 2
+{
+  y := inc(x)
+  ret inc(y)
+}
+fn half(a:i64) -> i64
+  promise a >= 0 && a <= 1000
+  ensures ret >= 0 && ret * 2 <= a && a - ret * 2 <= 1
+{ ret a / 2 }
+fn bump(xs:[]i64, i:i64) -> i64
+  promise i >= 0 && i < len(xs) && each(xs) >= 0 &&
+          each(xs) <= 1000 && sum(xs) <= 1000
+  ensures ret >= 1 && sum(xs) <= 1000
+{
+  xs[i] += 1
+  ret xs[i]
+}
+fn sdiv(a:i64, b:i64) -> !i64
+  promise b >= 0 && a >= 0 && a <= 1000
+  ensures (ok(ret) && ret >= 0) || (!ok(ret) && err(ret) == 1)
+{
+  if b == 0 { ret err(1) }
+  ret ok(a / b)
+}
+fn use_div(a:i64, b:i64) -> !i64
+  promise b >= 0 && a >= 0 && a <= 1000
+  ensures (ok(ret) && ret >= 0) || (!ok(ret) && err(ret) == 1)
+{
+  x := sdiv(a, b)?
+  ret ok(x)
+}
+fn use_match(a:i64, b:i64) -> i64
+  promise b >= 0 && a >= 0 && a <= 1000
+  ensures ret >= 0
+{
+  x := match sdiv(a, b) { Ok(v) => v, Err(e) => e }
+  ret x
+}
+fn down(n:i64) -> i64
+  promise n >= 0 && n <= 1000
+  ensures ret >= 0
+{
+  if n == 0 { ret 0 }
+  m := down(n - 1)
+  ret m
+}
+fn main() !io { print(inc2(1)) }
+"""
+ok, err = proves(P3)
+case("phase3 calls/div/mutation/!T/match/recursion proved", ok)
+ok, err = proves(P3.replace("x < 998", "x < 1000"))
+case("phase3 call promise not proved at call site",
+     not ok and "promise of inc not proved at call site" in err)
+ok, err = proves("""
+fn f(xs:[]i64, i:i64) -> i64
+  promise i >= 0
+  ensures ret >= 0
+{ ret xs[i] }
+fn main() !io { print(1) }
+""")
+case("phase3 index bounds not proved",
+     not ok and "index bounds not proved" in err)
+ok, err = proves("""
+fn f(a:i64, b:i64) -> i64
+  promise a >= 0 && a <= 1000
+  ensures ret >= 0
+{ ret a / b }
+fn main() !io { print(1) }
+""")
+case("phase3 division by zero not proved impossible",
+     not ok and "division by zero not proved impossible" in err)
+ok, err = proves("""
+fn g(x:i64) -> i64 { ret x + 1 }
+fn f(x:i64) -> i64
+  promise x >= 0 && x < 1000
+  ensures ret == x + 1
+{
+  y := g(x)
+  ret y
+}
+fn main() !io { print(1) }
+""")
+case("phase3 call to unproved fn rejected",
+     not ok and "call to unproved fn g" in err)
+SUMAFTER = """
+fn total(xs:[]i64) -> i64
+  promise each(xs) >= 0 && each(xs) <= 1000 &&
+          sum(xs) <= 1000000
+  ensures ret == sum(xs)
+{
+  acc := 0
+  for x in xs invariant acc == seen { acc += x }
+  ret acc
+}
+fn bump_total(xs:[]i64, i:i64) -> i64
+  promise i >= 0 && i < len(xs) && each(xs) >= 0 &&
+          each(xs) <= 999 && sum(xs) <= 999999
+  ensures ret == sum(xs) + 1
+{
+  xs[i] += 1
+  y := total(xs)
+  ret y
+}
+fn main() !io { print(1) }
+"""
+ok, err = proves(SUMAFTER)
+case("phase3 mutation sum update + weakened each bound", ok)
+ok, err = proves("""
+fn m(a:i64) -> i64
+  promise a <= 0 && a >= -1000
+  ensures ret <= 0 && ret >= -2
+{ ret a % 3 }
+fn main() !io { print(1) }
+""")
+case("phase3 modulo sign proved", ok)
+# zero runtime cost with calls/div/mutation/!T clauses
+plain3 = "\n".join(l for l in P3.splitlines()
+                   if not _re.match(r"\s*(promise|ensures)\b", l)
+                   and "promise" not in l and "ensures" not in l)
+# multi-line clauses above leave continuation lines; use a
+# single-line-clause program for the asm comparison instead
+P3Z = """
+fn inc(x:i64) -> i64
+  promise x >= 0 && x < 1000
+  ensures ret == x + 1
+{ ret x + 1 }
+fn f(x:i64) -> i64
+  promise x >= 0 && x < 998
+  ensures ret == x + 2
+{
+  y := inc(x)
+  ret inc(y)
+}
+fn main() !io { print(f(1)) }
+"""
+plain3 = "\n".join(l for l in P3Z.splitlines()
+                   if not _re.match(r"\s*(promise|ensures)\b", l))
+case("phase3 zero runtime cost (asm identical)",
+     strip_c(tokc.compile_source(P3Z, "x86_64", prove=True)) ==
+     strip_c(tokc.compile_source(plain3, "x86_64")))
 
 
 bad = [n for n, ok in cases if not ok]

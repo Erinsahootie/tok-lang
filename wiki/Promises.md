@@ -47,15 +47,20 @@ fn transfer(bal:i64, amt:i64) -> i64
 
 ## Status
 
-**Phases 1-2 have landed in both compilers.** `tokc.py` and
+**Phases 1-3 have landed in both compilers.** `tokc.py` and
 `tokc.tok` parse `promise`/`ensures`/`invariant`, always
 shape-validate them (above), and prove them **before codegen**
 under `--prove`: struct invariants preserved, loop invariants
 by initiation/preservation/exit (for-cond = partial
 correctness only, termination not proved), linear arithmetic
 (exact Fourier–Motzkin), overflow obligations, counterexample
-on failure for i64-only fns, nonlinear terms and calls/element
-mutation in a proved body rejected honestly. Without
+on failure for i64-only fns, nonlinear terms rejected
+honestly. Phase 3: proved-fn calls (callee `promise` checked
+at the call site, `ensures` assumed; recursion is partial
+correctness), element mutation/reads with bounds proved and
+`sum` updated, division/modulo with nonzero divisor proved,
+and `!T` error returns (`ok(ret)`/`err(ret)` in clauses).
+Without
 `--prove` the proof is not run. Try it from a repo checkout:
 
 ```sh
@@ -66,7 +71,5 @@ All four ledger promises (supply conservation, no negative
 balances) prove; a false minting promise fails with a
 counterexample. (The phase 0 standalone checker
 `proof/tokprove.py` still exists — phase-0/1 subset; its
-`--strip` removes invariant clauses too.) Phase 3:
-proved-function calls, element mutation, division/modulo —
-still future. Full design: `docs/PROOF.md` and SPEC §6.4 in
+`--strip` removes invariant clauses too.) Full design: `docs/PROOF.md` and SPEC §6.4 in
 the repo.

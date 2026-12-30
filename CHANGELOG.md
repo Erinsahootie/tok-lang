@@ -3,12 +3,33 @@
 Tok uses semantic versioning, bumped by stage/round: **patch**
 (0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
 features, **major** (x.0.0) for breaking changes. The family
-version is **0.6.0** (tok-lang, tok-js, tok-native-ide,
+version is **0.7.0** (tok-lang, tok-tools, tok-native-ide,
 tok-web-ide), recorded in each repo's `VERSION` file — the
 single source of truth packaging and `--version` output are
-checked against (`tests/run_version.py`). tok-tools (0.6.0)
-and tok-ui (0.3.0) carry their own stage numbers and are
-never downgraded to match the family.
+checked against (`tests/run_version.py`). tok-js (0.8.0) and
+tok-ui carry their own stage numbers and are never downgraded
+to match the family.
+
+## 0.7.0 — 2026-12-30
+
+- Promises phase 3 (Erin 2026-12-30): proved-fn calls (whole
+  right-hand side of decl/assign/`ret`; callee `promise`
+  checked at the call site, `ensures` assumed, disjunctive
+  arms branched; mutation frame havoc; recursion partial
+  correctness), element mutation/reads (`xs[i] += v`, bounds
+  proved, `sum` updated, `each` bounds kept or weakened by
+  the delta), division/modulo in the body (nonzero divisor
+  and no `i64lo / -1` proved; constant divisor exact), and
+  `!T` params/return (`ok(ret)`/`err(ret)` in clauses;
+  `ok(v)`/`err(c)`/`?`/`match` in the body; `!struct`
+  invariant on the ok path) — in **both compilers** under
+  `--prove`, always shape-validated without it. Zero runtime
+  cost: proved assembly identical modulo source comments.
+  Bootstrap fixpoint byte-identical; prove parity cases in
+  `tests/run_selfhost.py`, compiler cases in
+  `tests/run_proof.py` (36/36). Standalone `proof/tokprove.py`
+  remains the phase-0/1 subset checker. Family version
+  bumped to **0.7.0**; sibling repos swept to 0.7.0.
 
 ## 0.6.0 — 2026-12-29
 

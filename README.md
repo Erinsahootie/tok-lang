@@ -59,11 +59,12 @@ Tok's main selling features, in order:
    not tested, not sampled, proved, or it does not ship —
    including that nothing overflows i64 on the way. Checking is
    compile-time only: **zero runtime cost** — emitted assembly
-   is identical modulo source comments. **Phases 1-2 have landed
+   is identical modulo source comments. **Phases 1-3 have landed
    in both compilers**: `tokc.py` and `tokc.tok` parse
    `promise`/`ensures`/`invariant` (reserved keywords; `extern
    fn` clauses rejected), always shape-validate them (pure
-   non-`!io`; `i64`/`[]i64`/struct params and return; `ensures`
+   non-`!io`; `i64`/`[]i64`/struct/`!T` params and return;
+   `ensures`
    required with `promise`; linear subset; `sum(xs)`/`each(xs)`
    promise-only), and prove them before codegen under `--prove`
    (struct invariant assumed on entry, proved on exit even
@@ -72,9 +73,9 @@ Tok's main selling features, in order:
    no proof runs; a false promise fails with a counterexample
    for i64-only fns). Try `python3 tokc.py
    proof/examples/ledger.tok --prove` — supply conservation, no
-   negative balances, all proved. Honest bound: phase 3
-   proved-fn calls / element mutation / division are still
-   future. Design, phases, and what a proof does not prove:
+   negative balances, all proved. Phase 3 has landed:
+   proved-fn calls, element mutation, division/modulo, and
+   `!T` error returns, all proved the same way. Design, phases, and what a proof does not prove:
    [`docs/PROOF.md`](docs/PROOF.md).
 
 **Learn Tok:** [Programming in Tok](book/Programming-in-Tok.md)
@@ -86,7 +87,7 @@ GitHub wiki).
 
 ## Where Tok sits now
 
-Family version **0.6.0** (semantic versioning bumped by
+Family version **0.7.0** (semantic versioning bumped by
 stage: patch = small bugfixes, minor = bigger features,
 major = breaking). Since the v0.2.0 packaged release, `main`
 has gained the `riscv64-linux` and `wasm` targets, math
@@ -199,7 +200,7 @@ not. The arm64 `tokc` binary cannot itself emit arm64 yet
 `--target arm64-macos`).
 
 Then `tokc /usr/share/doc/tok/examples/hello.tok --target x86_64 --exe -o hello && ./hello.elf`.
-Current version: **0.6.0** (see `VERSION` and `CHANGELOG.md`).
+Current version: **0.7.0** (see `VERSION` and `CHANGELOG.md`).
 Tok uses semantic versioning bumped by stage/round: patch for
 small bugfixes, minor for bigger features, major for breaking;
 the whole family shares one version. `tokc --version` (and
