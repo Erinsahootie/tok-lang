@@ -126,6 +126,28 @@ C-compatible layout, values copy on assignment/passing/return,
 `match` must be exhaustive (or end with `_`). `addr(p)` hands a
 struct to C as a real pointer. See `examples/structs.tok`.
 
+## Promises — math proofing for security (phase 0)
+
+New, and one of Tok's main selling features alongside saving
+tokens, tok-tools, and tok-ui: a function states a `promise`
+(what the caller guarantees) and `ensures` (what it guarantees
+back, `ret` = result), and a checker proves it for every input
+before the code runs — overflow-freedom included, compile-time
+only, zero runtime cost. Phase 0 checker `proof/tokprove.py` is
+built (ledger supply conservation PROVED, false minting caught
+with a counterexample); neither compiler accepts promises yet,
+so the fragment below will not compile with `tokc` today. See
+[[Promises]].
+
+```
+fn transfer(bal:i64, amt:i64) -> i64
+  promise amt >= 0 && amt <= bal
+  ensures ret == bal - amt && ret >= 0
+{
+  ret bal - amt
+}
+```
+
 ## What is not there yet
 
 Raw pointers

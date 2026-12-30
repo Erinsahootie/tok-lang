@@ -5,4 +5,5 @@
 - [[Language Tour]]
 - [[Reference]]
 - [[Self-Hosting]]
+- [[Promises]]
 - [[FAQ]]

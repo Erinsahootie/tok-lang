@@ -142,6 +142,20 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
   131072 and functions/declared types/globals/fn types at
   1024 each — always a clean compile error, never a crash.
 
+## Promises checker (phase 0)
+
+```
+python3 proof/tokprove.py FILE.tok [--strip]
+```
+
+Proves `promise`/`ensures` clauses (math proofing for security;
+SPEC §6.4, `docs/PROOF.md`) for pure i64 functions: linear
+arithmetic, overflow obligations, counterexample on failure.
+Compile-time only, zero runtime cost. Neither compiler accepts
+promises yet — `--strip` emits plain Tok that compiles today.
+One of Tok's main selling features, with saving tokens,
+tok-tools, and tok-ui. See [[Promises]].
+
 ## Optimiser (default on)
 
 Constant folding, dead-code/function elimination, small

@@ -58,6 +58,18 @@ Appendix D: Trap messages and compiler flags
 
 ## Chapter 1: Why Tok exists
 
+Tok's main selling features, up front: **saving tokens** (fewest
+tokens, one way to do each thing, nothing implicit — an AI author
+spends less and errs less, and you read it back cheaper);
+**tok-tools** (25 token-saving AI tools written in Tok itself,
+plus a 28-tool MCP server, for working on any codebase);
+**tok-ui** (a token-lean UI framework in Tok — one source to
+HTML+CSS, a native scene, and a draw list every host paints the
+same way); and **promises**, math proofing for security — code
+states a promise, a computer proves it before the code runs,
+compile-time only, zero runtime cost (Chapter 18: phase 0 checker
+built, not in the compilers yet, honestly labelled).
+
 Most programming languages were designed for human authors typing at
 human speed. Tok was designed for a different author: an AI. That one
 decision explains almost everything about it.
@@ -2307,6 +2319,32 @@ nothing is silently absent. This chapter is that list, so you never
 waste an afternoon looking for a feature that does not exist yet.
 Anything described here is **[spec]** — designed, not implemented —
 and code fragments showing it will not compile today.
+
+- **Promises — math proofing for security (phase 0 built).** A
+  function states what the caller must guarantee (`promise`) and
+  what it guarantees back (`ensures`, `ret` = the result), and a
+  checker proves it for every input before the code runs —
+  including that nothing overflows. Compile-time only, zero
+  runtime cost: proved code is exactly the code you'd compile
+  today. (Plain fence below, not a `tok` program: neither compiler
+  accepts promises yet.)
+
+  ```
+  fn transfer(bal:i64, amt:i64) -> i64
+    promise amt >= 0 && amt <= bal
+    ensures ret == bal - amt && ret >= 0
+  {
+    ret bal - amt
+  }
+  ```
+
+  Phase 0 is real: `proof/tokprove.py` proves the ledger example
+  (`proof/examples/ledger.tok` — supply conservation, no negative
+  balances) and catches a false minting promise with a
+  counterexample; `tests/run_proof.py` 10/10. Phase 1 folds
+  `--prove` into both compilers. Full design: `docs/PROOF.md`.
+  A proof proves the promise you wrote — writing promises worth
+  proving is the discipline.
 
 - **Floats** (`f32`, `f64`, IEEE). Integer, bool, slice, and
   struct/enum only, for now. There are no float literals; `1.5` is a

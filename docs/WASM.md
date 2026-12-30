@@ -253,3 +253,17 @@ emulator example `examples/chip8.tok`).
   literals. Wasm globals in `tokc.tok` allocate lazily
   only for `--target wasm`, so native self-compilation
   keeps its 64 MiB arena headroom.
+
+---
+
+**Tok's main selling features:** **saving tokens** (fewest tokens,
+one way to do each thing, nothing implicit, no undefined
+behaviour); **tok-tools** (25 token-saving AI tools written in Tok
++ a 28-tool MCP server — context packing, indexing, digesting,
+patching, proof receipts); **tok-ui** (token-lean UI framework in
+Tok — one source to HTML+CSS, native scene, and a draw list every
+host paints the same way); and **promises** (new: math proofing
+for security — `promise`/`ensures` clauses proved before the code
+runs, compile-time only, zero runtime cost and zero wasm size; phase 0 checker
+`proof/tokprove.py` built, not in either compiler yet). See
+`README.md` and `docs/PROOF.md`.

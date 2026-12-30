@@ -113,6 +113,26 @@ binaries run locally on macOS; distributing to other Macs needs
 Developer ID signing + notarisation, or users right-click-open /
 `xattr -dr com.apple.quarantine` them.
 
+## What are Tok's main selling features?
+
+**Saving tokens** (fewest tokens, one way, nothing implicit),
+**tok-tools** (25 token-saving AI tools written in Tok + a
+28-tool MCP server), **tok-ui** (token-lean UI in Tok: one source
+to HTML+CSS, native scene, shared draw list), and **promises**
+(math proofing for security, below).
+
+## What are promises? Do they slow Tok down?
+
+Math proofing for security: state a `promise`/`ensures` on a
+function, a computer checks a mathematical proof before the code
+runs — every input, overflow included, or it does not ship. No
+slowdown: checking is compile-time only, zero runtime cost,
+proved code compiles to exactly today's code. Phase 0 checker
+(`proof/tokprove.py`, ledger supply conservation PROVED) is
+built; neither compiler accepts promises yet — phase 1 is
+`--prove` in both. A proof proves the promise you wrote, not key
+management or governance. See [[Promises]].
+
 ## Where do I learn it?
 
 [[Getting Started]], then [[Language Tour]]. Thoroughly: the two

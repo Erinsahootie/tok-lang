@@ -82,3 +82,17 @@ first; homebrew-core has notability rules this would not meet yet):
    executed on Apple Silicon).
 2. Decide the signing/notarisation story for the native binaries
    (ad-hoc signed only today).
+
+---
+
+**Tok's main selling features:** **saving tokens** (fewest tokens,
+one way to do each thing, nothing implicit, no undefined
+behaviour); **tok-tools** (25 token-saving AI tools written in Tok
++ a 28-tool MCP server — context packing, indexing, digesting,
+patching, proof receipts); **tok-ui** (token-lean UI framework in
+Tok — one source to HTML+CSS, native scene, and a draw list every
+host paints the same way); and **promises** (new: math proofing
+for security — `promise`/`ensures` clauses proved before the code
+runs, compile-time only, zero runtime cost; phase 0 checker
+`proof/tokprove.py` built, not in either compiler yet). See `README.md` and `docs/PROOF.md`. Promises phase 0 and
+tok-ui are not in the macOS tarballs yet; tok-tools are.

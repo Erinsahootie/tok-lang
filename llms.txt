@@ -9,7 +9,17 @@
 > Linux sandbox, NOT yet run on real Windows/a real Mac).
 > Self-hosting: the compiler exists in Python (tokc.py) and in Tok
 > (tokc.tok), byte-identical bootstrap fixpoint; both emit
-> every target including arm64-macos. MIT licence.
+> every target including arm64-macos. GPL-3.0-or-later licence.
+
+Main selling features: saving tokens (fewest tokens, one way,
+nothing implicit); tok-tools (25 token-saving AI tools in Tok +
+28-tool MCP); tok-ui (token-lean UI in Tok: HTML+CSS / native
+scene / shared draw list); promises (math proofing for security:
+promise/ensures proved before code runs, compile-time only, zero
+runtime cost; phase 0 checker proof/tokprove.py built+pushed,
+ledger PROVED, tests/run_proof.py 10/10; DO NOT EMIT
+promise/ensures for tokc.py/tokc.tok yet — neither accepts them;
+docs/PROOF.md, SPEC 6.4).
 
 If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is

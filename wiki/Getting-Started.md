@@ -180,3 +180,16 @@ semicolon and no format string, because `print` knows the type of
 what you hand it.
 
 Next: [[Language Tour]].
+
+Tok's main selling features: **saving tokens**, **tok-tools**
+(25 token-saving AI tools in Tok + 28-tool MCP), **tok-ui**
+(token-lean UI in Tok), and **promises** — math proofing for
+security, proved before code runs, zero runtime cost (phase 0
+checker; not in the compilers or packages yet). Try the checker
+from a repo checkout, one command:
+
+```sh
+python3 proof/tokprove.py proof/examples/ledger.tok
+```
+
+All four ledger promises print `PROVED`. See [[Promises]].

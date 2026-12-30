@@ -18,7 +18,12 @@ welcome; these rules keep it Tok.
    signatures (`!io`).
 5. **Predictable assembly.** Output stays source-annotated;
    optimisations that remove code say so in a comment.
-6. **Spec and subset stay honest.** Anything designed but not
+6. **Promises prove, or they don't ship.** Security/correctness
+   promises (`promise`/`ensures`, `docs/PROOF.md`) are proved
+   mathematically before code runs, compile-time only, zero
+   runtime cost. Never weaken the checker to make a promise pass;
+   an unprovable promise is an error with a counterexample.
+7. **Spec and subset stay honest.** Anything designed but not
    implemented is marked **[spec]** in `SPEC.md` and listed in
    §11. Never document a feature as working before tests prove it.
 
@@ -32,7 +37,10 @@ welcome; these rules keep it Tok.
   `--no-opt`; error cases check the exact rejection message;
   trap cases check runtime behaviour.
 - Update `SPEC.md`, `README.md`, the books in `book/`, and the
-  wiki pages in `wiki/` if behaviour or syntax changes. Every
+  wiki pages in `wiki/` if behaviour or syntax changes. The main
+  selling features — saving tokens, tok-tools, tok-ui, and
+  promises — stay front and centre in all of them, stated only as
+  strongly as the tests prove. Every
   complete Tok program in the docs must compile and run.
 - Run the full suites before submitting:
 
@@ -61,6 +69,6 @@ modules, and named arenas are specified in `SPEC.md` §11.
 
 ## Licence
 
-Tok is released under the [MIT licence](LICENSE). By
+Tok is released under the [GPL-3.0-or-later licence](LICENSE). By
 contributing, you agree your contributions are licensed the
 same way.

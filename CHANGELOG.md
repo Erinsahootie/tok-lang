@@ -12,6 +12,13 @@ never downgraded to match the family.
 
 ## Unreleased
 
+- Docs: every `.md` in the repo (README, SPEC, AGENTS,
+  CONTRIBUTING, both books, wiki incl. new Promises page,
+  packaging, design docs) updated with promises and with the main
+  selling features stated up front: **saving tokens, tok-tools,
+  tok-ui, and promises** (math proofing for security). Stale MIT
+  licence lines corrected to GPL-3.0-or-later.
+
 - Promises phase 0 (Erin 2026-12-29, Rattle-style math proofing):
   scope `docs/PROOF.md`, standalone checker `proof/tokprove.py`
   (pure i64, linear arithmetic, exact Fourier–Motzkin, overflow

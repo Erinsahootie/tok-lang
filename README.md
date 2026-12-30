@@ -13,6 +13,59 @@ yet executed on Apple Silicon), and WebAssembly — see the
 target matrix below. Full design in
 [SPEC.md](SPEC.md).
 
+## Why Tok — the main selling features
+
+Tok's main selling features, in order:
+
+1. **Saving tokens.** Tok is designed for an AI author: fewest
+   tokens, one way to do each thing, nothing implicit, no undefined
+   behaviour, effects in the signature, predictable
+   source-annotated assembly. Every token saved is money, context,
+   and one less chance to make a mistake — and the same program is
+   cheaper to read back, review, and maintain.
+2. **[tok-tools](https://github.com/Erinsahootie/tok-tools) — token
+   saving for the whole workflow, not just the code.** 25 tools
+   written in Tok itself (context packing, indexing, log digesting,
+   anchored patching, proof receipts, skeletons/slices, re-read
+   guards, token counting, dedup, and more) plus a 28-tool MCP
+   server, so an AI working on *any* codebase spends its context on
+   the work, not on re-reading files and logs.
+3. **tok-ui — interfaces in the same token-lean language.** A small,
+   fast, opinionated UI framework written in Tok: one source
+   compiles to HTML+CSS for the browser, a native scene, and a
+   paint-only draw list that browser canvas, Pluto, the rustos
+   framebuffer, and RustV bare metal all paint the same way.
+   42 primitives, Bright & Cool identity, Tok Mono + Sightline
+   house fonts.
+4. **Promises — math proofing for security (new).** Code states a
+   security/correctness promise and a computer checks a
+   mathematical proof *before the code runs* (Rattle-style,
+   Erin 2026-12-29):
+
+   ```
+   fn transfer(bal:i64, amt:i64) -> i64
+     promise amt >= 0 && amt <= bal
+     ensures ret == bal - amt && ret >= 0
+   {
+     ret bal - amt
+   }
+   ```
+
+   `promise` is what the caller must guarantee; `ensures` is what
+   the function guarantees back (`ret` is the result). The checker
+   proves it for *every* input satisfying the promise — not tested,
+   not sampled, proved, or it does not ship — including that
+   nothing overflows i64 on the way. Checking is compile-time only:
+   **zero runtime cost**, proved code compiles to exactly the code
+   it compiles to today. Phase 0 is built and pushed: the
+   standalone checker `proof/tokprove.py`, the ledger example
+   (`proof/examples/ledger.tok` — supply conservation, no negative
+   balances, all PROVED), and `tests/run_proof.py` 10/10, including
+   a false minting promise caught with a counterexample. Honest
+   bound: promises are **not in either compiler yet** — phase 1
+   folds `--prove` into `tokc.py` *and* `tokc.tok`. Design, phases,
+   and what a proof does not prove: [`docs/PROOF.md`](docs/PROOF.md).
+
 **Learn Tok:** [Programming in Tok](book/Programming-in-Tok.md)
 is a thorough, friendly book for humans, with exercises and
 solutions. [Tok for AI](book/Tok-for-AI.md) is a dense reference
@@ -232,7 +285,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) — note the compiler
 exists twice (`tokc.py` and self-hosted `tokc.tok`), and a
 language change must land in both with the bootstrap fixpoint
 intact — no exceptions: both compilers emit every target,
-including `arm64-macos`. Tok is released under the [MIT licence](LICENSE).
+including `arm64-macos`. Tok is released under the [GPL-3.0-or-later licence](LICENSE) — keeping stuff open over maximum adoption (Erin, 2026-12-23).
 
 ## The language in one screen
 

@@ -183,3 +183,16 @@ tok-ide tok-mcp` from
 MIT licence. Packages are unsigned (no signing key yet) — your
 package manager may warn; the SHA256SUMS file is the integrity
 check for this release.
+
+---
+
+**Since this release (unreleased):** promises — math proofing for
+security (`promise`/`ensures` proved before code runs,
+compile-time only, zero runtime cost; phase 0 checker
+`proof/tokprove.py`, ledger supply conservation PROVED, not in
+either compiler or any package yet). Tok's main selling features,
+stated up front everywhere now: **saving tokens**, **tok-tools**
+(25 token-saving AI tools in Tok + 28-tool MCP), **tok-ui**
+(token-lean UI in Tok), and **promises**. Licence is now
+GPL-3.0-or-later (changed after v0.3.0; the MIT line above is
+this release's historical licence).

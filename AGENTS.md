@@ -10,7 +10,13 @@ Linux under the bundled emulator — QEMU/hardware owed) and
 x86-64 Linux proven by running, Windows/macOS x86-64 proven
 on GitHub runners (v0.2.0
 release smoke), macOS arm64 cross-built not executed; wasm proven under Node + tok-wasm JIT/fallback in the sandbox (docs/WASM.md). Self-hosting
-(both compilers emit every target, arm64 included). MIT.
+(both compilers emit every target, arm64 included).
+GPL-3.0-or-later. Main selling features: **saving tokens**,
+**tok-tools** (25 token-saving AI tools in Tok + 28-tool MCP),
+**tok-ui** (token-lean UI in Tok: HTML+CSS / native scene / shared
+draw list), and **promises** (math proofing for security, § below).
+Keep all four front and centre in docs; never claim more than the
+tests prove.
 
 ## Targets
 
@@ -36,6 +42,19 @@ signing + notarisation or right-click-open /
 arm64 macOS has executed — cross-built/verified only. Both
 compilers emit `arm64-macos`; variadic `extern fn` is
 unsupported there.
+
+## Promises (math proofing for security)
+
+`promise`/`ensures` clauses on a fn signature, proved before the
+code runs, compile-time only, zero runtime cost (`docs/PROOF.md`,
+SPEC §6.4). Phase 0 built+pushed: `proof/tokprove.py` (pure i64,
+linear arithmetic, overflow obligations, counterexamples),
+`proof/examples/ledger.tok`, `tests/run_proof.py` 10/10.
+**DO NOT EMIT `promise`/`ensures` in code meant for `tokc.py` or
+`tokc.tok`** — neither compiler accepts them yet; check promise
+files with `python3 proof/tokprove.py FILE.tok`, or `--strip` to
+plain Tok. Phase 1 = `--prove` in BOTH compilers + fixpoint +
+SPEC/books, like every language change.
 
 ## Before writing Tok
 

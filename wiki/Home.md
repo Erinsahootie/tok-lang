@@ -14,6 +14,23 @@ Apple Silicon. [v0.2.0 is released](https://github.com/Erinsahootie/tok-lang/rel
 The name is *tok*, as in token — the unit the language is designed
 to spend carefully.
 
+## Why Tok — the main selling features
+
+1. **Saving tokens** — fewest tokens, one way to do each thing,
+   nothing implicit, no undefined behaviour. Cheaper to write,
+   read back, and review.
+2. **tok-tools** — 25 token-saving AI tools written in Tok
+   (context packing, indexing, digesting, patching, proof
+   receipts…) + a 28-tool MCP server, for any codebase.
+3. **tok-ui** — token-lean UI framework in Tok: one source to
+   HTML+CSS, a native scene, and a draw list every host paints
+   the same way.
+4. **Promises — math proofing for security (new)** — state a
+   `promise`/`ensures`, a computer proves it before the code runs,
+   compile-time only, zero runtime cost. Phase 0 checker built
+   (ledger supply conservation PROVED); not in either compiler
+   yet. See [[Promises]].
+
 Current version: **0.4.2** — semantic versioning by stage/round
 (patch = fixes, minor = feature stage, major = breaking), one
 version across the family in each repo's `VERSION` file;

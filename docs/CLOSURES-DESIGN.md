@@ -68,3 +68,17 @@ callback), run native + wasm + riscv64-linux in the suites.
   + linked only, platform suite), bare-metal risky run
   (rv64-emu missing in the sandbox; riscv64-linux run under
   the bundled emulator instead), on-box run on Joel's box.
+
+---
+
+**Tok's main selling features:** **saving tokens** (fewest tokens,
+one way to do each thing, nothing implicit, no undefined
+behaviour); **tok-tools** (25 token-saving AI tools written in Tok
++ a 28-tool MCP server — context packing, indexing, digesting,
+patching, proof receipts); **tok-ui** (token-lean UI framework in
+Tok — one source to HTML+CSS, native scene, and a draw list every
+host paints the same way); and **promises** (new: math proofing
+for security — `promise`/`ensures` clauses proved before the code
+runs, compile-time only, zero runtime cost; phase 0 checker
+`proof/tokprove.py` built, not in either compiler yet). See
+`README.md` and `docs/PROOF.md`.

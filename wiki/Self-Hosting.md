@@ -67,6 +67,14 @@ Windows, ld64.lld / Xcode clang for macOS). No parity
 exceptions: `arm64-macos` codegen is in both compilers
 (cross-built/verified only, not executed yet).
 
+Promises (math proofing for security — `promise`/`ensures`
+proved before code runs, zero runtime cost; one of Tok's main
+selling features with saving tokens, tok-tools, and tok-ui) are
+phase 0 today: standalone checker `proof/tokprove.py`, in neither
+compiler yet. Phase 1 follows the self-hosting rule exactly:
+`--prove` lands in `tokc.py` AND `tokc.tok`, fixpoint
+byte-identical, or it does not count as landed.
+
 The proof is a test suite: `python3 tests/run_selfhost.py`
 (67 checks: fixpoint, examples compiled by the self-hosted
 compiler for the proven targets and run, error cases rejected).

@@ -8,6 +8,12 @@ for five targets (matrix below): **RISC-V (RV64IM)** bare-metal,
 **x86-64 Linux**, **x86-64 Windows**, and **x86-64/arm64 macOS**
 (x86-64 assembly is GAS, Intel syntax).
 
+The main selling features are **saving tokens** (this spec),
+**tok-tools** (25 token-saving AI tools written in Tok + a 28-tool
+MCP server), **tok-ui** (token-lean UI framework in Tok: one source
+to HTML+CSS, native scene, and a shared draw list), and
+**promises** — math proofing for security (§6.4, phase 0).
+
 Name: *tok*, as in token — the unit the language is designed to
 spend carefully. Source files end in `.tok`; the compiler is `tokc`.
 
@@ -493,6 +499,49 @@ handlers[i](x)                   // index/return-value call
   *i*, and indirect calls are `call_indirect` with signature
   `(sret?, env, args…)`. Both compilers emit byte-identical
   modules, closures included (`docs/WASM.md`).
+
+### 6.4 Promises: math proofing for security **[spec — phase 0 checker built]**
+
+A function may state a security/correctness promise on its
+signature, and a checker proves it mathematically **before the
+code runs** (Rattle-style; Erin 2026-12-29; full design in
+`docs/PROOF.md`):
+
+```
+fn transfer(bal:i64, amt:i64) -> i64
+  promise amt >= 0 && amt <= bal
+  ensures ret == bal - amt && ret >= 0
+{
+  ret bal - amt
+}
+```
+
+- `promise` (precondition): what the caller must guarantee.
+  `ensures` (postcondition): what the function guarantees back;
+  `ret` names the return value. Both are ordinary Tok boolean
+  expressions — one way, token-lean, no proof scripts.
+- The checker proves, for **every** input satisfying `promise`,
+  every path through the body satisfies `ensures`, **and** every
+  intermediate and the result stay inside i64 range (Tok wraps on
+  overflow, so a proof without overflow-freedom would lie). An
+  unprovable promise is an error, with a counterexample when one
+  is findable.
+- Checking is compile-time only: **zero runtime cost**; proved
+  code compiles to exactly the code it compiles to without
+  promises. A proof proves the promise written, nothing else —
+  not key management, governance, or whether the promise captured
+  what you wanted.
+- **Status, honestly:** phase 0 is built and pushed — standalone
+  checker `proof/tokprove.py` (pure i64 fns, linear arithmetic,
+  exact rational Fourier–Motzkin, overflow obligations,
+  counterexamples; nonlinear terms rejected, not approximated),
+  `proof/examples/ledger.tok` (supply conservation proved),
+  `tests/run_proof.py` 10/10. `--strip` emits plain Tok today's
+  compilers accept unchanged. Promises are **not yet accepted by
+  `tokc.py` or `tokc.tok`**; phase 1 is `--prove` in both
+  compilers with the fixpoint intact, phase 2 struct/loop
+  invariants and `sum(xs)`, phase 3 proved-fn calls. Until phase
+  1 lands this section is **[spec]**, listed in §11.
 
 ## 7. Memory: arenas **[subset, simplified]**
 
@@ -1003,7 +1052,9 @@ classes, exceptions, GC, borrow checker, `goto`, fallthrough
 switch, format strings. Each omission removes a choice an author
 could make inconsistently and a class of bugs that comes with it.
 
-In the spec but **not yet in the subset**: `ptr T`
+In the spec but **not yet in the subset**: promises
+(`promise`/`ensures`, §6.4 — phase 0 standalone checker built,
+neither compiler accepts them yet), `ptr T`
 (pointers are `i64` + `addr()` today, §9),
 named arenas with free,
 slices/arrays of `!T`, more than 6 (x86-64) / 8 (RISC-V)

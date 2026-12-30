@@ -6,7 +6,7 @@ proof **before the code runs**. Fuck yeah. This is that, for Tok.
 
 ## The idea in one screen
 
-```tok
+```
 fn transfer(bal:i64, amt:i64) -> i64
   promise amt >= 0 && amt <= bal
   ensures ret == bal - amt && ret >= 0
@@ -68,7 +68,7 @@ worth proving; the checker makes them stick.
 
 ## Phases
 
-- **Phase 0 (this slice, local)**: standalone checker
+- **Phase 0 (built and pushed 2026-12-29)**: standalone checker
   `proof/tokprove.py`. Pure i64 fns, linear arithmetic
   (+, -, constant multiply), comparisons, `&&`/`||`/`!`,
   `if`/`else`, locals, multiple `ret`s. Exact rational
@@ -106,6 +106,9 @@ worth proving; the checker makes them stick.
 
 ## Status
 
-Phase 0 built and tested locally 2026-12-29 (see
-`tests/run_proof.py`). Not pushed, not in either compiler yet.
-Push/merge needs Erin's word, then phase 1 both-compilers work.
+Phase 0 built, tested (`tests/run_proof.py` 10/10), and pushed
+2026-12-29 (tok-lang `9a8c44bf`). Not in either compiler yet;
+phase 1 is both-compilers `--prove` work. Promises are one of
+Tok's main selling features, alongside saving tokens, tok-tools,
+and tok-ui — stated that way in README, SPEC, both books, and
+the wiki.
