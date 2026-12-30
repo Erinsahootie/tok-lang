@@ -9,7 +9,7 @@ design. Every ```tok block below is a complete program; plain fences are
 fragments. Generate only what this file marks implemented. Main selling features: **saving tokens** (this book), **tok-tools** (25
 token-saving AI tools in Tok + 28-tool MCP — use them),
 **tok-ui** (token-lean UI in Tok), **promises** (math proofing
-for security — §18, phase 1: EMIT allowed, prove with `--prove`).
+for security — §18, phases 1-2: EMIT allowed, prove with `--prove`).
 
 ```tok
 fn sum(xs:[]i64) -> i64 {
@@ -143,7 +143,7 @@ depth (§3); string building via arena buffer (§13).
 
 - Comments `//` to end of line. No block comments.
 - Identifiers `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else for in
-  break continue true false extern export struct enum match promise ensures` (`extern fn`/`export fn` C interop IS
+  break continue true false extern export struct enum match promise ensures invariant` (`extern fn`/`export fn` C interop IS
   implemented — see the note below this list).
   Type/builtin names (`i64 i32 u8 bool print len alloc sub readfile
   writefile nargs arg exit eprint`) are contextual identifiers; defining a
@@ -1136,34 +1136,62 @@ rationale and the full future spec (structs, match, errors, extern,
 named arenas) are in `SPEC.md`; when SPEC and this file disagree about
 what compiles today, this file (the subset) wins.
 
-## 18. Promises — math proofing for security [phase 1, EMIT with --prove]
+## 18. Promises — math proofing for security [phases 1-2, EMIT with --prove]
 
-`promise`/`ensures` on a fn signature, proved before code runs,
-compile-time only, zero runtime cost (SPEC §6.4, `docs/PROOF.md`):
+`promise`/`ensures` on a fn signature plus struct/loop
+`invariant` clauses, proved before code runs, compile-time
+only, zero runtime cost (SPEC §6.4, `docs/PROOF.md`):
 
 ```
-fn transfer(bal:i64, amt:i64) -> i64
-  promise amt >= 0 && amt <= bal
-  ensures ret == bal - amt && ret >= 0
+struct Ledger { supply:i64, a:i64, b:i64,
+  invariant supply == a + b && a >= 0 && b >= 0 }
+fn transfer(p:Ledger, amt:i64) -> Ledger
+  promise amt >= 0 && amt <= p.a
+  ensures ret.supply == p.supply && ret.a == p.a - amt &&
+          ret.b == p.b + amt
 {
-  ret bal - amt
+  q := p
+  q.a -= amt
+  q.b += amt
+  ret q
+}
+fn total(xs:[]i64) -> i64
+  promise each(xs) >= 0 && sum(xs) <= 1000000
+  ensures ret == sum(xs) && ret >= 0
+{
+  acc := 0
+  for x in xs invariant acc == seen && acc >= 0 { acc += x }
+  ret acc
 }
 ```
 
-Status: **phase 1 landed in both compilers — EMIT allowed.**
-`promise`/`ensures` are reserved keywords, parsed by `tokc.py`
-AND `tokc.tok` after the effect, before the body, each at most
-once; `extern fn` rejected. Clauses are **always
+Status: **phases 1-2 landed in both compilers — EMIT allowed.**
+`promise`/`ensures`/`invariant` are reserved keywords, parsed
+by `tokc.py` AND `tokc.tok` (fn clauses after the effect,
+before the body, each at most once; one struct invariant after
+the fields; loop invariant before the loop body; `extern fn`
+clauses rejected). Clauses/invariants are **always
 shape-validated** (even without `--prove`): pure non-`!io` fn,
-`i64` params + return, `ensures` required, variables = params
-(plus `ret` in `ensures`), linear subset only. Compile with
-`--prove` (either compiler) to prove before codegen: pure `i64`
-body subset `ret`/decl/`=`/`+=`/`-=`/`*=`/`if`-`else`, linear
-arithmetic (Fourier–Motzkin), overflow obligations,
-counterexample on failure, nonlinear rejected. Without
+params/return `i64`/`[]i64`/struct-of-`i64`/`[]i64`-fields,
+`ensures` required with `promise`, linear subset, invariant
+typechecked in scope (ghost `seen`/`count` only in a for-slice
+invariant; element var not referenceable there). Clause atoms:
+params, `p.field`, `ret`/`ret.field`, `sum(xs)`, `len(xs)`,
+`each(xs)` as a top-level conjunct comparison; `sum`/`each`
+promise-only in ordinary code unless shadowed by a user fn;
+`ensures` params mean entry values. Compile with `--prove`
+(either compiler) to prove before codegen: struct invariant
+assumed on entry, proved on exit even without clauses; loop
+invariants by initiation/preservation/exit (for-cond partial
+correctness only, termination NOT proved; no
+`ret`/`break`/`continue` in a proved loop; loop without
+invariant, element mutation, bound/slice mutation, and calls
+in a proved body rejected); linear arithmetic
+(Fourier–Motzkin), overflow obligations on every intermediate,
+counterexample for i64-only fns, nonlinear rejected. Without
 `--prove` the proof is NOT run — always pass it for promise
 code. Zero runtime cost: assembly identical modulo source
 comments. Ledger example: `python3 tokc.py
-proof/examples/ledger.tok --prove`. Still future, DO NOT EMIT:
-phase 2 struct/loop invariants + `sum(xs)`, phase 3 proved-fn
-calls.
+proof/examples/ledger.tok --prove`. Still future, DO NOT EMIT
+in a proved fn: phase 3 proved-fn calls, element mutation,
+division/modulo in promises.

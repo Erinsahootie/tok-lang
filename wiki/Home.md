@@ -26,12 +26,13 @@ to spend carefully.
    HTML+CSS, a native scene, and a draw list every host paints
    the same way.
 4. **Promises — math proofing for security (new)** — state a
-   `promise`/`ensures`, a computer proves it before the code runs,
-   compile-time only, zero runtime cost. Phase 1 landed in both
-   compilers: `--prove` proves before codegen (ledger supply
-   conservation proved). See [[Promises]].
+   `promise`/`ensures` (plus struct/loop `invariant`s), a
+   computer proves it before the code runs, compile-time only,
+   zero runtime cost. Phases 1-2 landed in both compilers:
+   `--prove` proves before codegen (ledger supply conservation
+   proved). See [[Promises]].
 
-Current version: **0.5.0** — semantic versioning by stage/round
+Current version: **0.6.0** — semantic versioning by stage/round
 (patch = fixes, minor = feature stage, major = breaking), one
 version across the family in each repo's `VERSION` file;
 `tokc --version` reports it. History in `CHANGELOG.md`.

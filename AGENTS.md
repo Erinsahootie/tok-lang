@@ -45,20 +45,33 @@ unsupported there.
 
 ## Promises (math proofing for security)
 
-`promise`/`ensures` clauses on a fn signature, proved before the
-code runs, compile-time only, zero runtime cost (`docs/PROOF.md`,
-SPEC §6.4). **Phase 1 landed — EMIT allowed**: both `tokc.py`
-and `tokc.tok` parse them (reserved keywords, after the effect,
-before the body, each at most once; `extern fn` rejected).
-Clauses are **always shape-validated**: pure non-`!io` fn, `i64`
-params + return, `ensures` required, variables = params (plus
-`ret` in `ensures`), linear subset. Compile with `--prove` to
-prove before codegen (pure `i64` body subset: `ret`/decl/
-`=`/`+=`/`-=`/`*=`/`if`-`else`; linear Fourier–Motzkin, overflow
-obligations, counterexample on failure, nonlinear rejected);
-without `--prove` no proof runs. Assembly identical modulo
-source comments. Phase 2 struct/loop invariants + `sum(xs)` and
-phase 3 proved-fn calls are still future — do not emit those.
+`promise`/`ensures` clauses on a fn signature plus struct/loop
+`invariant` clauses, proved before the code runs, compile-time
+only, zero runtime cost (`docs/PROOF.md`, SPEC §6.4).
+**Phases 1-2 landed — EMIT allowed**: both `tokc.py` and
+`tokc.tok` parse them (`promise`/`ensures`/`invariant` reserved;
+clauses after the effect, before the body, each at most once;
+one struct invariant after the fields; loop invariant before
+the loop body; `extern fn` clauses rejected). Clauses and
+invariants are **always shape-validated**: pure non-`!io` fn,
+params/return `i64`/`[]i64`/struct-of-`i64`/`[]i64`-fields,
+`ensures` required if `promise` present, linear subset,
+invariant typechecked in scope (`seen`/`count` ghosts only in
+a for-slice invariant). Clause atoms include `p.field`,
+`ret.field`, `sum(xs)`/`len(xs)`/`each(xs)` (top-level conjunct
+comparison; `sum`/`each` promise-only in ordinary code unless
+shadowed by a user fn). Compile with `--prove` to prove before
+codegen: struct invariant assumed on entry, proved on exit
+(even without clauses); loop invariants by
+initiation/preservation/exit (for-cond = partial correctness,
+termination NOT proved; no `ret`/`break`/`continue` in a proved
+loop; loop without invariant, element mutation, bound/slice
+mutation rejected); linear Fourier–Motzkin, overflow
+obligations on every intermediate, counterexample for i64-only
+fns, nonlinear rejected. Without `--prove` no proof runs.
+Assembly identical modulo source comments. Phase 3 proved-fn
+calls / element mutation / division are still future — do not
+emit those in a proved fn.
 
 ## Before writing Tok
 

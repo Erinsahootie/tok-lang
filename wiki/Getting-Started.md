@@ -184,8 +184,8 @@ Next: [[Language Tour]].
 Tok's main selling features: **saving tokens**, **tok-tools**
 (25 token-saving AI tools in Tok + 28-tool MCP), **tok-ui**
 (token-lean UI in Tok), and **promises** — math proofing for
-security, proved before code runs, zero runtime cost (phase 1
-landed in both compilers). Try it from a repo checkout, one
+security, proved before code runs, zero runtime cost (phases
+1-2 landed in both compilers). Try it from a repo checkout, one
 command:
 
 ```sh

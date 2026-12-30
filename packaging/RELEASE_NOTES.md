@@ -187,8 +187,8 @@ check for this release.
 ---
 
 **Since this release (unreleased):** promises — math proofing for
-security (`promise`/`ensures` proved before code runs,
-compile-time only, zero runtime cost; phase 1 landed in both
+security (`promise`/`ensures`/`invariant` proved before code runs,
+compile-time only, zero runtime cost; phases 1-2 landed in both
 compilers — `--prove` proves before codegen, ledger supply
 conservation proved — not in any package yet). Tok's main selling features,
 stated up front everywhere now: **saving tokens**, **tok-tools**

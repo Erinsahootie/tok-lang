@@ -67,8 +67,8 @@ plus a 28-tool MCP server, for working on any codebase);
 HTML+CSS, a native scene, and a draw list every host paints the
 same way); and **promises**, math proofing for security — code
 states a promise, a computer proves it before the code runs,
-compile-time only, zero runtime cost (phase 1 landed in both
-compilers: `--prove` proves before codegen; Chapter 18).
+compile-time only, zero runtime cost (phases 1-2 landed in
+both compilers: `--prove` proves before codegen; Chapter 18).
 
 Most programming languages were designed for human authors typing at
 human speed. Tok was designed for a different author: an AI. That one
@@ -2319,41 +2319,68 @@ nothing is silently absent. This chapter is that list, so you never
 waste an afternoon looking for a feature that does not exist yet.
 Anything described here is **[spec]** — designed, not implemented —
 and code fragments showing it will not compile today, except
-bullets marked landed/implemented (promises phase 1 below is
-one: it compiles and proves today; only its phase 2/3 remain).
+bullets marked landed/implemented (promises phases 1-2 below
+are one: they compile and prove today; only phase 3 remains).
 
-- **Promises — math proofing for security (phase 1 landed).** A
-  function states what the caller must guarantee (`promise`) and
-  what it guarantees back (`ensures`, `ret` = the result), and a
-  checker proves it for every input before the code runs —
+- **Promises — math proofing for security (phases 1-2 landed).**
+  A function states what the caller must guarantee (`promise`)
+  and what it guarantees back (`ensures`, `ret` = the result);
+  a struct states what always holds of it (`invariant` after
+  the fields, over bare field names); a loop states what holds
+  at every loop head (`invariant` before the body). A checker
+  proves it all for every input before the code runs —
   including that nothing overflows. Compile-time only, zero
   runtime cost: emitted assembly is identical modulo source
-  comments. Both compilers parse the clauses (reserved keywords,
-  after the effect, before the body, each at most once;
-  `extern fn` rejected) and always shape-validate them: pure
-  non-`!io`, `i64` params + return, `ensures` required, variables
-  are the params (plus `ret` in `ensures`), linear subset.
+  comments. Both compilers parse the clauses (reserved
+  keywords `promise`/`ensures`/`invariant`; `extern fn`
+  clauses rejected) and always shape-validate them: pure
+  non-`!io`, params/return `i64`/`[]i64`/struct of
+  `i64`/`[]i64` fields, `ensures` required with `promise`,
+  linear subset, invariants typechecked in scope.
 
   ```
-  fn transfer(bal:i64, amt:i64) -> i64
-    promise amt >= 0 && amt <= bal
-    ensures ret == bal - amt && ret >= 0
+  struct Ledger { supply:i64, a:i64, b:i64,
+    invariant supply == a + b && a >= 0 && b >= 0 }
+  fn transfer(p:Ledger, amt:i64) -> Ledger
+    promise amt >= 0 && amt <= p.a
+    ensures ret.supply == p.supply && ret.a == p.a - amt &&
+            ret.b == p.b + amt
   {
-    ret bal - amt
+    q := p
+    q.a -= amt
+    q.b += amt
+    ret q
+  }
+  fn total(xs:[]i64) -> i64
+    promise each(xs) >= 0 && sum(xs) <= 1000000
+    ensures ret == sum(xs) && ret >= 0
+  {
+    acc := 0
+    for x in xs invariant acc == seen && acc >= 0 { acc += x }
+    ret acc
   }
   ```
 
-  Compile with `--prove` (either compiler) and the proof runs
-  before codegen over the pure `i64` body subset (`ret`, decl,
-  `=`/`+=`/`-=`/`*=` assignment, `if`/`else`; linear arithmetic,
-  overflow obligations, counterexample on failure, nonlinear
-  rejected); without `--prove` no proof runs. Try
-  `python3 tokc.py proof/examples/ledger.tok --prove` — supply
-  conservation, no negative balances, all proved; a false
-  minting promise is caught with a counterexample. Still future:
-  phase 2 struct/loop invariants + `sum(xs)`, phase 3 proved-fn
-  calls. Full design: `docs/PROOF.md`. A proof proves the promise
-  you wrote — writing promises worth proving is the discipline.
+  `sum(xs)`/`each(xs)` are promise-only builtins (`each(xs) >=
+  0` = every element is non-negative); in a for-slice invariant
+  the ghosts `seen`/`count` are the sum/number of elements
+  iterated so far. Compile with `--prove` (either compiler)
+  and the proof runs before codegen: the struct invariant is
+  assumed on entry and proved on exit — even for a fn with no
+  clauses, so a minting fn returning a broken ledger does not
+  compile; loop invariants are proved by
+  initiation/preservation/exit (a `for cond` loop is partial
+  correctness only — termination is not proved; no
+  `ret`/`break`/`continue` inside a proved loop, and a loop
+  without an invariant in a proved fn is rejected). Without
+  `--prove` no proof runs. Try `python3 tokc.py
+  proof/examples/ledger.tok --prove` — supply conservation, no
+  negative balances, all proved; a false minting promise is
+  caught with a counterexample. Still future: phase 3
+  proved-fn calls, element mutation, division/modulo in
+  promises. Full design: `docs/PROOF.md`. A proof proves the
+  promise you wrote — writing promises worth proving is the
+  discipline.
 
 - **Floats** (`f32`, `f64`, IEEE). Integer, bool, slice, and
   struct/enum only, for now. There are no float literals; `1.5` is a
@@ -2488,7 +2515,7 @@ line; `;` is accepted and ignored; blocks are `{ ... }`.
 ```
 program   := (global | fn | typedef)*
 global    := name ":=" expr
-typedef   := "struct" name "{" field ("," field)* "}"
+typedef   := "struct" name "{" field ("," field)* (","? "invariant" expr)? "}"
            | "enum" name "{" variant ("," variant)* "}"
 field     := name ":" type
 variant   := name ("(" type ")")?
@@ -2499,9 +2526,9 @@ type      := "i64" | "i32" | "u8" | "bool" | name | "[]" type
 stmt      := name ":=" expr
            | lvalue ("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") expr
            | "if" expr block ("else" "if" expr block)* ("else" block)?
-           | "for" name "in" expr ".." expr block
-           | "for" name "in" expr block
-           | "for" expr block
+           | "for" name "in" expr ".." expr ("invariant" expr)? block
+           | "for" name "in" expr ("invariant" expr)? block
+           | "for" expr ("invariant" expr)? block
            | "break" | "continue"
            | "ret" expr?
            | expr
@@ -2522,7 +2549,7 @@ arm       := (name ("(" name ")")? | "_") "=>" (expr | block)
 literal   := integer | char | string | "true" | "false"
 ```
 
-Keywords: `fn ret if else for in break continue true false extern export struct enum match promise ensures`
+Keywords: `fn ret if else for in break continue true false extern export struct enum match promise ensures invariant`
 (`extern` declares a C function; `export` exposes a Tok function to a
 C/Rust host under `--lib`, SPEC §9).
 Identifiers are `[A-Za-z_][A-Za-z0-9_]*` (ASCII only, digits

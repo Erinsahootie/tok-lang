@@ -126,7 +126,7 @@ C-compatible layout, values copy on assignment/passing/return,
 `match` must be exhaustive (or end with `_`). `addr(p)` hands a
 struct to C as a real pointer. See `examples/structs.tok`.
 
-## Promises — math proofing for security (phase 1)
+## Promises — math proofing for security (phases 1-2)
 
 New, and one of Tok's main selling features alongside saving
 tokens, tok-tools, and tok-ui: a function states a `promise`
@@ -134,11 +134,11 @@ tokens, tok-tools, and tok-ui: a function states a `promise`
 back, `ret` = result), and a checker proves it for every input
 before the code runs — overflow-freedom included, compile-time
 only, zero runtime cost (assembly identical modulo source
-comments). Phase 1 has landed in both compilers: clauses are
-always shape-validated (pure non-`!io`, `i64` params + return,
-`ensures` required, linear subset), and `--prove` proves them
-before codegen — ledger supply conservation proved, false
-minting caught with a counterexample. Without `--prove` no
+comments). Phases 1-2 have landed in both compilers:
+clauses/invariants are always shape-validated, and `--prove`
+proves them before codegen — ledger supply conservation and
+struct/loop invariants proved, `sum(xs)`/`each(xs)`
+promise-only, false minting caught. Without `--prove` no
 proof runs. See [[Promises]].
 
 ```
@@ -153,8 +153,8 @@ fn transfer(bal:i64, amt:i64) -> i64
 ## What is not there yet
 
 Raw pointers,
-named arenas, and promises phase 2/3 (struct/loop invariants +
-`sum(xs)`; proved-fn calls) are specified but not implemented. Nested
+named arenas, and promises phase 3 (proved-fn calls, element
+mutation, division) are specified but not implemented. Nested
 slices (`[][]u8`) have landed — see
 `examples/nested-slices.tok`. Modules (`use`), error values (`!T`, `?`) and
 floats (`f64`) and closures/fn values have landed — see

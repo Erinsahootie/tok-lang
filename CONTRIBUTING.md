@@ -19,9 +19,10 @@ welcome; these rules keep it Tok.
 5. **Predictable assembly.** Output stays source-annotated;
    optimisations that remove code say so in a comment.
 6. **Promises prove, or they don't ship.** Security/correctness
-   promises (`promise`/`ensures`, `docs/PROOF.md`, SPEC §6.4) are
-   parsed by both compilers and always shape-validated (pure
-   non-`!io`, `i64` params + return, `ensures` required, linear
+   promises (`promise`/`ensures`/`invariant`, `docs/PROOF.md`,
+   SPEC §6.4) are parsed by both compilers and always
+   shape-validated (pure non-`!io`, `i64`/`[]i64`/struct
+   params + return, `ensures` required with `promise`, linear
    subset); `--prove` in either compiler proves them
    mathematically before codegen, compile-time only, zero
    runtime cost. Never weaken the checker to make a promise pass;

@@ -857,10 +857,10 @@ for name, src in ST_REJECT:
               f"code={r.returncode} err={r.stderr!r}")
 
 
-# ---- promises phase 1 (--prove parity, both compilers):
-# clauses parsed + shape-validated always, proved only with
-# --prove, zero runtime cost (asm identical modulo source
-# comments). Same verdicts and counterexample wording in both.
+# ---- promises phases 1-2 (--prove parity, both compilers):
+# clauses/invariants parsed + shape-validated always, proved
+# only with --prove, zero runtime cost (asm identical modulo
+# source comments). Same verdicts and counterexample wording.
 LEDGER_MAIN = open(os.path.join(ROOT, "proof/examples/ledger.tok")).read() + \
     '\nfn main() !io { print(supply_after(100, 50, 30)) print("\\n") }\n'
 PROVE_CASES = [
@@ -918,12 +918,122 @@ PROVE_CASES = [
      "  ensures ret >= 0\n"
      "{ s := 0\n  for i in 0..x { s += i }\n  ret s }\n"
      "fn main() !io { print(f(3)) }\n",
-     ["--prove"], 1, "unsupported statement (forrange)"),
+     ["--prove"], 1, "loop without invariant in proved fn"),
     ("io-clause",
      "fn f(x:i64) -> i64 !io\n  ensures ret == x\n{ ret x }\n"
      "fn main() !io { print(f(1)) }\n",
      [], 1, "!io fns cannot carry promises"),
 ]
+PROVE_CASES += [
+    ("struct-transfer",
+     "struct Ledger { supply:i64, a:i64, b:i64,"
+     " invariant supply == a + b && a >= 0 && b >= 0 }\n"
+     "fn transfer(p:Ledger, amt:i64) -> Ledger\n"
+     "  promise amt >= 0 && amt <= p.a\n"
+     "  ensures ret.supply == p.supply && ret.a == p.a - amt &&"
+     " ret.b == p.b + amt\n"
+     "{ q := p; q.a -= amt; q.b += amt; ret q }\n"
+     "fn main() !io { print(1) }\n",
+     ["--prove"], 0, ""),
+    ("struct-mint",
+     "struct Ledger { supply:i64, a:i64, b:i64,"
+     " invariant supply == a + b && a >= 0 && b >= 0 }\n"
+     "fn transfer(p:Ledger, amt:i64) -> Ledger\n"
+     "  promise amt >= 0 && amt <= p.a\n"
+     "  ensures ret.supply == p.supply\n"
+     "{ q := p; q.a -= amt; q.b += amt + 1; ret q }\n"
+     "fn main() !io { print(1) }\n",
+     ["--prove"], 1, "promise not proved for fn transfer"),
+    ("invariant-return-noclause-mint",
+     "struct Ledger { supply:i64, a:i64, b:i64,"
+     " invariant supply == a + b }\n"
+     "fn skim(p:Ledger) -> Ledger { q := p; q.a += 1; ret q }\n"
+     "fn main() !io { print(1) }\n",
+     ["--prove"], 1, "promise not proved for fn skim"),
+    ("sum-total",
+     "fn total(xs:[]i64) -> i64\n"
+     "  promise each(xs) >= 0 && sum(xs) <= 1000000\n"
+     "  ensures ret == sum(xs) && ret >= 0\n"
+     "{ acc := 0\n"
+     "  for x in xs invariant acc == seen && acc >= 0"
+     " { acc += x }\n"
+     "  ret acc }\n"
+     "fn main() !io { print(total([1, 2, 3])) }\n",
+     ["--prove"], 0, ""),
+    ("sum-unbounded-each",
+     "fn total(xs:[]i64) -> i64\n"
+     "  promise sum(xs) <= 1000000\n"
+     "  ensures ret == sum(xs) && ret >= 0\n"
+     "{ acc := 0\n"
+     "  for x in xs invariant acc == seen && acc >= 0"
+     " { acc += x }\n"
+     "  ret acc }\n"
+     "fn main() !io { print(total([1, 2, 3])) }\n",
+     ["--prove"], 1, "loop invariant preservation not proved"),
+    ("bank-each-ensures",
+     "struct Bank { supply:i64, balances:[]i64,"
+     " invariant supply == sum(balances) && each(balances) >= 0 }\n"
+     "fn touch(p:Bank) -> Bank\n"
+     "  ensures ret.supply == p.supply && each(ret.balances) >= 0\n"
+     "{ ret p }\n"
+     "fn main() !io { print(1) }\n",
+     ["--prove"], 0, ""),
+    ("forrange-acc",
+     "fn count(n:i64) -> i64\n"
+     "  promise n >= 0 && n <= 1000\n  ensures ret == n\n"
+     "{ acc := 0\n"
+     "  for i in 0..n invariant acc == i { acc += 1 }\n"
+     "  ret acc }\n"
+     "fn main() !io { print(count(5)) }\n",
+     ["--prove"], 0, ""),
+    ("forrange-false-invariant",
+     "fn count(n:i64) -> i64\n"
+     "  promise n >= 0 && n <= 1000\n  ensures ret == n\n"
+     "{ acc := 0\n"
+     "  for i in 0..n invariant acc == i + 1 { acc += 1 }\n"
+     "  ret acc }\n"
+     "fn main() !io { print(count(5)) }\n",
+     ["--prove"], 1, "loop invariant initiation not proved"),
+    ("forcond-acc",
+     "fn count(n:i64) -> i64\n"
+     "  promise n >= 0 && n <= 1000\n  ensures ret == n\n"
+     "{ acc := 0\n"
+     "  for acc < n invariant acc <= n { acc += 1 }\n"
+     "  ret acc }\n"
+     "fn main() !io { print(count(5)) }\n",
+     ["--prove"], 0, ""),
+    ("sum-ordinary",
+     "fn f(xs:[]i64) -> i64 { ret sum(xs) }\n"
+     "fn main() !io { print(f([1])) }\n",
+     [], 1, "sum is promise-only"),
+    ("ordinary-invariant",
+     "fn main() !io { acc := 0\n"
+     "  for i in 0..5 invariant acc == i { acc += 1 }\n"
+     "  print(acc) }\n",
+     [], 0, ""),
+    ("invariant-bad-var",
+     "fn main() !io { for i in 0..3 invariant zz == i"
+     " { print(i) } }\n",
+     [], 1, "unknown variable zz"),
+    ("struct-invariant-bad-field",
+     "struct P { x:f64, invariant x >= 0 }\n"
+     "fn main() !io { print(1) }\n",
+     [], 1, "invariant needs i64/[]i64 fields"),
+    ("element-mutation",
+     "fn f(xs:[]i64) -> i64\n  promise len(xs) >= 1\n"
+     "  ensures ret >= 0\n{ xs[0] = 1; ret 0 }\n"
+     "fn main() !io { print(f([1])) }\n",
+     ["--prove"], 1, "element mutation"),
+    ("bound-mutation",
+     "fn f(n:i64) -> i64\n  promise n >= 0 && n <= 10\n"
+     "  ensures ret >= 0\n"
+     "{ acc := 0\n"
+     "  for i in 0..n invariant acc >= 0 { n += 1; acc += 1 }\n"
+     "  ret acc }\n"
+     "fn main() !io { print(f(3)) }\n",
+     ["--prove"], 1, "loop bound variable"),
+]
+
 for name, src, flags, code, needle in PROVE_CASES:
     path = os.path.join(TMP, f"prove-{name}.tok")
     open(path, "w").write(src)
@@ -960,6 +1070,42 @@ assemble_x86(os.path.join(TMP, "prove-zc-B.s"),
 r = run([os.path.join(TMP, "prove-zc-B.elf")])
 check("prove/ledger-runs-150", r.stdout == "150\n",
       f"out={r.stdout!r} err={r.stderr!r}")
+# phase 2 zero runtime cost: struct + loop invariants, per compiler
+P2_PROVED = (
+    "struct Ledger { supply:i64, a:i64, b:i64,\n"
+    "  invariant supply == a + b && a >= 0 && b >= 0\n}\n"
+    "fn transfer(p:Ledger, amt:i64) -> Ledger\n"
+    "  promise amt >= 0 && amt <= p.a\n"
+    "  ensures ret.supply == p.supply\n"
+    "{ q := p; q.a -= amt; q.b += amt; ret q }\n"
+    "fn count(n:i64) -> i64\n"
+    "  promise n >= 0 && n <= 1000\n  ensures ret == n\n"
+    "{ acc := 0\n"
+    "  for i in 0..n invariant acc == i { acc += 1 }\n"
+    "  ret acc }\n"
+    "fn main() !io { print(count(5)) }\n")
+P2_PLAIN = (
+    "struct Ledger { supply:i64, a:i64, b:i64 }\n"
+    "fn transfer(p:Ledger, amt:i64) -> Ledger\n"
+    "{ q := p; q.a -= amt; q.b += amt; ret q }\n"
+    "fn count(n:i64) -> i64\n"
+    "{ acc := 0\n  for i in 0..n { acc += 1 }\n  ret acc }\n"
+    "fn main() !io { print(count(5)) }\n")
+p2_path = os.path.join(TMP, "prove-p2.tok")
+open(p2_path, "w").write(P2_PROVED)
+p2_plain_path = os.path.join(TMP, "prove-p2-plain.tok")
+open(p2_plain_path, "w").write(P2_PLAIN)
+for who, cmd0 in (("py", py_tokc), ("B", [b_elf])):
+    r1 = run(cmd0 + [p2_path, "--target", "x86_64", "--prove",
+                     "-o", os.path.join(TMP, f"prove-p2-zc-{who}")])
+    r2 = run(cmd0 + [p2_plain_path, "--target", "x86_64",
+                     "-o", os.path.join(TMP, f"prove-p2-zp-{who}")])
+    check(f"prove/phase2-zero-cost/{who}",
+          r1.returncode == 0 and r2.returncode == 0 and
+          _nocomment(os.path.join(TMP, f"prove-p2-zc-{who}.s")) ==
+          _nocomment(os.path.join(TMP, f"prove-p2-zp-{who}.s")),
+          f"codes={r1.returncode}/{r2.returncode} "
+          f"err={r1.stderr!r}")
 
 # ---- size comparison (the token-budget proof)
 def stats(path):

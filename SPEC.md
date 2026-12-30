@@ -12,7 +12,7 @@ The main selling features are **saving tokens** (this spec),
 **tok-tools** (25 token-saving AI tools written in Tok + a 28-tool
 MCP server), **tok-ui** (token-lean UI framework in Tok: one source
 to HTML+CSS, native scene, and a shared draw list), and
-**promises** — math proofing for security (§6.4, phase 1:
+**promises** — math proofing for security (§6.4, phases 1-2:
 parsed by both compilers, proved under `--prove`).
 
 Name: *tok*, as in token — the unit the language is designed to
@@ -116,7 +116,7 @@ ABI (§9), not via growing the language.
 - Comments: `//` to end of line. No block comments (one way).
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Keywords: `fn ret if else
   for in break continue true false extern export struct enum match
-  promise ensures`.
+  promise ensures invariant`.
 - Integer literals: decimal or `0x` hex, `_` separators allowed
   (also in float literals, including before the `.`/`e`:
   `1_000.5`, `1_.5`, `1_e5`). At least one hex digit must
@@ -502,7 +502,7 @@ handlers[i](x)                   // index/return-value call
   `(sret?, env, args…)`. Both compilers emit byte-identical
   modules, closures included (`docs/WASM.md`).
 
-### 6.4 Promises: math proofing for security **[subset — phase 1]**
+### 6.4 Promises: math proofing for security **[subset — phases 1-2]**
 
 A function may state a security/correctness promise on its
 signature, and a checker proves it mathematically **before the
@@ -510,46 +510,92 @@ code runs** (Rattle-style; Erin 2026-12-29; full design in
 `docs/PROOF.md`):
 
 ```
-fn transfer(bal:i64, amt:i64) -> i64
-  promise amt >= 0 && amt <= bal
-  ensures ret == bal - amt && ret >= 0
+struct Ledger { supply:i64, a:i64, b:i64,
+  invariant supply == a + b && a >= 0 && b >= 0 }
+fn transfer(p:Ledger, amt:i64) -> Ledger
+  promise amt >= 0 && amt <= p.a
+  ensures ret.supply == p.supply && ret.a == p.a - amt &&
+          ret.b == p.b + amt
 {
-  ret bal - amt
+  q := p
+  q.a -= amt
+  q.b += amt
+  ret q
+}
+fn total(xs:[]i64) -> i64
+  promise each(xs) >= 0 && sum(xs) <= 1000000
+  ensures ret == sum(xs) && ret >= 0
+{
+  acc := 0
+  for x in xs invariant acc == seen && acc >= 0 { acc += x }
+  ret acc
 }
 ```
 
 - `promise` (precondition): what the caller must guarantee.
   `ensures` (postcondition): what the function guarantees back;
-  `ret` names the return value. Both are ordinary Tok boolean
-  expressions — one way, token-lean, no proof scripts.
-  `promise`/`ensures` are reserved keywords, parsed by **both**
-  `tokc.py` and `tokc.tok` after the effect and before the body,
-  each at most once; `extern fn` cannot carry them.
-- Clauses are **always shape-validated**, with or without
-  `--prove`: the fn must be pure (non-`!io`) with `i64` params
-  and `i64` return, `ensures` is required, clause variables are
-  the params (plus `ret` in `ensures`), and clauses stay in the
-  linear subset.
+  `ret` names the return value, and params in `ensures` mean
+  their **entry** values. `invariant` on a struct (one clause,
+  after the fields, over bare field names) states what always
+  holds of that struct; `invariant` on a loop states what holds
+  at every loop head. All are ordinary Tok boolean expressions
+  — one way, token-lean, no proof scripts.
+  `promise`/`ensures`/`invariant` are reserved keywords, parsed
+  by **both** `tokc.py` and `tokc.tok`; fn clauses come after
+  the effect and before the body, each at most once; `extern
+  fn` cannot carry clauses.
+- Clauses/invariants are **always shape-validated**, with or
+  without `--prove`: the fn must be pure (non-`!io`), params
+  and return are `i64`, `[]i64`, or a struct whose fields are
+  `i64`/`[]i64`, `ensures` is required if `promise` is present,
+  clause variables are the params (plus `ret` in `ensures`),
+  invariants typecheck in scope (loop var + locals; ghost
+  `seen`/`count` only in a for-slice invariant; bare fields in
+  a struct invariant), and everything stays in the linear
+  subset. Clause atoms include `p.field`, `ret.field`,
+  `sum(xs)`, `len(xs)`, `sum(p.balances)`, and `each(xs)` as a
+  top-level conjunct comparison (`each(xs) >= 0` — every
+  element satisfies it). `sum`/`each` are promise-only: using
+  them in ordinary code is a checker error unless a user fn of
+  that name shadows the builtin there (clauses always mean the
+  builtin); `len` is the ordinary builtin.
 - Under `--prove` (both compilers, before codegen), the checker
-  proves, for **every** input satisfying `promise`,
-  every path through the body satisfies `ensures`, **and** every
-  intermediate and the result stay inside i64 range (Tok wraps on
-  overflow, so a proof without overflow-freedom would lie). An
-  unprovable promise is an error, with a counterexample when one
-  is findable. The proved body subset is pure `i64`: `ret`,
-  declarations, `=`/`+=`/`-=`/`*=` assignment, `if`/`else`;
-  arithmetic is linear (exact Fourier–Motzkin) and nonlinear
-  terms are rejected, not approximated. Without `--prove` the
-  proof is not run — shape validation above still is.
+  proves, for **every** input satisfying `promise` (and the
+  struct invariant of struct params, assumed on entry), every
+  path through the body satisfies `ensures` and the struct
+  invariant of a struct return — the latter on every `ret`
+  path **even if the fn has no clauses**. Loop invariants are
+  proved by initiation + preservation + exit facts; in a
+  for-slice invariant `seen` is the sum of elements iterated
+  so far and `count` the number iterated (exit:
+  `seen == sum(xs)`, `count == len(xs)`). For-range/for-slice
+  terminate by construction when bounds/slice are not mutated
+  (mutation inside a proved loop is rejected); **for-cond is
+  partial correctness only — termination is not proved**. No
+  `ret`/`break`/`continue` inside a proved loop; a loop
+  without an invariant in a proved fn, element mutation
+  `xs[i] = ...`, and calls in a proved body are rejected
+  honestly. Every runtime intermediate is also proved inside
+  i64 range (Tok wraps on overflow, so a proof without
+  overflow-freedom would lie). Arithmetic is linear (exact
+  Fourier–Motzkin); nonlinear terms are rejected, not
+  approximated. An unprovable promise is an error, with a
+  counterexample when one is findable (i64-only fns). Without
+  `--prove` the proof is not run — shape validation above
+  still is, and ordinary code using invariant syntax compiles
+  and runs unchanged.
 - Checking is compile-time only: **zero runtime cost**; emitted
-  assembly is identical modulo source comments. A proof proves
-  the promise written, nothing else — not key management,
-  governance, or whether the promise captured what you wanted.
-- **Status, honestly:** phase 1 has landed in both compilers
-  (above), on top of the phase 0 standalone checker
-  `proof/tokprove.py` and `proof/examples/ledger.tok` (supply
-  conservation proved). Still future, listed in §11: phase 2
-  struct/loop invariants and `sum(xs)`, phase 3 proved-fn calls.
+  assembly is identical modulo source comments, and
+  `sum`/`each`/`seen`/`count` never reach codegen. A proof
+  proves the promise written, nothing else — not key
+  management, governance, or whether the promise captured what
+  you wanted.
+- **Status, honestly:** phases 1-2 have landed in both
+  compilers (above), on top of the phase 0 standalone checker
+  `proof/tokprove.py` (phase-0/1 subset; its `--strip` removes
+  invariant clauses too) and `proof/examples/ledger.tok`.
+  Still future, listed in §11: phase 3 proved-fn calls,
+  element mutation, division/modulo in promises.
 
 ## 7. Memory: arenas **[subset, simplified]**
 
@@ -1060,9 +1106,9 @@ classes, exceptions, GC, borrow checker, `goto`, fallthrough
 switch, format strings. Each omission removes a choice an author
 could make inconsistently and a class of bugs that comes with it.
 
-In the spec but **not yet in the subset**: promises phase 2/3
-(struct/loop invariants and `sum(xs)`; proved-fn calls — §6.4
-phase 1 is in both compilers), `ptr T`
+In the spec but **not yet in the subset**: promises phase 3
+(proved-fn calls, element mutation, division/modulo in
+promises — §6.4 phases 1-2 are in both compilers), `ptr T`
 (pointers are `i64` + `addr()` today, §9),
 named arenas with free,
 slices/arrays of `!T`, more than 6 (x86-64) / 8 (RISC-V)

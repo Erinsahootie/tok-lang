@@ -3,12 +3,34 @@
 Tok uses semantic versioning, bumped by stage/round: **patch**
 (0.3.x) for small bugfixes, **minor** (0.x.0) for bigger
 features, **major** (x.0.0) for breaking changes. The family
-version is **0.5.0** (tok-lang, tok-js, tok-native-ide,
+version is **0.6.0** (tok-lang, tok-js, tok-native-ide,
 tok-web-ide), recorded in each repo's `VERSION` file — the
 single source of truth packaging and `--version` output are
-checked against (`tests/run_version.py`). tok-tools (0.4.0)
+checked against (`tests/run_version.py`). tok-tools (0.6.0)
 and tok-ui (0.3.0) carry their own stage numbers and are
 never downgraded to match the family.
+
+## 0.6.0 — 2026-12-29
+
+- Promises phase 2 (Erin 2026-12-29): struct invariants
+  (`invariant supply == a + b && a >= 0` after the fields,
+  assumed on entry, proved on exit even without clauses),
+  slice sums (`sum(xs)`/`each(xs)` promise-only builtins,
+  `len(xs)`), and loop invariants (for-range/for-slice/
+  for-cond, initiation/preservation/exit; for-slice ghosts
+  `seen`/`count`; for-cond partial correctness, termination
+  not proved) — in **both compilers** under `--prove`, always
+  shape-validated without it. Fn clauses extend to
+  `[]i64`/struct params and return; element mutation, calls
+  in a proved body, and loop-without-invariant are rejected
+  honestly (phase 3). Zero runtime cost: proved assembly is
+  identical modulo source comments. Bootstrap fixpoint
+  byte-identical; prove parity cases in
+  `tests/run_selfhost.py`, compiler cases in
+  `tests/run_proof.py`. Standalone `proof/tokprove.py` remains
+  the phase-0/1 subset; its `--strip` removes invariant
+  clauses too. Family version bumped to **0.6.0** in tok-lang;
+  sibling repos swept to 0.6.0.
 
 ## 0.5.0 — 2026-12-29
 

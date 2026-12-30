@@ -54,8 +54,8 @@ never beats defined: no UB tricks.
 Raw pointers
 (`ptr T`),
 slices/arrays of `!T`, named arenas with free, and promises
-phase 2/3 (struct/loop invariants + `sum(xs)`; proved-fn calls
-— phase 1 `--prove` has landed, above). Nested
+phase 3 (proved-fn calls, element mutation, division —
+phases 1-2 `--prove` have landed, above). Nested
 slices (`[][]u8` string tables) have landed.
 These are designed in `SPEC.md` and flagged **[spec]** there.
 The implemented subset is multi-file (`use "file.tok"`),
@@ -126,14 +126,15 @@ to HTML+CSS, native scene, shared draw list), and **promises**
 ## What are promises? Do they slow Tok down?
 
 Math proofing for security: state a `promise`/`ensures` on a
-function, a computer checks a mathematical proof before the code
-runs — every input, overflow included, or it does not ship. No
-slowdown: checking is compile-time only, zero runtime cost,
-assembly identical modulo source comments. Phase 1 has landed
-in both compilers: clauses are always shape-validated (pure
-non-`!io`, `i64`, `ensures` required, linear subset) and
+function (and `invariant`s on structs/loops), a computer checks
+a mathematical proof before the code runs — every input,
+overflow included, or it does not ship. No slowdown: checking
+is compile-time only, zero runtime cost, assembly identical
+modulo source comments. Phases 1-2 have landed in both
+compilers: clauses/invariants are always shape-validated and
 `--prove` proves them before codegen (ledger supply
-conservation proved); without `--prove` no proof runs. A proof
+conservation, struct/loop invariants, `sum(xs)`/`each(xs)`);
+without `--prove` no proof runs. A proof
 proves the promise you wrote, not key
 management or governance. See [[Promises]].
 

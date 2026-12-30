@@ -51,12 +51,12 @@ check -> emit. No dependencies.
 """
 import re, struct, subprocess, sys, os
 
-VERSION = "0.5.0"  # keep in sync with VERSION (tests/run_version.py)
+VERSION = "0.6.0"  # keep in sync with VERSION (tests/run_version.py)
 
 # ---------------------------------------------------------------- lex
 KEYWORDS = {"fn","ret","if","else","for","in","break","continue",
             "true","false","extern","export","struct","enum","match",
-            "promise","ensures"}
+            "promise","ensures","invariant"}
 THREE = ["<<=",">>="]
 TWO = ["->","..",":=","==","!=","<=",">=","&&","||","+=","-=","*=","/=","%=","&=","|=","^=","<<",">>","=>"]
 ONE = set("(){}[],:;+-*/%<>=!.?&|^~")
@@ -217,10 +217,21 @@ class Parser:
 
     def parse_type_decl(s):
         kw=s.next(); name=s.expect_id().val
-        s.expect("{"); members=[]
+        s.expect("{"); members=[]; invariant=None
         while not s.accept("}"):
             if s.peek().kind=="eof":
                 raise Err(f"unterminated {kw.val} declaration",kw.line)
+            if s.peek_is("invariant"):
+                # struct invariant (docs/PROOF.md phase 2): one
+                # clause, after the fields, before }
+                if kw.val!="struct":
+                    raise Err("enum cannot carry an invariant clause",
+                              s.peek().line)
+                if invariant is not None:
+                    raise Err("duplicate invariant clause",
+                              s.peek().line)
+                s.next(); invariant=s.parse_expr()
+                s.accept(","); s.expect("}"); break
             m=s.expect_id().val
             if kw.val=="struct":
                 s.expect(":"); members.append((m,s.parse_type()))
@@ -228,8 +239,10 @@ class Parser:
                 members.append((m,s.parse_type())); s.expect(")")
             else:
                 members.append((m,None))
-            if not s.accept(","): s.expect("}"); break
-        return (kw.val,kw.line,name,members)
+            if not s.accept(","):
+                if s.peek_is("invariant"): continue
+                s.expect("}"); break
+        return (kw.val,kw.line,name,members,invariant)
 
     def parse_type(s):
         # Parser recursion cap, mirrored in tokc.tok (whose
@@ -315,7 +328,7 @@ class Parser:
         if extern:
             if clauses:
                 raise Err("extern fn cannot carry promise/ensures "
-                          "clauses (phase 1 proves pure Tok fns)",line)
+                          "clauses (promises prove pure Tok fns)",line)
             if s.peek_is("{"):
                 raise Err("extern fn has no body",line)
             s.accept(";")
@@ -355,15 +368,22 @@ class Parser:
         if t.kind=="kw" and t.val=="for":
             s.next()
             # for x in a..b {} | for x in xs {} | for cond {}
+            # each may carry `invariant F` before the block
+            # (docs/PROOF.md phase 2); the invariant rides as
+            # the last tuple element, never reaches codegen
             if s.peek().kind=="id" and s.peek(1).val=="in":
                 var=s.next().val; s.next()
                 first=s.parse_expr()
                 if s.accept(".."):
                     hi=s.parse_expr()
-                    return ("forrange",t.line,var,first,hi,s.parse_block())
-                return ("forslice",t.line,var,first,s.parse_block())
+                    inv=s.parse_expr() if s.accept("invariant") else None
+                    return ("forrange",t.line,var,first,hi,
+                            s.parse_block(),inv)
+                inv=s.parse_expr() if s.accept("invariant") else None
+                return ("forslice",t.line,var,first,s.parse_block(),inv)
             cond=s.parse_expr()
-            return ("forcond",t.line,cond,s.parse_block())
+            inv=s.parse_expr() if s.accept("invariant") else None
+            return ("forcond",t.line,cond,s.parse_block(),inv)
         if t.kind=="kw" and t.val in ("break","continue"):
             s.next(); return (t.val,t.line)
         # declaration / assignment / expression statement
@@ -696,7 +716,8 @@ def build_types(fns):
             if m in seen: raise Err(f"duplicate member {m} in {f[2]}",f[1])
             seen.add(m)
         types[f[2]]={"kind":f[0],"line":f[1],"members":f[3],
-                     "size":None,"align":None,"offsets":{},"tags":{}}
+                     "size":None,"align":None,"offsets":{},"tags":{},
+                     "invariant":f[4] if len(f)>4 else None}
     # error values: !T is a synthetic enum Ok(T) / Err(i64 code),
     # tag at 0, payload at 8 — same layout machinery as enums,
     # zero-cost (no boxing beyond the enum value itself)
@@ -1035,6 +1056,114 @@ class Checker:
         if t not in s.types:
             raise Err(f"unknown type {t!r}",line)
 
+    def _invariant_ty(s,e,ghost=False,elem_var=None):
+        """Type/shape-check a loop invariant expression in the
+        current scope (always, with or without --prove, so an
+        invariant is never silently meaningless). Linear i64
+        subset only; sum/len/each over []i64; seen/count are
+        i64 ghosts in a for-slice invariant. Returns the type:
+        i64, bool, a struct type, or []i64 (the last two only
+        as a field/sum/len/each base)."""
+        tag,line=e[0],e[1]
+        if tag=="int": return "i64"
+        if tag=="bool": return "bool"
+        if tag=="var":
+            if ghost and e[2] in ("seen","count"): return "i64"
+            if elem_var is not None and e[2]==elem_var:
+                raise Err(f"loop invariant cannot reference the "
+                          f"element variable {elem_var} (it has no "
+                          f"value at the loop head; use seen/count)",
+                          line)
+            for sc in reversed(s.scopes[1:]):
+                if e[2] in sc:
+                    ty=sc[e[2]]
+                    if ty=="i64" or ty=="[]i64" or \
+                       (ty in s.types and
+                        s.types[ty]["kind"]=="struct"):
+                        return ty
+                    raise Err(f"invariant variable {e[2]} is {ty}, "
+                              f"not i64",line)
+            if e[2] in s.global_types:
+                raise Err(f"invariant cannot reference global "
+                          f"{e[2]}",line)
+            raise Err(f"unknown variable {e[2]}",line)
+        if tag=="field":
+            bt=s._invariant_ty(e[2],ghost,elem_var)
+            if bt not in s.types or s.types[bt]["kind"]!="struct":
+                raise Err(f"field access on {bt}, not a struct "
+                          f"in invariant",line)
+            fields=dict(s.types[bt]["members"])
+            if e[3] not in fields:
+                raise Err(f"{bt} has no field {e[3]}",line)
+            ty=fields[e[3]]
+            if ty not in ("i64","[]i64"):
+                raise Err(f"invariant field {e[3]} is {ty}, "
+                          f"not i64",line)
+            return ty
+        if tag=="call" and e[2] in ("sum","len","each"):
+            if e[2]=="each":
+                raise Err("each(xs) is only allowed as a top-level "
+                          "conjunct comparison, e.g. each(xs) >= 0",
+                          line)
+            if len(e[3])!=1:
+                raise Err(f"{e[2]}(xs) takes one slice",line)
+            at=s._invariant_ty(e[3][0],ghost,elem_var)
+            if at!="[]i64":
+                raise Err(f"{e[2]} needs a []i64 variable or "
+                          f"field, got {at}",line)
+            return "i64"
+        if tag=="un" and e[2] in ("-","!"):
+            t=s._invariant_ty(e[3],ghost,elem_var)
+            want="i64" if e[2]=="-" else "bool"
+            if t!=want:
+                raise Err(f"invariant {e[2]} needs {want}, got {t}",
+                          line)
+            return want
+        if tag=="bin":
+            op=e[2]
+            if op in ("&&","||"):
+                for x in (e[3],e[4]):
+                    if s._invariant_ty(x,ghost,elem_var)!="bool":
+                        raise Err(f"invariant {op} needs bool "
+                                  f"operands",line)
+                return "bool"
+            if op in ("+","-","*","==","!=","<","<=",">",">="):
+                for x in (e[3],e[4]):
+                    if s._invariant_ty(x,ghost,elem_var)!="i64":
+                        raise Err(f"invariant {op} needs i64 "
+                                  f"operands",line)
+                return "i64" if op in ("+","-","*") else "bool"
+            raise Err(f"unsupported operator {op} in invariant "
+                      f"(linear arithmetic only)",line)
+        raise Err(f"unsupported expression ({tag}) in invariant",
+                  line)
+    def _check_loop_invariant(s,e,ghost=False,elem_var=None):
+        # each(xs) comparisons only as top-level conjuncts
+        if e[0]=="bin" and e[2]=="&&":
+            s._check_loop_invariant(e[3],ghost,elem_var)
+            s._check_loop_invariant(e[4],ghost,elem_var)
+            return
+        if e[0]=="bin" and e[2] in ("==","!=","<","<=",">",">="):
+            sides=[x for x in (e[3],e[4])
+                   if x[0]=="call" and x[2]=="each"]
+            if sides:
+                if len(sides)!=1 or e[2]=="!=":
+                    raise Err("each(xs) comparison must be "
+                              "each(xs) >= c, <= c or == c",e[1])
+                call=sides[0]
+                if len(call[3])!=1 or \
+                   s._invariant_ty(call[3][0],ghost,elem_var)!="[]i64":
+                    raise Err("each needs a []i64 variable or field",
+                              e[1])
+                other=e[4] if call is e[3] else e[3]
+                if s._invariant_ty(other,ghost,elem_var)!="i64":
+                    raise Err("each(xs) comparison needs an i64 "
+                              "right-hand side",e[1])
+                return
+        ty=s._invariant_ty(e,ghost,elem_var)
+        if ty not in ("i64","bool"):
+            raise Err(f"invariant must be bool, got {ty}",e[1])
+
     def stmt(s,st):
         tag,line=st[0],st[1]
         if tag=="decl":
@@ -1100,6 +1229,8 @@ class Checker:
             s.fits("i64",st[3],line,"range start")
             s.fits("i64",st[4],line,"range end")
             s.scopes.append({st[2]:"i64"}); s.loop+=1
+            if len(st)>6 and st[6] is not None:
+                s._check_loop_invariant(st[6])
             for x in st[5]: s.stmt(x)
             s.loop-=1; s.scopes.pop(); return
         if tag=="forslice":
@@ -1109,10 +1240,15 @@ class Checker:
             t=s.expr(st[3])
             if not is_slice(t): raise Err(f"for-in needs a slice, got {t}",line)
             s.scopes.append({st[2]:elem(t)}); s.loop+=1
+            if len(st)>5 and st[5] is not None:
+                s._check_loop_invariant(st[5],ghost=True,
+                                        elem_var=st[2])
             for x in st[4]: s.stmt(x)
             s.loop-=1; s.scopes.pop(); return
         if tag=="forcond":
             if s.expr(st[2])!="bool": raise Err("for condition must be bool",line)
+            if len(st)>4 and st[4] is not None:
+                s._check_loop_invariant(st[4])
             s.loop+=1; s.block(st[3]); s.loop-=1; return
         if tag in ("break","continue"):
             if not s.loop: raise Err(f"{tag} outside a loop",line)
@@ -1768,6 +1904,10 @@ class Checker:
             if local_ty is not None and is_fn(local_ty):
                 s.indirect_ids.add(id(e))
                 return s._check_indirect(local_ty,args,line,name)
+            if name in ("sum","each") and name not in s.fns:
+                raise Err(f"{name} is promise-only (docs/PROOF.md): "
+                          f"it has no runtime value; use it in a "
+                          f"promise/ensures/invariant clause",line)
             if name not in s.fns and name in MATH1:
                 if len(args)!=MATH1[name]:
                     raise Err(f"{name} takes {MATH1[name]} f64 "
@@ -2641,7 +2781,11 @@ class Gen:
         def walk(stmts,env):
             for st in stmts:
                 tag=st[0]
-                for x in st[2:]:
+                # loop invariants (last element) are compile-time
+                # only: never walk them for slots (zero cost)
+                parts=st[2:-1] if tag in ("forrange","forslice",
+                                          "forcond") else st[2:]
+                for x in parts:
                     if isinstance(x,tuple): walk_expr(x,env)
                 if tag=="decl":
                     ty=s.type_of(st[3],env)
@@ -2650,12 +2794,12 @@ class Gen:
                     env=dict(env); env[st[2]]=ty
                 elif tag=="forrange":
                     s.slots[id(st)]=(scalar_slot(),alloc_slot(),alloc_slot())
-                    walk(st[-1],dict(env,**{st[2]:"i64"}))
+                    walk(st[5],dict(env,**{st[2]:"i64"}))
                 elif tag=="forslice":
                     et=elem(s.type_of(st[3],env))
                     s.slots[id(st)]=(alloc_slot(),alloc_slot(),scalar_slot(),
                                      slot_for(et))
-                    walk(st[-1],dict(env,**{st[2]:et}))
+                    walk(st[4],dict(env,**{st[2]:et}))
                 elif tag=="if": walk(st[3],env); walk(st[4],env)
                 elif tag=="forcond": walk(st[3],env)
         # params first
@@ -8468,10 +8612,17 @@ def _inject_libm(fns,target_name,lib):
             if len(x)>=4 and x[0]=="call" and x[2] in LIBM and \
                x[2] not in defined and x[2] not in used:
                 used[x[2]]=x[1]
-            for y in x: scan(y)
+            # loop invariants are compile-time only: a libm name
+            # there is a shape error, not a runtime call
+            parts=x[:-1] if x and x[0] in ("forrange","forslice",
+                                           "forcond") else x
+            for y in parts: scan(y)
         elif isinstance(x,list):
             for y in x: scan(y)
-    for f in fns: scan(f)
+    # clauses/struct invariants are compile-time only too
+    for f in fns:
+        if f[0]=="global": scan(f[3])
+        elif f[0]=="fn" and f[6] is not None: scan(f[6])
     for name,line in used.items():
         if not lib and target_name in ("riscv64","wasm",
                                        "wasm-wasi"):
@@ -8524,17 +8675,20 @@ def _needs_float_prelude(src):
     return False
 
 # ---------------------------------------------------------------- prove
-# Promises (docs/PROOF.md), phase 1: `promise`/`ensures` clauses on
-# a pure i64 fn signature, proved at compile time with --prove.
-# Linear arithmetic only; exact rational Fourier-Motzkin elimination
-# (sound: PROVED means no integer counterexample exists). Every
-# intermediate and the result must also stay inside i64 range under
-# the promise (Tok wraps on overflow, so a math proof without that
-# would lie). Unprovable is a build error with a counterexample when
-# one is findable. tokc.tok mirrors this exactly (same subset, same
-# verdicts); proof/tokprove.py is the phase-0 standalone checker.
-# Zero runtime cost: clauses never reach codegen, so proved code is
-# byte-identical to the same program with the clauses removed.
+# Promises (docs/PROOF.md), phase 2: promise/ensures clauses on a
+# pure fn signature, struct invariants, loop invariants, and the
+# promise-only sum(xs)/each(xs) builtins, proved at compile time
+# with --prove. Linear arithmetic only; exact rational
+# Fourier-Motzkin elimination (sound: PROVED means no integer
+# counterexample exists). Every intermediate and result must also
+# stay inside i64 range under the promise (Tok wraps on overflow,
+# so a math proof without that would lie). Unprovable is a build
+# error with a counterexample when one is findable (i64-only fns).
+# tokc.tok mirrors this exactly (same subset, same verdicts);
+# proof/tokprove.py is the phase-0/1 standalone checker.
+# Zero runtime cost: clauses/invariants never reach codegen, so
+# proved code is byte-identical to the same program with them
+# removed (modulo source comments).
 from fractions import Fraction as _Frac
 _I64LO, _I64HI = -(2**63), 2**63 - 1
 
@@ -8545,6 +8699,7 @@ def _ladd(a, b, s=1):
     return {k: v for k, v in r.items() if v or k is None}
 def _lmul(a, k): return {v: c * k for v, c in a.items()}
 def _isconst(a): return all(k is None for k in a)
+def _atom(key): return {None: _Frac(0), key: _Frac(1)}
 
 def _fm_unsat(cons):
     """True if a conjunction of (lin, strict) constraints
@@ -8574,48 +8729,162 @@ def _fm_unsat(cons):
                 new.append((comb, s1 or s2))
         cons = new
         if len(cons) > 4000:
-            raise Err("promise proof too big (phase 1 limit)")
+            raise Err("promise proof too big (phase 2 limit)")
 
 def _prove_err(fn, msg, line=None):
     raise Err(f"promise proof: {msg} in fn {fn[2]} "
-              f"(phase 1 proves pure i64 fns, linear arithmetic; "
-              f"docs/PROOF.md)", line if line is not None else fn[1])
+              f"(phase 2 proves pure fns over i64/[]i64/struct "
+              f"fields, linear arithmetic; docs/PROOF.md)",
+              line if line is not None else fn[1])
 
-def _lin_ev(fn, e, env):
-    """Compiler AST expr -> linear form. Raises Err outside subset."""
+class _PCtx:
+    """One fn being validated/proved: types, slice identities
+    (sum/len atoms per identity), havoc counter, verdict."""
+    def __init__(s, fn, types, user_fns):
+        s.fn = fn; s.types = types; s.user_fns = user_fns
+        s.slice_atoms = []      # id -> (sum_key, len_key)
+        s.base_slices = []
+        s.havoc_n = 0
+        s.proved = True; s.reason = None
+    def fail(s, reason=None):
+        s.proved = False
+        if reason and not s.reason: s.reason = reason
+    def err(s, msg, line=None): _prove_err(s.fn, msg, line)
+    def new_slice(s, base=False):
+        i = len(s.slice_atoms)
+        s.slice_atoms.append((f"\0sum{i}", f"\0len{i}"))
+        if base: s.base_slices.append(i)
+        return i
+    def sum_form(s, i): return _atom(s.slice_atoms[i][0])
+    def len_form(s, i): return _atom(s.slice_atoms[i][1])
+    def havoc(s):
+        s.havoc_n += 1
+        return _atom(f"\0havoc{s.havoc_n}")
+    def members(s, ty): return s.types[ty]["members"]
+    def invariant(s, ty):
+        info = s.types.get(ty)
+        return info.get("invariant") if info else None
+    def is_struct(s, ty):
+        return ty in s.types and s.types[ty]["kind"] == "struct"
+    def clause_ty(s, ty):
+        if ty in ("i64", "[]i64"): return True
+        return s.is_struct(ty) and all(
+            mt in ("i64", "[]i64") for _, mt in s.members(ty))
+
+def _pstate():
+    return {"scalars": {}, "structs": {}, "slices": {},
+            "types": {}, "each": {}}
+def _pcopy(st):
+    return {"scalars": dict(st["scalars"]),
+            "structs": {k: (ty, dict(f))
+                        for k, (ty, f) in st["structs"].items()},
+            "slices": dict(st["slices"]),
+            "types": dict(st["types"]),
+            "each": {k: list(v) for k, v in st["each"].items()}}
+def _range_cons(form):
+    return [(_ladd(form, _lin(-_I64LO)), False),
+            (_ladd(_lin(_I64HI), form, -1), False)]
+
+def _slice_id(ctx, e, st):
+    if e[0] == "var":
+        if e[2] in st["slices"]: return st["slices"][e[2]]
+        if e[2] in st["types"]:
+            ctx.err(f"variable {e[2]} is {st['types'][e[2]]}, "
+                    f"not []i64", e[1])
+        ctx.err(f"unknown variable {e[2]}", e[1])
+    if e[0] == "field" and e[2][0] == "var":
+        base = e[2][2]
+        if base in st["structs"]:
+            ty, fields = st["structs"][base]
+            if e[3] not in fields:
+                ctx.err(f"{ty} has no field {e[3]}", e[1])
+            if dict(ctx.members(ty))[e[3]] != "[]i64":
+                ctx.err(f"field {e[3]} is not []i64", e[1])
+            return fields[e[3]]
+        if base in st["types"]:
+            ctx.err(f"variable {base} is {st['types'][base]}, "
+                    f"not a struct", e[1])
+        ctx.err(f"unknown variable {base}", e[1])
+    ctx.err("sum/len/each needs a []i64 variable or field", e[1])
+
+def _lin_ev(ctx, e, st, clause=False, obs=None, ghosts=None):
+    """AST expr -> linear form. clause=True inside
+    promise/ensures/invariant (sum allowed); obs collects
+    overflow obligations for runtime subexpressions."""
     tag = e[0]
     if tag == "int": return _lin(e[2])
     if tag == "bool": return _lin(1 if e[2] else 0)
     if tag == "var":
-        if e[2] not in env:
-            _prove_err(fn, f"unknown variable {e[2]}", e[1])
-        return env[e[2]]
+        if ghosts and e[2] in ghosts: return ghosts[e[2]]
+        if e[2] in st["scalars"]: return st["scalars"][e[2]]
+        if e[2] in st["types"]:
+            ctx.err(f"variable {e[2]} is {st['types'][e[2]]}, "
+                    f"not i64", e[1])
+        ctx.err(f"unknown variable {e[2]}", e[1])
+    if tag == "field" and e[2][0] == "var":
+        base = e[2][2]
+        if base in st["structs"]:
+            ty, fields = st["structs"][base]
+            if e[3] not in fields:
+                ctx.err(f"{ty} has no field {e[3]}", e[1])
+            if dict(ctx.members(ty))[e[3]] != "i64":
+                ctx.err(f"field {e[3]} is not i64", e[1])
+            return fields[e[3]]
+        if base in st["types"]:
+            ctx.err(f"variable {base} is {st['types'][base]}, "
+                    f"not a struct", e[1])
+        ctx.err(f"unknown variable {base}", e[1])
+    if tag == "call" and e[2] in ("sum", "len", "each"):
+        if e[2] == "each":
+            ctx.err("each(xs) is only allowed as a top-level "
+                    "conjunct comparison, e.g. each(xs) >= 0", e[1])
+        if e[2] == "sum" and not clause:
+            if e[2] in ctx.user_fns:
+                ctx.err("unsupported expression (call); calls "
+                        "between proved fns are phase 3", e[1])
+            ctx.err("sum is promise-only (docs/PROOF.md): it has "
+                    "no runtime value", e[1])
+        if len(e[3]) != 1:
+            ctx.err(f"{e[2]}(xs) takes one slice", e[1])
+        i = _slice_id(ctx, e[3][0], st)
+        return ctx.sum_form(i) if e[2] == "sum" else ctx.len_form(i)
+    if tag == "call":
+        ctx.err("unsupported expression (call); calls between "
+                "proved fns are phase 3", e[1])
     if tag == "un" and e[2] == "-":
-        return _lmul(_lin_ev(fn, e[3], env), _Frac(-1))
+        r = _lmul(_lin_ev(ctx, e[3], st, clause, obs, ghosts),
+                  _Frac(-1))
+        if obs is not None: obs.append(r)
+        return r
     if tag == "bin" and e[2] in ("+", "-", "*"):
-        a = _lin_ev(fn, e[3], env); b = _lin_ev(fn, e[4], env)
-        if e[2] == "+": return _ladd(a, b)
-        if e[2] == "-": return _ladd(a, b, -1)
-        if _isconst(a): return _lmul(b, a.get(None, _Frac(0)))
-        if _isconst(b): return _lmul(a, b.get(None, _Frac(0)))
-        _prove_err(fn, "nonlinear term rejected, not approximated",
-                   e[1])
-    _prove_err(fn, f"unsupported expression ({tag})", e[1])
+        a = _lin_ev(ctx, e[3], st, clause, obs, ghosts)
+        b = _lin_ev(ctx, e[4], st, clause, obs, ghosts)
+        if e[2] == "+": r = _ladd(a, b)
+        elif e[2] == "-": r = _ladd(a, b, -1)
+        elif _isconst(a): r = _lmul(b, a.get(None, _Frac(0)))
+        elif _isconst(b): r = _lmul(a, b.get(None, _Frac(0)))
+        else:
+            ctx.err("nonlinear term rejected, not approximated",
+                    e[1])
+        if obs is not None: obs.append(r)
+        return r
+    ctx.err(f"unsupported expression ({tag})", e[1])
 
-def _formula(fn, e, env, neg=False):
+def _formula(ctx, e, st, neg=False, clause=True, obs=None,
+             ghosts=None):
     """Boolean AST -> DNF: list of constraint conjunctions.
     neg=True gives the DNF of NOT e."""
     if e[0] == "bin" and e[2] in ("&&", "||"):
-        # De Morgan: neg swaps the connective
         conj = (e[2] == "&&") != neg
-        a = _formula(fn, e[3], env, neg)
-        b = _formula(fn, e[4], env, neg)
+        a = _formula(ctx, e[3], st, neg, clause, obs, ghosts)
+        b = _formula(ctx, e[4], st, neg, clause, obs, ghosts)
         if conj: return [x + y for x in a for y in b]
         return a + b
     if e[0] == "un" and e[2] == "!":
-        return _formula(fn, e[3], env, not neg)
+        return _formula(ctx, e[3], st, not neg, clause, obs, ghosts)
     if e[0] == "bin" and e[2] in ("==", "!=", ">=", "<=", ">", "<"):
-        d = _ladd(_lin_ev(fn, e[3], env), _lin_ev(fn, e[4], env), -1)
+        d = _ladd(_lin_ev(ctx, e[3], st, clause, obs, ghosts),
+                  _lin_ev(ctx, e[4], st, clause, obs, ghosts), -1)
         nd = _lmul(d, _Frac(-1))
         table = {">=": [[(d, False)]], ">": [[(d, True)]],
                  "<=": [[(nd, False)]], "<": [[(nd, True)]],
@@ -8625,54 +8894,578 @@ def _formula(fn, e, env, neg=False):
         flip = {">=": "<", ">": "<=", "<=": ">", "<": ">=",
                 "==": "!=", "!=": "=="}
         return table[flip[e[2]]]
-    # bare arithmetic as bool: != 0 (negated: == 0)
-    d = _lin_ev(fn, e, env); nd = _lmul(d, _Frac(-1))
+    d = _lin_ev(ctx, e, st, clause, obs, ghosts)
+    nd = _lmul(d, _Frac(-1))
     if neg: return [[(d, False), (nd, False)]]
     return [[(d, True)], [(nd, True)]]
 
-def _prove_paths(fn, stmts, env, cons, obligations):
-    """Yield (env, constraints, ret_lin, obligations) per ret path.
-    obligations: linear forms that must stay inside i64 on this path."""
+def _formula_list(ctx, exprs, st, neg=False, ghosts=None):
+    """DNF of a conjunction of clause exprs (neg: its negation)."""
+    if neg:
+        out = []
+        for e in exprs:
+            out += _formula(ctx, e, st, neg=True, ghosts=ghosts)
+        return out
+    arms = [[]]
+    for e in exprs:
+        dnf = _formula(ctx, e, st, ghosts=ghosts)
+        arms = [a + b for a in arms for b in dnf]
+    return arms
+
+def _split_each(ctx, e, st, ghosts=None):
+    """Split top-level conjuncts: each(xs) comparisons become
+    (slice_id, dir, rhs_form) goals/bounds (dir +1: each >= rhs,
+    -1: each <= rhs); the rest stay as formula exprs."""
+    rest, goals = [], []
+    def walk(x):
+        if x[0] == "bin" and x[2] == "&&":
+            walk(x[3]); walk(x[4]); return
+        if x[0] == "bin" and x[2] in ("==", "!=", ">=", "<=",
+                                       ">", "<"):
+            sides = [y for y in (x[3], x[4])
+                     if y[0] == "call" and y[2] == "each"]
+            if sides:
+                if len(sides) != 1 or x[2] == "!=":
+                    ctx.err("each(xs) comparison must be "
+                            "each(xs) >= c, <= c or == c", x[1])
+                call = sides[0]
+                if len(call[3]) != 1:
+                    ctx.err("each(xs) takes one slice", x[1])
+                i = _slice_id(ctx, call[3][0], st)
+                other = x[4] if call is x[3] else x[3]
+                rhs = _lin_ev(ctx, other, st, clause=True,
+                              ghosts=ghosts)
+                op = x[2] if call is x[3] else \
+                    {">=": "<=", ">": "<", "<=": ">=",
+                     "<": ">", "==": "=="}[x[2]]
+                if op in (">=", ">"):
+                    goals.append((i, 1, _ladd(rhs, _lin(1))
+                                  if op == ">" else rhs))
+                if op in ("<=", "<"):
+                    goals.append((i, -1, _ladd(rhs, _lin(-1))
+                                  if op == "<" else rhs))
+                if op == "==":
+                    goals.append((i, 1, rhs)); goals.append((i, -1, rhs))
+                return
+        rest.append(x)
+    walk(e)
+    return rest, goals
+
+def _record_each(ctx, st, goals):
+    """Assume each-bounds: record them on st, return axiom
+    constraints (constant bound c: sum >= c*len / sum <= c*len)."""
+    cons = []
+    for i, d, rhs in goals:
+        st["each"].setdefault(i, []).append((d, rhs))
+        if _isconst(rhs):
+            c = rhs.get(None, _Frac(0))
+            ax = _ladd(ctx.sum_form(i),
+                       _lmul(ctx.len_form(i), c), -1)
+            cons.append((ax if d > 0 else _lmul(ax, _Frac(-1)),
+                         False))
+    return cons
+
+def _check_each(ctx, st, cons, goals):
+    """Every each-goal implied by a recorded bound + cons?"""
+    for i, d, rhs in goals:
+        ok = False
+        for kd, kform in st["each"].get(i, []):
+            if kd != d: continue
+            # dir +1: known >= rhs  <=>  not (rhs - known >= 1)
+            # dir -1: known <= rhs  <=>  not (known - rhs >= 1)
+            diff = _ladd(rhs, kform, -1) if d > 0 else \
+                _ladd(kform, rhs, -1)
+            if _fm_unsat(cons + [(_ladd(diff, _lin(-1)), False)]):
+                ok = True; break
+        if not ok: return False
+    return True
+
+def _assume_clause(ctx, e, st, cons, ghosts=None):
+    """Yield (state, cons) arms assuming clause/invariant e."""
+    rest, goals = _split_each(ctx, e, st, ghosts)
+    st2 = _pcopy(st)
+    cons2 = cons + _record_each(ctx, st2, goals)
+    for arm in _formula_list(ctx, rest, st, ghosts=ghosts):
+        yield st2, cons2 + arm
+
+def _prove_clause(ctx, e, st, cons, ghosts=None, bounds_st=None):
+    """True if clause/invariant e follows from cons (+ recorded
+    each-bounds on bounds_st, default st)."""
+    rest, goals = _split_each(ctx, e, st, ghosts)
+    if not _check_each(ctx, bounds_st or st, cons, goals):
+        return False
+    return all(_fm_unsat(cons + arm)
+               for arm in _formula_list(ctx, rest, st, neg=True,
+                                        ghosts=ghosts))
+
+def _pseudo_state(ctx, ty, value, st):
+    """State where a struct's bare field names are in scope
+    (struct invariant translation). Shares each-bounds with st."""
+    _, fields = value
+    ps = _pstate(); ps["each"] = st["each"]
+    for fname, fty in ctx.members(ty):
+        ps["types"][fname] = fty
+        if fty == "i64": ps["scalars"][fname] = fields[fname]
+        else: ps["slices"][fname] = fields[fname]
+    return ps
+
+def _assume_struct_inv(ctx, ty, value, st, cons):
+    inv = ctx.invariant(ty)
+    if inv is None:
+        yield st, cons; return
+    st2 = _pcopy(st)
+    ps = _pseudo_state(ctx, ty, value, st2)
+    rest, goals = _split_each(ctx, inv, ps)
+    cons2 = cons + _record_each(ctx, st2, goals)
+    for arm in _formula_list(ctx, rest, ps):
+        yield st2, cons2 + arm
+
+def _prove_struct_inv(ctx, ty, value, st, cons):
+    inv = ctx.invariant(ty)
+    if inv is None: return True
+    ps = _pseudo_state(ctx, ty, value, st)
+    return _prove_clause(ctx, inv, ps, cons, bounds_st=st)
+
+def _check_obs(ctx, cons, obs):
+    for ob in obs:
+        for bound in (_ladd(ob, _lin(-_I64LO)),
+                      _ladd(_lin(_I64HI), ob, -1)):
+            if not _fm_unsat(cons + [(_lmul(bound, _Frac(-1)),
+                                      True)]):
+                return False
+    return True
+
+def _eval_struct(ctx, e, st, obs):
+    """Struct value (ty, {field: form|slice_id}) from a struct
+    literal or a struct variable copy."""
+    if e[0] == "var" and e[2] in st["structs"]:
+        ty, fields = st["structs"][e[2]]
+        return ty, dict(fields)
+    if e[0] == "structlit":
+        ty = e[2]
+        if not ctx.clause_ty(ty) or not ctx.is_struct(ty):
+            ctx.err(f"struct {ty} is not a proved struct "
+                    f"(fields must be i64/[]i64)", e[1])
+        fields = {}
+        for fname, fexpr in e[3]:
+            fty = dict(ctx.members(ty))[fname]
+            if fty == "i64":
+                v = _lin_ev(ctx, fexpr, st, obs=obs)
+                obs.append(v); fields[fname] = v
+            else:
+                fields[fname] = _slice_id(ctx, fexpr, st)
+        return ty, fields
+    ctx.err(f"unsupported expression ({e[0]})", e[1])
+
+def _eval_value(ctx, e, st, obs):
+    """(type, value): i64 form, []i64 slice id, struct value."""
+    if e[0] == "structlit":
+        ty, fields = _eval_struct(ctx, e, st, obs)
+        return ty, (ty, fields)
+    if e[0] == "var" and e[2] in st["types"]:
+        ty = st["types"][e[2]]
+        if ty == "[]i64": return ty, st["slices"][e[2]]
+        if ctx.is_struct(ty):
+            return ty, (ty, dict(st["structs"][e[2]][1]))
+    if e[0] == "field" and e[2][0] == "var" and \
+       e[2][2] in st["structs"]:
+        bty, fields = st["structs"][e[2][2]]
+        if e[3] in fields and \
+           dict(ctx.members(bty))[e[3]] == "[]i64":
+            return "[]i64", fields[e[3]]
+    v = _lin_ev(ctx, e, st, obs=obs)
+    obs.append(v)
+    return "i64", v
+
+def _bind(st, name, ty, value):
+    st["types"][name] = ty
+    st["scalars"].pop(name, None); st["slices"].pop(name, None)
+    st["structs"].pop(name, None)
+    if ty == "i64": st["scalars"][name] = value
+    elif ty == "[]i64": st["slices"][name] = value
+    else: st["structs"][name] = value
+
+def _assigned(body):
+    """Names assigned in a loop body (var targets + field bases),
+    names declared in it, and nested loop variables."""
+    assigned, declared, loopvars = set(), set(), set()
+    def walk(stmts):
+        for s in stmts:
+            tag = s[0]
+            if tag == "decl": declared.add(s[2])
+            elif tag == "assign":
+                t = s[2]
+                if t[0] == "var": assigned.add(t[2])
+                elif t[0] == "field" and t[2][0] == "var":
+                    assigned.add(t[2][2])
+            elif tag == "if": walk(s[3]); walk(s[4])
+            elif tag == "forrange":
+                loopvars.add(s[2]); walk(s[5])
+            elif tag == "forslice":
+                loopvars.add(s[2]); walk(s[4])
+            elif tag == "forcond": walk(s[3])
+    walk(body)
+    return assigned, declared, loopvars
+
+def _no_jump(ctx, body):
+    for s in body:
+        tag = s[0]
+        if tag == "ret":
+            ctx.err("ret inside proved loop is not supported "
+                    "(phase 2)", s[1])
+        if tag in ("break", "continue"):
+            ctx.err(f"{tag} inside proved loop is not supported "
+                    f"(phase 2)", s[1])
+        if tag == "if":
+            _no_jump(ctx, s[3]); _no_jump(ctx, s[4])
+        elif tag == "forrange": _no_jump(ctx, s[5])
+        elif tag == "forslice": _no_jump(ctx, s[4])
+        elif tag == "forcond": _no_jump(ctx, s[3])
+
+def _havoc(ctx, st, names):
+    """Copy of st with assigned vars havoced (fresh atoms);
+    returns (state, extra range constraints). Slice identities
+    are kept (slice assignment in a proved loop is rejected)."""
+    st2 = _pcopy(st); cons = []
+    for name in sorted(names):
+        if name not in st2["types"]: continue
+        ty = st2["types"][name]
+        if ty == "i64":
+            f = ctx.havoc(); st2["scalars"][name] = f
+            cons += _range_cons(f)
+        elif ctx.is_struct(ty):
+            fields = dict(st2["structs"][name][1])
+            for fname, fty in ctx.members(ty):
+                if fty == "i64":
+                    f = ctx.havoc(); fields[fname] = f
+                    cons += _range_cons(f)
+            st2["structs"][name] = (ty, fields)
+    return st2, cons
+
+def _exec_loop(ctx, s, st, cons, obs):
+    """Prove a loop invariant; yield exit (state, cons, obs)."""
+    tag, line = s[0], s[1]
+    inv = s[-1]
+    body = s[5] if tag == "forrange" else \
+        s[4] if tag == "forslice" else s[3]
+    if inv is None:
+        ctx.err("loop without invariant in proved fn "
+                "(state an invariant clause)", line)
+    _no_jump(ctx, body)
+    assigned, declared, loopvars = _assigned(body)
+    outer = assigned - declared - loopvars
+    # slice identity must be stable across the loop
+    for name in sorted(outer):
+        ty = st["types"].get(name)
+        if ty == "[]i64":
+            ctx.err(f"assignment to slice variable {name} inside "
+                    f"proved loop is not supported (phase 2)", line)
+        if ty and ctx.is_struct(ty) and \
+           any(mt == "[]i64" for _, mt in ctx.members(ty)):
+            # field assignment to an i64 field is fine (havoc
+            # keeps the slice identity); whole-struct assignment
+            # is caught in _exec_stmts via the same check there
+            pass
+    var = s[2] if tag in ("forrange", "forslice") else None
+    if var is not None:
+        if var in st["types"]:
+            ctx.err(f"loop variable {var} shadows an existing "
+                    f"variable in proved fn (rename it; phase 2)",
+                    line)
+        if var in assigned:
+            ctx.err(f"assignment to loop variable {var} inside "
+                    f"proved loop is rejected", line)
+    if tag == "forrange":
+        bound_vars = set()
+        def collect(e):
+            if isinstance(e, tuple):
+                if e and e[0] == "var": bound_vars.add(e[2])
+                for y in e[2:]: collect(y)
+            elif isinstance(e, list):
+                for y in e: collect(y)
+        collect(s[3]); collect(s[4])
+        bad = sorted(bound_vars & outer)
+        if bad:
+            ctx.err(f"assignment to loop bound variable {bad[0]} "
+                    f"inside proved loop is rejected", line)
+        bobs = []
+        lo = _lin_ev(ctx, s[3], st, obs=bobs)
+        hi = _lin_ev(ctx, s[4], st, obs=bobs)
+        obs = obs + bobs + [lo, hi]
+        # initiation: invariant at i = lo
+        st0 = _pcopy(st); _bind(st0, var, "i64", lo)
+        if not _prove_clause(ctx, inv, st0, cons):
+            ctx.fail("loop invariant initiation not proved")
+        # preservation: havoc assigned + i, assume invariant
+        # and lo <= i < hi, run body, prove invariant at i+1
+        stp, hcons = _havoc(ctx, st, outer)
+        iform = ctx.havoc(); _bind(stp, var, "i64", iform)
+        cons_p = cons + hcons + _range_cons(iform) + \
+            [(_ladd(iform, lo, -1), False),
+             (_ladd(hi, iform, -1), True)]
+        for stp2, cons_p2 in _assume_clause(ctx, inv, stp, cons_p):
+            for kind, _, ste, conse, obse in _exec_stmts(
+                    ctx, body, stp2, cons_p2, [], in_loop=True):
+                if kind != "end": continue
+                stn = _pcopy(ste)
+                _bind(stn, var, "i64", _ladd(iform, _lin(1)))
+                if not _prove_clause(ctx, inv, stn, conse):
+                    ctx.fail("loop invariant preservation "
+                             "not proved")
+                if not _check_obs(ctx, conse, obse):
+                    ctx.fail("overflow in loop body not proved")
+        # exit: not ran (i = lo, vars unchanged) or ran
+        # (i = hi, assigned vars havoced); invariant holds
+        st_a = _pcopy(st); _bind(st_a, var, "i64", lo)
+        cons_a = cons + [(_ladd(lo, hi, -1), False)]
+        for ste, conse in _assume_clause(ctx, inv, st_a, cons_a):
+            yield ste, conse, obs
+        st_b, hcons = _havoc(ctx, st, outer)
+        _bind(st_b, var, "i64", hi)
+        cons_b = cons + hcons + [(_ladd(hi, lo, -1), True)]
+        for ste, conse in _assume_clause(ctx, inv, st_b, cons_b):
+            yield ste, conse, obs
+        return
+    if tag == "forslice":
+        for g in ("seen", "count"):
+            if g in st["types"]:
+                ctx.err(f"ghost {g} shadows an existing variable "
+                        f"in proved fn (rename it; phase 2)", line)
+        # slice expression type must be []i64
+        sty = None
+        if s[3][0] == "var": sty = st["types"].get(s[3][2])
+        elif s[3][0] == "field" and s[3][2][0] == "var" and \
+                s[3][2][2] in st["structs"]:
+            bty = st["structs"][s[3][2][2]][0]
+            sty = dict(ctx.members(bty)).get(s[3][3])
+        if sty != "[]i64":
+            ctx.err("proved for-slice loop needs a []i64 slice",
+                    line)
+        sid = _slice_id(ctx, s[3], st)
+        base = s[3][2] if s[3][0] == "var" else s[3][2][2]
+        if base in outer:
+            ctx.err(f"assignment to loop slice variable {base} "
+                    f"inside proved loop is rejected", line)
+        sumf, lenf = ctx.sum_form(sid), ctx.len_form(sid)
+        # initiation: seen = 0, count = 0
+        ghosts0 = {"seen": _lin(0), "count": _lin(0)}
+        if not _prove_clause(ctx, inv, st, cons, ghosts=ghosts0):
+            ctx.fail("loop invariant initiation not proved")
+        # preservation: havoc assigned, element x (each-bounds
+        # apply), ghosts seen/count (count < len, seen bounded
+        # by constant each-bounds times count)
+        stp, hcons = _havoc(ctx, st, outer)
+        xform = ctx.havoc(); _bind(stp, var, "i64", xform)
+        seenf, countf = ctx.havoc(), ctx.havoc()
+        ghosts = {"seen": seenf, "count": countf}
+        cons_p = cons + hcons + _range_cons(xform) + \
+            [(countf, False), (_ladd(lenf, countf, -1), True)]
+        for d, rhs in st["each"].get(sid, []):
+            cons_p.append((_ladd(xform, rhs, -1) if d > 0
+                           else _ladd(rhs, xform, -1), False))
+            if _isconst(rhs):
+                c = rhs.get(None, _Frac(0))
+                ax = _ladd(seenf, _lmul(countf, c), -1)
+                cons_p.append((ax if d > 0
+                               else _lmul(ax, _Frac(-1)), False))
+                # remaining elements (len-count-1 of them) also
+                # satisfy the bound: sum >= seen + x +
+                # c*(len-count-1) for each >= c (mirrored <=)
+                rem = _ladd(_ladd(lenf, countf, -1), _lin(-1))
+                ax2 = _ladd(_ladd(sumf, seenf, -1), xform, -1)
+                ax2 = _ladd(ax2, _lmul(rem, c), -1)
+                cons_p.append((ax2 if d > 0
+                               else _lmul(ax2, _Frac(-1)), False))
+        for stp2, cons_p2 in _assume_clause(ctx, inv, stp, cons_p,
+                                            ghosts=ghosts):
+            for kind, _, ste, conse, obse in _exec_stmts(
+                    ctx, body, stp2, cons_p2, [], in_loop=True):
+                if kind != "end": continue
+                gn = {"seen": _ladd(seenf, xform),
+                      "count": _ladd(countf, _lin(1))}
+                if not _prove_clause(ctx, inv, ste, conse,
+                                     ghosts=gn):
+                    ctx.fail("loop invariant preservation "
+                             "not proved")
+                if not _check_obs(ctx, conse, obse):
+                    ctx.fail("overflow in loop body not proved")
+        # exit: seen = sum(xs), count = len(xs), assigned havoc
+        ste0, hcons = _havoc(ctx, st, outer)
+        ghosts_e = {"seen": sumf, "count": lenf}
+        for ste, conse in _assume_clause(ctx, inv, ste0,
+                                         cons + hcons,
+                                         ghosts=ghosts_e):
+            yield ste, conse, obs
+        return
+    # forcond: partial correctness (termination not proved)
+    if not _prove_clause(ctx, inv, st, cons):
+        ctx.fail("loop invariant initiation not proved")
+    stp, hcons = _havoc(ctx, st, outer)
+    cons_p = cons + hcons
+    cobs = []
+    cond_dnf = _formula(ctx, s[2], stp, clause=False, obs=cobs)
+    for stp2, cons_p2 in _assume_clause(ctx, inv, stp, cons_p):
+        if not _check_obs(ctx, cons_p2, cobs):
+            ctx.fail("overflow in loop condition not proved")
+        for arm in cond_dnf:
+            for kind, _, ste, conse, obse in _exec_stmts(
+                    ctx, body, stp2, cons_p2 + arm, [],
+                    in_loop=True):
+                if kind != "end": continue
+                if not _prove_clause(ctx, inv, ste, conse):
+                    ctx.fail("loop invariant preservation "
+                             "not proved")
+                if not _check_obs(ctx, conse, obse):
+                    ctx.fail("overflow in loop body not proved")
+    ste0, hcons = _havoc(ctx, st, outer)
+    neg_dnf = _formula(ctx, s[2], ste0, neg=True, clause=False)
+    for ste, conse in _assume_clause(ctx, inv, ste0, cons + hcons):
+        for arm in neg_dnf:
+            yield ste, conse + arm, obs
+
+def _exec_stmts(ctx, stmts, st, cons, obs, in_loop=False):
+    """Yield (kind, ret_value, state, cons, obs) per path;
+    kind is "ret" or "end" (fell off the end)."""
     if not stmts:
-        _prove_err(fn, "a path reaches the end without ret")
+        yield "end", None, st, cons, obs; return
     s, rest = stmts[0], stmts[1:]
     tag = s[0]
     if tag == "ret":
-        if s[2] is None: _prove_err(fn, "ret with no value", s[1])
-        r = _lin_ev(fn, s[2], env)
-        yield env, cons, r, obligations + [r]
-    elif tag in ("decl", "assign"):
-        if tag == "decl":
-            name, op, rhs = s[2], "=", s[3]
-        else:
-            if s[2][0] != "var":
-                _prove_err(fn, "assignment to a non-variable", s[1])
-            name, op, rhs = s[2][2], s[3], s[4]
-            if name not in env:
-                _prove_err(fn, f"unknown variable {name}", s[1])
-        v = _lin_ev(fn, rhs, env)
-        if op == "=": pass
-        elif op in ("+=", "-=", "*="):
-            cur = env[name]
-            if op == "+=": v = _ladd(cur, v)
-            elif op == "-=": v = _ladd(cur, v, -1)
-            elif _isconst(v): v = _lmul(cur, v.get(None, _Frac(0)))
-            elif _isconst(cur): v = _lmul(v, cur.get(None, _Frac(0)))
-            else: _prove_err(fn, "nonlinear term rejected", s[1])
-        else:
-            _prove_err(fn, f"unsupported assignment {op}", s[1])
-        env2 = dict(env); env2[name] = v
-        yield from _prove_paths(fn, rest, env2, cons,
-                                obligations + [v])
-    elif tag == "if":
-        for branch, dnf in ((s[3], _formula(fn, s[2], env)),
-                            (s[4], _formula(fn, s[2], env, neg=True))):
-            for extra in dnf:
-                yield from _prove_paths(fn, branch + rest, env,
-                                        cons + extra, obligations)
-    else:
-        _prove_err(fn, f"unsupported statement ({tag}); loops and "
-                       f"calls are phase 2/3", s[1])
+        if in_loop:
+            ctx.err("ret inside proved loop is not supported "
+                    "(phase 2)", s[1])
+        if s[2] is None: ctx.err("ret with no value", s[1])
+        robs = []
+        ty, value = _eval_value(ctx, s[2], st, robs)
+        if ty != ctx.fn[4]:
+            ctx.err(f"ret is {ty}, fn returns {ctx.fn[4]}", s[1])
+        if ctx.is_struct(ty):
+            robs += [value[1][f] for f, mt in ctx.members(ty)
+                     if mt == "i64"]
+        yield "ret", value, st, cons, obs + robs
+        return
+    if tag == "decl":
+        if s[2] in st["types"]:
+            ctx.err(f"redeclaration of {s[2]} in proved fn is "
+                    f"not supported (rename the local; phase 2)",
+                    s[1])
+        dobs = []
+        ty, value = _eval_value(ctx, s[3], st, dobs)
+        st2 = _pcopy(st); _bind(st2, s[2], ty, value)
+        yield from _exec_stmts(ctx, rest, st2, cons, obs + dobs,
+                               in_loop)
+        return
+    if tag == "assign":
+        target, op, rhs = s[2], s[3], s[4]
+        aobs = []
+        if target[0] == "index":
+            ctx.err("element mutation xs[i] = ... in proved fn "
+                    "is rejected (it would stale sum(xs); "
+                    "phase 2)", s[1])
+        if target[0] == "var":
+            name = target[2]
+            if name not in st["types"]:
+                ctx.err(f"unknown variable {name}", s[1])
+            ty = st["types"][name]
+            st2 = _pcopy(st)
+            if ty == "i64":
+                v = _lin_ev(ctx, rhs, st, obs=aobs)
+                cur = st["scalars"][name]
+                if op == "=": pass
+                elif op == "+=": v = _ladd(cur, v)
+                elif op == "-=": v = _ladd(cur, v, -1)
+                elif op == "*=":
+                    if _isconst(v):
+                        v = _lmul(cur, v.get(None, _Frac(0)))
+                    elif _isconst(cur):
+                        v = _lmul(v, cur.get(None, _Frac(0)))
+                    else:
+                        ctx.err("nonlinear term rejected", s[1])
+                else:
+                    ctx.err(f"unsupported assignment {op}", s[1])
+                aobs.append(v); _bind(st2, name, ty, v)
+            elif op != "=":
+                ctx.err(f"unsupported assignment {op}", s[1])
+            elif ty == "[]i64":
+                _bind(st2, name, ty, _slice_id(ctx, rhs, st))
+            elif ctx.is_struct(ty):
+                vty, value = _eval_struct(ctx, rhs, st, aobs)
+                if vty != ty:
+                    ctx.err(f"assignment is {vty}, variable is "
+                            f"{ty}", s[1])
+                if in_loop and any(mt == "[]i64" for _, mt
+                                   in ctx.members(ty)):
+                    ctx.err(f"assignment to struct {name} with "
+                            f"slice fields inside proved loop is "
+                            f"not supported (phase 2)", s[1])
+                _bind(st2, name, ty, value)
+            else:
+                ctx.err(f"assignment to {ty} variable in proved "
+                        f"fn is not supported", s[1])
+            yield from _exec_stmts(ctx, rest, st2, cons,
+                                   obs + aobs, in_loop)
+            return
+        if target[0] == "field" and target[2][0] == "var":
+            base, fname = target[2][2], target[3]
+            if base not in st["structs"]:
+                ctx.err(f"unknown variable {base}", s[1])
+            ty, fields = st["structs"][base]
+            if fname not in fields:
+                ctx.err(f"{ty} has no field {fname}", s[1])
+            fty = dict(ctx.members(ty))[fname]
+            st2 = _pcopy(st)
+            fields2 = dict(st2["structs"][base][1])
+            if fty == "i64":
+                v = _lin_ev(ctx, rhs, st, obs=aobs)
+                cur = fields[fname]
+                if op == "=": pass
+                elif op == "+=": v = _ladd(cur, v)
+                elif op == "-=": v = _ladd(cur, v, -1)
+                elif op == "*=":
+                    if _isconst(v):
+                        v = _lmul(cur, v.get(None, _Frac(0)))
+                    elif _isconst(cur):
+                        v = _lmul(v, cur.get(None, _Frac(0)))
+                    else:
+                        ctx.err("nonlinear term rejected", s[1])
+                else:
+                    ctx.err(f"unsupported assignment {op}", s[1])
+                aobs.append(v); fields2[fname] = v
+            elif op != "=":
+                ctx.err(f"unsupported assignment {op}", s[1])
+            else:
+                if in_loop:
+                    ctx.err(f"assignment to slice field {fname} "
+                            f"inside proved loop is not supported "
+                            f"(phase 2)", s[1])
+                fields2[fname] = _slice_id(ctx, rhs, st)
+            st2["structs"][base] = (ty, fields2)
+            yield from _exec_stmts(ctx, rest, st2, cons,
+                                   obs + aobs, in_loop)
+            return
+        ctx.err("assignment to a non-variable", s[1])
+    if tag == "if":
+        cobs = []
+        for branch, dnf in (
+                (s[3], _formula(ctx, s[2], st, clause=False,
+                                obs=cobs)),
+                (s[4], _formula(ctx, s[2], st, neg=True,
+                                clause=False))):
+            for arm in dnf:
+                yield from _exec_stmts(ctx, branch + rest, st,
+                                       cons + arm, obs + cobs,
+                                       in_loop)
+        return
+    if tag in ("forrange", "forslice", "forcond"):
+        for ste, conse, obse in _exec_loop(ctx, s, st, cons, obs):
+            yield from _exec_stmts(ctx, rest, ste, conse, obse,
+                                   in_loop)
+        return
+    if tag in ("break", "continue"):
+        ctx.err(f"{tag} inside proved loop is not supported "
+                f"(phase 2)", s[1])
+    ctx.err(f"unsupported statement ({tag}); calls are phase 3",
+            s[1])
 
 def _concrete(fn, e, vals):
     tag = e[0]
@@ -8711,20 +9504,40 @@ def _run_concrete(fn, stmts, vals):
     return None
 
 def _counterexample(fn, promise, ensures):
+    """Small counterexample for i64-only fns (phase 1 hunt);
+    struct/slice/loop fns get none."""
+    if fn[4] != "i64" or any(t != "i64" for _, t in fn[3]):
+        return None
+    def bad(x):
+        if isinstance(x, tuple):
+            if x and x[0] in ("call", "field", "structlit",
+                              "forrange", "forslice", "forcond",
+                              "index"):
+                return True
+            return any(bad(y) for y in x)
+        if isinstance(x, list):
+            return any(bad(y) for y in x)
+        return False
+    if bad(fn[6]) or bad(promise) or bad(ensures):
+        return None
     from itertools import product
     params = [p for p, _ in fn[3]]
     if len(params) > 4: return None
     for combo in product(range(-8, 65), repeat=len(params)):
         vals = dict(zip(params, combo))
         try:
-            if promise and not _concrete(fn, promise, vals): continue
+            if promise and not _concrete(fn, promise, vals):
+                continue
             r = _run_concrete(fn, fn[6], dict(vals))
         except Exception:
             continue
         if r is None: continue
         vals["ret"] = r
-        if not _concrete(fn, ensures, vals) or \
-           not (_I64LO <= r <= _I64HI):
+        try:
+            ok = _concrete(fn, ensures, vals)
+        except Exception:
+            return None
+        if not ok or not (_I64LO <= r <= _I64HI):
             return ", ".join(f"{k}={vals[k]}"
                              for k in params + ["ret"])
     return None
@@ -8732,63 +9545,179 @@ def _counterexample(fn, promise, ensures):
 def _clauses(f):
     return f[10] if len(f) > 10 else None
 
+def _base_state(ctx):
+    """Param bindings + entry constraints. Params of
+    non-clause type (only possible when proving a struct
+    invariant return without clauses) are bound as opaque:
+    referencing them in the body is an error."""
+    st = _pstate(); cons = []
+    for name, ty in ctx.fn[3]:
+        if ty == "i64":
+            f = _atom(name); _bind(st, name, ty, f)
+            cons += _range_cons(f)
+        elif ty == "[]i64":
+            i = ctx.new_slice(base=True); _bind(st, name, ty, i)
+            cons.append((ctx.len_form(i), False))
+        elif ctx.clause_ty(ty):
+            fields = {}
+            for fname, fty in ctx.members(ty):
+                if fty == "i64":
+                    f = _atom(f"{name}.{fname}")
+                    fields[fname] = f; cons += _range_cons(f)
+                else:
+                    i = ctx.new_slice(base=True)
+                    fields[fname] = i
+                    cons.append((ctx.len_form(i), False))
+            _bind(st, name, ty, (ty, fields))
+        else:
+            st["types"][name] = ty
+    return st, cons
+
+def _validate_fn(ctx):
+    """Shape-check one clause-carrying fn (always)."""
+    f = ctx.fn
+    promise, ensures = _clauses(f)
+    if f[5]:
+        ctx.err("!io fns cannot carry promises yet")
+    if f[6] is None:
+        ctx.err("extern fns cannot carry promises")
+    if not ctx.clause_ty(f[4]) or \
+       any(not ctx.clause_ty(t) for _, t in f[3]):
+        ctx.err("params and return must be i64, []i64 or a "
+                "struct of i64/[]i64 fields")
+    if ensures is None:
+        ctx.err("promise without ensures proves nothing; "
+                "state what the fn guarantees")
+    st, _ = _base_state(ctx)
+    if promise:
+        rest, _ = _split_each(ctx, promise, st)
+        _formula_list(ctx, rest, st)
+    # ensures: params at their entry values, plus ret
+    st2 = _pcopy(st)
+    if f[4] == "i64":
+        _bind(st2, "ret", "i64", _atom("ret"))
+    elif f[4] == "[]i64":
+        _bind(st2, "ret", "[]i64", ctx.new_slice())
+    else:
+        fields = {}
+        for fname, fty in ctx.members(f[4]):
+            fields[fname] = _atom(f"ret.{fname}") \
+                if fty == "i64" else ctx.new_slice()
+        _bind(st2, "ret", f[4], (f[4], fields))
+    rest, _ = _split_each(ctx, ensures, st2)
+    _formula_list(ctx, rest, st2)
+
 def validate_promises(fns):
-    """Shape-check every promise/ensures clause (always, with or
-    without --prove, so a clause can never be silently meaningless).
-    Returns the list of fns carrying clauses."""
+    """Shape-check struct invariants and every promise/ensures
+    clause (always, with or without --prove, so a clause can
+    never be silently meaningless). Returns the fns --prove
+    must prove: clause fns plus fns returning an invariant
+    struct (preservation is proved even without clauses)."""
+    types = build_types(fns)
+    user_fns = {f[2] for f in fns if f[0] == "fn"}
+    for f in fns:
+        if f[0] != "struct" or len(f) <= 4 or f[4] is None:
+            continue
+        pseudo = ("fn", f[1], f[2])
+        ctx = _PCtx(pseudo, types, user_fns)
+        for fname, fty in f[3]:
+            if fty not in ("i64", "[]i64"):
+                _prove_err(pseudo,
+                           f"struct {f[2]} invariant needs "
+                           f"i64/[]i64 fields, field {fname} "
+                           f"is {fty}", f[1])
+        st = _pstate(); fields = {}
+        for fname, fty in f[3]:
+            fields[fname] = _atom(fname) if fty == "i64" \
+                else ctx.new_slice()
+        ps = _pseudo_state(ctx, f[2], (f[2], fields), st)
+        rest, _ = _split_each(ctx, f[4], ps)
+        _formula_list(ctx, rest, ps)
     out = []
     for f in fns:
         if f[0] != "fn": continue
-        cl = _clauses(f)
-        if not cl: continue
-        promise, ensures = cl
-        if f[5]:
-            _prove_err(f, "!io fns cannot carry promises yet")
-        if f[6] is None:
-            _prove_err(f, "extern fns cannot carry promises")
-        if f[4] != "i64" or any(t != "i64" for _, t in f[3]):
-            _prove_err(f, "params and return must all be i64")
-        if ensures is None:
-            _prove_err(f, "promise without ensures proves nothing; "
-                          "state what the fn guarantees")
-        # vars in clauses: params (+ ret in ensures only); the
-        # whole clause must be in the linear subset
-        env = {p: _lin(0) | {p: _Frac(1)} for p, _ in f[3]}
-        if promise: _formula(f, promise, env)
-        _formula(f, ensures, env | {"ret": _lin(0) | {"ret": _Frac(1)}})
-        out.append(f)
+        if _clauses(f):
+            _validate_fn(_PCtx(f, types, user_fns))
+            out.append(f)
+        elif types.get(f[4], {}).get("invariant") is not None:
+            out.append(f)
     return out
 
+def _prove_fn(ctx):
+    f = ctx.fn
+    cl = _clauses(f)
+    promise, ensures = cl if cl else (None, None)
+    if f[5]:
+        ctx.err("!io fns cannot carry promises yet" if cl else
+                "fn returning an invariant struct must be pure "
+                "to prove preservation")
+    if f[6] is None:
+        ctx.err("extern fns cannot carry promises" if cl else
+                "extern fn returning an invariant struct "
+                "cannot be proved")
+    st, cons = _base_state(ctx)
+    orig = _pcopy(st)
+    branches = [(st, cons)]
+    # struct invariants assumed on entry for struct params
+    for name, ty in f[3]:
+        if ctx.is_struct(ty) and ctx.invariant(ty) is not None:
+            branches = [b2 for st1, cons1 in branches
+                        for b2 in _assume_struct_inv(
+                            ctx, ty, st1["structs"][name],
+                            st1, cons1)]
+    if promise:
+        branches = [b2 for st1, cons1 in branches
+                    for b2 in _assume_clause(ctx, promise,
+                                             st1, cons1)]
+    # empty slice: len == 0 implies sum == 0
+    for i in ctx.base_slices:
+        lenf, sumf = ctx.len_form(i), ctx.sum_form(i)
+        empty = [(_lmul(lenf, _Frac(-1)), False),
+                 (sumf, False), (_lmul(sumf, _Frac(-1)), False)]
+        nonempty = [(_ladd(lenf, _lin(-1)), False)]
+        branches = [(st1, cons1 + arm)
+                    for st1, cons1 in branches
+                    for arm in (empty, nonempty)]
+    for st1, cons1 in branches:
+        for kind, value, ste, conse, obse in _exec_stmts(
+                ctx, f[6], st1, cons1, []):
+            if kind != "ret":
+                ctx.err("a path reaches the end without ret")
+            if not _check_obs(ctx, conse, obse):
+                ctx.fail()
+            if ensures is not None:
+                stc = _pcopy(orig)
+                stc["each"] = ste["each"]
+                _bind(stc, "ret", f[4], value)
+                if not _prove_clause(ctx, ensures, stc, conse,
+                                     bounds_st=ste):
+                    ctx.fail()
+            if ctx.is_struct(f[4]) and \
+                    ctx.invariant(f[4]) is not None:
+                if not _prove_struct_inv(ctx, f[4], value,
+                                         ste, conse):
+                    ctx.fail()
+    return ctx.proved
+
 def prove_promises(fns):
-    """--prove: prove every clause-carrying fn, or fail the build."""
+    """--prove: prove every clause-carrying fn and every fn
+    returning an invariant struct, or fail the build."""
+    types = build_types(fns)
+    user_fns = {f[2] for f in fns if f[0] == "fn"}
     for f in validate_promises(fns):
-        promise, ensures = _clauses(f)
-        env = {p: _lin(0) | {p: _Frac(1)} for p, _ in f[3]}
-        i64cons = []
-        for p, _ in f[3]:
-            i64cons += [(_ladd(env[p], _lin(-_I64LO)), False),
-                        (_ladd(_lin(_I64HI), env[p], -1), False)]
-        base_dnf = _formula(f, promise, env) if promise else [[]]
-        proved = True
-        for base in base_dnf:
-            for env2, cons, ret, obs in _prove_paths(
-                    f, f[6], env, base + i64cons, []):
-                env3 = dict(env2); env3["ret"] = ret
-                for neg in _formula(f, ensures, env3, neg=True):
-                    if not _fm_unsat(cons + neg): proved = False
-                for ob in obs:
-                    for bound in (_ladd(ob, _lin(-_I64LO)),
-                                  _ladd(_lin(_I64HI), ob, -1)):
-                        if not _fm_unsat(cons +
-                                         [(_lmul(bound, _Frac(-1)),
-                                           True)]):
-                            proved = False
-        if not proved:
-            cex = _counterexample(f, promise, ensures)
-            raise Err(f"promise not proved for fn {f[2]}" +
-                      (f": counterexample {cex}" if cex else
-                       " (no small counterexample; the promise may "
-                       "still be true, but phase 1 cannot prove it)"),
+        ctx = _PCtx(f, types, user_fns)
+        if not _prove_fn(ctx):
+            cl = _clauses(f)
+            promise, ensures = cl if cl else (None, None)
+            if ctx.reason:
+                detail = f": {ctx.reason}"
+            else:
+                cex = _counterexample(f, promise, ensures) \
+                    if ensures is not None else None
+                detail = f": counterexample {cex}" if cex else \
+                    " (no small counterexample; the promise may " \
+                    "still be true, but phase 2 cannot prove it)"
+            raise Err(f"promise not proved for fn {f[2]}{detail}",
                       f[1])
 
 def compile_source(src,target_name,opt=True,base_dir=".",lib=False,

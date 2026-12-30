@@ -28,24 +28,35 @@ fn transfer(bal:i64, amt:i64) -> i64
   assembly is identical modulo source comments. It does not slow
   Tok down.
 - Clauses sit after the effect, before the body, each at most
-  once (`promise`/`ensures` are reserved keywords; `extern fn`
-  cannot carry them), and are **always shape-validated**: pure
-  non-`!io`, `i64` params + return, `ensures` required, variables
-  are the params (plus `ret` in `ensures`), linear subset.
+  once (`promise`/`ensures`/`invariant` are reserved keywords;
+  `extern fn` cannot carry clauses), and are **always
+  shape-validated**: pure non-`!io`, `i64`/`[]i64`/struct
+  params + return, `ensures` required with `promise`, linear
+  subset.
+- A struct carries an `invariant` after its fields
+  (`invariant supply == a + b && a >= 0`): assumed on entry,
+  proved on exit — even for a fn with no clauses, so minting
+  does not compile. Loops carry an `invariant` before the body,
+  proved by initiation/preservation/exit. `sum(xs)`/`each(xs)`
+  are promise-only (`each(xs) >= 0` = every element
+  non-negative); for-slice invariants get ghost `seen`/`count`
+  (sum/number iterated so far).
 - Honest bound: a proof proves the promise you wrote, nothing
   else — not key management, governance, or economics. Writing
   promises worth proving is the discipline.
 
 ## Status
 
-**Phase 1 has landed in both compilers.** `tokc.py` and
-`tokc.tok` parse `promise`/`ensures`, always shape-validate them
-(above), and prove them **before codegen** under `--prove`:
-pure `i64` body subset (`ret`, decl, `=`/`+=`/`-=`/`*=`
-assignment, `if`/`else`), linear arithmetic (exact rational
-Fourier–Motzkin), overflow obligations, counterexample on
-failure, nonlinear terms rejected honestly. Without `--prove`
-the proof is not run. Try it from a repo checkout:
+**Phases 1-2 have landed in both compilers.** `tokc.py` and
+`tokc.tok` parse `promise`/`ensures`/`invariant`, always
+shape-validate them (above), and prove them **before codegen**
+under `--prove`: struct invariants preserved, loop invariants
+by initiation/preservation/exit (for-cond = partial
+correctness only, termination not proved), linear arithmetic
+(exact Fourier–Motzkin), overflow obligations, counterexample
+on failure for i64-only fns, nonlinear terms and calls/element
+mutation in a proved body rejected honestly. Without
+`--prove` the proof is not run. Try it from a repo checkout:
 
 ```sh
 python3 tokc.py proof/examples/ledger.tok --prove
@@ -54,7 +65,8 @@ python3 tokc.py proof/examples/ledger.tok --prove
 All four ledger promises (supply conservation, no negative
 balances) prove; a false minting promise fails with a
 counterexample. (The phase 0 standalone checker
-`proof/tokprove.py` still exists.) Phase 2: struct/loop
-invariants, `sum(xs)` so the ledger promise covers real
-balances. Phase 3: proved-function calls. Both still future.
-Full design: `docs/PROOF.md` and SPEC §6.4 in the repo.
+`proof/tokprove.py` still exists — phase-0/1 subset; its
+`--strip` removes invariant clauses too.) Phase 3:
+proved-function calls, element mutation, division/modulo —
+still future. Full design: `docs/PROOF.md` and SPEC §6.4 in
+the repo.

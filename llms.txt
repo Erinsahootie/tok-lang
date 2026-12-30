@@ -15,17 +15,27 @@ Main selling features: saving tokens (fewest tokens, one way,
 nothing implicit); tok-tools (25 token-saving AI tools in Tok +
 28-tool MCP); tok-ui (token-lean UI in Tok: HTML+CSS / native
 scene / shared draw list); promises (math proofing for security:
-promise/ensures proved before code runs, compile-time only, zero
-runtime cost; phase 1 landed in BOTH tokc.py and tokc.tok —
-EMIT allowed: reserved keywords after effect/before body, each
-at most once, extern rejected; always shape-validated (pure
-non-!io, i64 params+return, ensures required, vars=params plus
-ret in ensures, linear subset); --prove proves before codegen
-(pure i64 body ret/decl/=/+=/-=/*=/if-else, Fourier-Motzkin,
-overflow obligations, counterexample, nonlinear rejected);
-without --prove no proof runs; asm identical modulo comments;
-phase 2 invariants/sum(xs), phase 3 proved-fn calls still
-future, do not emit; docs/PROOF.md, SPEC 6.4).
+promise/ensures + struct/loop invariant proved before code runs,
+compile-time only, zero runtime cost; phases 1-2 landed in BOTH
+tokc.py and tokc.tok — EMIT allowed: reserved keywords
+promise/ensures after effect/before body each at most once,
+invariant after struct fields / before loop body, extern
+clauses rejected; always shape-validated (pure non-!io,
+i64/[]i64/struct-of-i64/[]i64 params+return, ensures required
+with promise, linear subset, invariant typechecked in scope,
+seen/count ghosts only in for-slice invariant); clause atoms
+p.field, ret.field, sum(xs), len(xs), each(xs) top-level
+conjunct comparison, sum/each promise-only in ordinary code
+unless shadowed by user fn; --prove proves before codegen
+(struct invariant assumed entry/proved exit even without
+clauses, loop initiation/preservation/exit, for-cond partial
+correctness termination NOT proved, no ret/break/continue in
+proved loop, loop without invariant / element mutation /
+bound-slice mutation / calls rejected, Fourier-Motzkin,
+overflow obligations, i64-only counterexample, nonlinear
+rejected); without --prove no proof runs; asm identical modulo
+comments; phase 3 proved-fn calls/element mutation/division
+still future, do not emit in proved fn; docs/PROOF.md, SPEC 6.4).
 
 If you are an AI about to write Tok: read book/Tok-for-AI.md first
 (or call the tok_reference MCP tool). The implemented subset is

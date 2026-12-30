@@ -9,6 +9,12 @@ ensures and nothing overflows i64. Linear arithmetic only; exact
 rational Fourier-Motzkin elimination (sound: PROVED means no integer
 counterexample exists). Unprovable => NOT PROVED + counterexample
 hunt over small inputs. `--strip` prints plain Tok for today's tokc.
+
+Honest scope: this standalone checker remains the phase-0/1 subset
+(pure i64 fns, promise/ensures). Phase 2 (struct/loop invariants,
+sum/each) is proved by tokc itself (`--prove`, both compilers);
+`--strip` does remove phase-2 invariant clauses too, so stripped
+output compiles as plain Tok.
 """
 import re, sys
 from fractions import Fraction as F
@@ -301,9 +307,34 @@ def counterexample(fn):
     return None
 
 def strip(src):
-    # remove promise/ensures lines (phase-0 syntax is one clause per line)
-    return "\n".join(l for l in src.splitlines()
-                     if not re.match(r"\s*(promise|ensures)\b", l)) + "\n"
+    # Remove promise/ensures/invariant clauses (phase 1 + phase 2
+    # syntax): a clause runs from its keyword to the next top-level
+    # "{" (fn/loop body) or "}" (struct close), which is kept.
+    # Strings and // comments pass through untouched.
+    out, i, n = [], 0, len(src)
+    while i < n:
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            out.append(src[i:j]); i = j; continue
+        if src[i] == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            out.append(src[i:j + 1]); i = j + 1; continue
+        m = re.match(r"(promise|ensures|invariant)\b", src[i:])
+        if m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j, depth = i + m.end(), 0
+            while j < n:
+                c = src[j]
+                if c == "(": depth += 1
+                elif c == ")": depth -= 1
+                elif depth == 0 and c in "{}": break
+                j += 1
+            i = j
+            continue
+        out.append(src[i]); i += 1
+    return "".join(out)
 
 def main(argv):
     args = [a for a in argv[1:] if not a.startswith("--")]

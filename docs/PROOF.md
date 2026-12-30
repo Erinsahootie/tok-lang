@@ -1,4 +1,4 @@
-# Tok promises — math proofing for security (phase 1 landed)
+# Tok promises — math proofing for security (phases 1-2 landed)
 
 Erin, 2026-12-29, after the Rattle segment: code states a
 security/correctness **promise**, a computer checks a mathematical
@@ -28,7 +28,24 @@ fn transfer(bal:i64, amt:i64) -> i64
 The Rattle demo was a token ledger: *total supply always equals
 the sum of all balances*. That is exactly an `ensures` on every
 ledger operation, plus an invariant over the ledger struct
-(phase 2). If the promise is stated right and the checker is
+(phase 2, landed):
+
+```
+struct Ledger { supply:i64, a:i64, b:i64,
+  invariant supply == a + b && a >= 0 && b >= 0 }
+fn transfer(p:Ledger, amt:i64) -> Ledger
+  promise amt >= 0 && amt <= p.a
+  ensures ret.supply == p.supply && ret.a == p.a - amt &&
+          ret.b == p.b + amt
+{
+  q := p
+  q.a -= amt
+  q.b += amt
+  ret q
+}
+```
+
+If the promise is stated right and the checker is
 sound, whole bug classes — minting from nowhere, negative
 balances, supply drift — become unrepresentable, including in
 AI-written code. That is the point: AI writes it, math checks it.
@@ -62,9 +79,9 @@ worth proving; the checker makes them stick.
    Proved code compiles to exactly the code it compiles to today.
 6. **Both compilers**: per AGENTS.md, a language change lands in
    `tokc.py` AND `tokc.tok`, fixpoint byte-identical, SPEC + both
-   books updated. Phase 1 has landed that way: both compilers
-   parse the clauses, always shape-validate them, and prove them
-   under `--prove` (below).
+   books updated. Phases 1-2 have landed that way: both compilers
+   parse the clauses/invariants, always shape-validate them, and
+   prove them under `--prove` (below).
 
 ## Phases
 
@@ -91,14 +108,77 @@ worth proving; the checker makes them stick.
   honestly, not approximated. Without `--prove` the proof is not
   run (shape validation still is). Zero runtime cost: emitted
   assembly is identical modulo source comments.
-- **Phase 2**: struct invariants (`invariant supply == a + b + c`
-  on a ledger), proved preserved by every fn taking the struct;
-  slice sums (`sum(xs)`) as a promise-only builtin so the ledger
-  promise is over real balances, not fixed fields. Loop invariants
-  (`for` + `invariant` clause) — the hard, valuable part.
-- **Phase 3**: calls between proved fns (use callee `ensures` as
-  a fact, check callee `promise` at the call site), `!T` error
-  returns in promises, division/modulo with nonzero promises.
+- **Phase 2 (landed)**: struct invariants, slice sums, loop
+  invariants, in **both** compilers under `--prove`:
+  - `invariant` is a reserved keyword. A struct carries at most
+    one invariant clause after its fields, over bare field names
+    (`invariant supply == a + b && a >= 0`); proved structs have
+    only `i64` / `[]i64` fields, and `sum(field)` / `len(field)`
+    / `each(field)` work over `[]i64` fields. The invariant is
+    **assumed on entry** for struct params and **proved on exit**
+    for a struct return on every `ret` path — under `--prove`
+    even when the fn has no clauses at all, so a minting fn that
+    returns a ledger with supply != a + b does not compile.
+  - Fn clauses extend to `i64`, `[]i64`, and struct params/return
+    (struct fields `i64`/`[]i64`). Clause atoms: params,
+    `p.field`, `ret` / `ret.field`, `sum(xs)`, `len(xs)`,
+    `sum(p.balances)`, `len(p.balances)`, and `each(xs)` as a
+    top-level conjunct comparison (`each(xs) >= 0`): every
+    element satisfies it. `sum`/`each` are promise-only — using
+    them in ordinary code is a checker error, unless you define
+    your own fn with that name, which shadows the builtin in
+    ordinary code (clauses always mean the builtin). `len` is
+    the ordinary builtin. `ensures` speaks about **entry**
+    values of params, even if the body assigns them.
+  - Loop invariants: `for i in 0..n invariant F { ... }`,
+    `for x in xs invariant F { ... }`,
+    `for cond invariant F { ... }`. Proved by initiation +
+    preservation (assigned vars/fields havoced, invariant +
+    loop condition assumed, body executed, invariant re-proved
+    for the next iteration, overflow obligations included) +
+    exit facts into the continuation. In a for-slice invariant,
+    ghost `seen` = sum of elements iterated so far and `count`
+    = number iterated (initiation 0/0, preservation
+    `seen += x`, `count += 1`, exit `seen == sum(xs)`,
+    `count == len(xs)`); the element variable itself cannot be
+    referenced (it has no value at the loop head). For-range /
+    for-slice terminate by construction if bounds/slice are not
+    mutated — mutating them inside a proved loop is rejected.
+    **For-cond is partial correctness only**: initiation,
+    preservation, and exit (invariant + not-cond) are proved;
+    termination is NOT proved. No `ret`/`break`/`continue`
+    inside a proved loop; a loop without an invariant in a
+    proved fn is rejected honestly. Nested proved loops work.
+  - Body subset extends to field assignment
+    (`p.f =/+=/-=/*=`, linear), struct locals via literal or
+    copy, `ret` of struct literal/var. Slice identity is
+    tracked through assignment, so `sum` stays keyed to the
+    same slice; element mutation `xs[i] = ...` in a proved fn
+    is rejected (it would stale `sum(xs)`). Overflow
+    obligations cover every runtime intermediate, including
+    loop bodies under preservation assumptions and struct
+    field assignments. Counterexamples are hunted for i64-only
+    fns; struct/slice/loop failures say no small counterexample.
+  - Shape validation always runs, `--prove` or not: invariant
+    clauses well-formed and typechecked in scope (loop var +
+    locals; `seen`/`count` ghosts in for-slice; bare fields in
+    struct invariants), clause vars valid, linear subset.
+    Ordinary code using invariant syntax compiles and runs
+    unchanged; invariants/`sum`/`each`/`seen`/`count` never
+    reach codegen — assembly identical modulo comments.
+  - Honest restrictions (rejected, not approximated):
+    redeclaration/shadowing inside a proved fn, assignment to
+    a slice variable/field or whole struct-with-slice-fields
+    inside a proved loop, calls in a proved body (phase 3).
+  - Standalone `proof/tokprove.py` remains the phase-0/1 subset
+    checker; its `--strip` does remove phase-2 invariant
+    clauses too, so stripped output compiles as plain Tok.
+- **Phase 3 (future)**: calls between proved fns (use callee
+  `ensures` as a fact, check callee `promise` at the call site),
+  element mutation with sum updates, `!T` error returns in
+  promises, division/modulo with nonzero promises. None of
+  these are proved today — a proved body containing a call,
+  `xs[i] = ...`, or division is rejected, not waved through.
 - **Later / maybe**: a real SMT backend for nonlinear, proof
   certificates emitted beside the binary so a third party can
   re-check without trusting tokc, Virust/Guardian promises
@@ -118,12 +198,11 @@ worth proving; the checker makes them stick.
 ## Status
 
 Phase 0 (standalone checker) built and pushed 2026-12-29
-(tok-lang `9a8c44bf`); **phase 1 has landed**: both `tokc.py`
-and `tokc.tok` parse `promise`/`ensures`, always shape-validate
-them, and prove them before codegen under `--prove` (rules
-above; without `--prove` no proof runs). Phase 2 (struct/loop
-invariants, `sum(xs)`) and phase 3 (proved-fn calls) are still
-future. Promises are one of
-Tok's main selling features, alongside saving tokens, tok-tools,
-and tok-ui — stated that way in README, SPEC, both books, and
-the wiki.
+(tok-lang `9a8c44bf`); **phases 1-2 have landed**: both
+`tokc.py` and `tokc.tok` parse `promise`/`ensures`/`invariant`,
+always shape-validate them, and prove them before codegen
+under `--prove` (rules above; without `--prove` no proof
+runs). Phase 3 (proved-fn calls, element mutation, division)
+is still future. Promises are one of Tok's main selling
+features, alongside saving tokens, tok-tools, and tok-ui —
+stated that way in README, SPEC, both books, and the wiki.

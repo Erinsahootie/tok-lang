@@ -67,13 +67,14 @@ Windows, ld64.lld / Xcode clang for macOS). No parity
 exceptions: `arm64-macos` codegen is in both compilers
 (cross-built/verified only, not executed yet).
 
-Promises (math proofing for security — `promise`/`ensures`
-proved before code runs, zero runtime cost; one of Tok's main
-selling features with saving tokens, tok-tools, and tok-ui)
-followed the self-hosting rule exactly: phase 1 landed in
-`tokc.py` AND `tokc.tok` — both parse `promise`/`ensures`,
-always shape-validate them, and prove before codegen under
-`--prove`, assembly identical modulo source comments.
+Promises (math proofing for security — `promise`/`ensures`/
+`invariant` proved before code runs, zero runtime cost; one
+of Tok's main selling features with saving tokens, tok-tools,
+and tok-ui) followed the self-hosting rule exactly: phases
+1-2 landed in `tokc.py` AND `tokc.tok` — both parse the
+clauses/invariants, always shape-validate them, and prove
+before codegen under `--prove`, assembly identical modulo
+source comments.
 
 The proof is a test suite: `python3 tests/run_selfhost.py`
 (67 checks: fixpoint, examples compiled by the self-hosted
