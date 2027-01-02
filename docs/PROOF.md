@@ -1,6 +1,6 @@
 # Tok promises — math proofing for security (phases 1-4 landed)
 
-Erin, 2026-12-29, after the Rattle segment: code states a
+the maintainer, 2026-12-29, after the Rattle segment: code states a
 security/correctness **promise**, a computer checks a mathematical
 proof **before the code runs**. Fuck yeah. This is that, for Tok.
 

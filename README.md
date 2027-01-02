@@ -40,7 +40,7 @@ Tok's main selling features, in order:
 4. **Promises — math proofing for security (new).** Code states a
    security/correctness promise and a computer checks a
    mathematical proof *before the code runs* (Rattle-style,
-   Erin 2026-12-29):
+   the maintainer 2026-12-29):
 
    ```
    fn transfer(bal:i64, amt:i64) -> i64
@@ -236,7 +236,7 @@ build script: [`packaging/`](packaging/README.md).
 |---|---|---|
 | `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
 | `riscv64-linux` | Both compilers. Linux lp64d ELF: own `_start` + raw syscalls (static, no libc) without `extern fn`; C `main` + lp64d C ABI with `extern fn` (link static musl). **Proven by running under the bundled RV64 Linux user-mode emulator** (`tests/run_riscv_linux.py`, prefers `qemu-riscv64` when present) incl. tokc.tok itself and the tok-ui runtime; **not yet run under QEMU or on RISC-V hardware / in the rustos guest** — that proof is owed. | `python3 tokc.py examples/hello.tok --target riscv64-linux --exe -o hello` then `qemu-riscv64 hello.elf` |
-| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on the reference machine. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
 | `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`). The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
@@ -249,7 +249,7 @@ written. Honest status: `riscv64`, `riscv64-linux`
 (bundled emulator; QEMU/hardware proof owed), `x86_64` (Linux),
 `x86_64-windows` and `x86_64-macos` are proven by running (the
 last two on GitHub's Windows/Intel-macOS runners, v0.2.0 release
-smoke — not on Erin's/Joel's own hardware, and unsigned/not
+smoke — not on the maintainers' own hardware, and unsigned/not
 notarised). `arm64-macos` is emitted by both compilers, cross-built and
 verified but not executed.
 
@@ -302,7 +302,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) — note the compiler
 exists twice (`tokc.py` and self-hosted `tokc.tok`), and a
 language change must land in both with the bootstrap fixpoint
 intact — no exceptions: both compilers emit every target,
-including `arm64-macos`. Tok is released under the [GPL-3.0-or-later licence](LICENSE) — keeping stuff open over maximum adoption (Erin, 2026-12-23).
+including `arm64-macos`. Tok is released under the [GPL-3.0-or-later licence](LICENSE) — keeping stuff open over maximum adoption (2026-12-23).
 
 ## The language in one screen
 
@@ -486,7 +486,7 @@ inlining, register allocation and peephole cleanup toward
 `tokc.py` parity.
 Target honesty: Windows and macOS x86-64 are proven on GitHub's
 Windows/Intel-macOS runners (v0.2.0 release smoke; unsigned/not
-notarised, not yet run on Erin's/Joel's hardware).
+notarised, not yet run on the maintainers' hardware).
 `arm64-macos` is emitted by both compilers, cross-built on an
 Intel runner and verified but not executed (variadic
 `extern fn` is also unsupported there).

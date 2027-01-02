@@ -12,7 +12,7 @@ to match the family.
 
 ## 0.8.0 — 2026-12-30
 
-- Promises phase 4 (Erin 2026-12-30, "do whatever else
+- Promises phase 4 (2026-12-30, "do whatever else
   finishes it" — the finishing phase): termination
   (`decreases <expr>` fn clause and `invariant F decreases E`
   on for-cond loops; total correctness with a measure,
@@ -55,7 +55,7 @@ to match the family.
 
 ## 0.7.0 — 2026-12-30
 
-- Promises phase 3 (Erin 2026-12-30): proved-fn calls (whole
+- Promises phase 3 (2026-12-30): proved-fn calls (whole
   right-hand side of decl/assign/`ret`; callee `promise`
   checked at the call site, `ensures` assumed, disjunctive
   arms branched; mutation frame havoc; recursion partial
@@ -76,7 +76,7 @@ to match the family.
 
 ## 0.6.0 — 2026-12-29
 
-- Promises phase 2 (Erin 2026-12-29): struct invariants
+- Promises phase 2 (2026-12-29): struct invariants
   (`invariant supply == a + b && a >= 0` after the fields,
   assumed on entry, proved on exit even without clauses),
   slice sums (`sum(xs)`/`each(xs)` promise-only builtins,
@@ -98,7 +98,7 @@ to match the family.
 
 ## 0.5.0 — 2026-12-29
 
-- Promises phase 1 (Erin 2026-12-29): `promise`/`ensures`
+- Promises phase 1 (2026-12-29): `promise`/`ensures`
   clauses are now in **both compilers** — parsed on the fn
   signature, shape-validated always, and proved with `--prove`
   before codegen (pure i64 fns, linear arithmetic, Fourier–
@@ -118,7 +118,7 @@ to match the family.
   tok-ui, and promises** (math proofing for security). Stale MIT
   licence lines corrected to GPL-3.0-or-later.
 
-- Promises phase 0 (Erin 2026-12-29, Rattle-style math proofing):
+- Promises phase 0 (2026-12-29, Rattle-style math proofing):
   scope `docs/PROOF.md`, standalone checker `proof/tokprove.py`
   (pure i64, linear arithmetic, exact Fourier–Motzkin, overflow
   obligations, counterexamples), ledger example, tests
@@ -127,7 +127,7 @@ to match the family.
 
 ## 0.4.2 — 2026-12-23
 
-- Licence changed to GPL-3.0-or-later (Erin: keeping stuff open over maximum adoption). See LICENSE.
+- Licence changed to GPL-3.0-or-later (keeping stuff open over maximum adoption). See LICENSE.
 
 ## 0.4.1 — 2026-12-23
 
@@ -153,14 +153,14 @@ to match the family.
   again `--no-opt`; 15 `--lib`/`export fn` C-host cases).
   No divergence found and no compiler change needed; slice
   ordering and struct/enum/result equality still rejected
-  in both, pending Erin's decision. Regression tests in
+  in both, pending the maintainer's decision. Regression tests in
   `run_selfhost.py` (st/st-reject blocks, both compilers,
   opt/no-opt).
 - Diagnostics/CLI parity (rounds Q+R probes: 198 invalid/
   edge programs + 70 CLI flag cases, both compilers —
   accept/reject, line number, exit code and crash-freedom
   compared; slice ordering and struct/enum/result equality
-  still rejected in both, pending Erin's decision).
+  still rejected in both, pending the maintainer's decision).
   `tokc.tok` bad-`use`-line errors now carry the expanded
   line number (matching `tokc.py`'s parse-error line, nested
   `use` included), `use` cycles print the input filename and
@@ -197,7 +197,7 @@ to match the family.
   is failure by design), so it says `cannot read … (missing
   or empty)` — same for an empty `use`d file. Slice ordering
   and struct/enum/result equality stay rejected in both,
-  pending Erin's decision. Stale docs fixed: `tokc.py` help
+  pending the maintainer's decision. Stale docs fixed: `tokc.py` help
   no longer calls Windows/macOS unrun, and the book no
   longer calls `arm64-macos` `tokc.py`-only. Regression
   tests in `run_selfhost.py` (CLI block, both compilers).
@@ -365,7 +365,7 @@ to match the family.
   with named remedies. Wasm output byte-identical between
   compilers; regression tests in `run_tests.py`/`run_wasm.py`.
 
-- Hex bit-pattern literals (Erin, 2026-12-22, both compilers):
+- Hex bit-pattern literals (2026-12-22, both compilers):
   a hex literal is a 64-bit pattern read as signed `i64`, so
   `0xffffffffffffffff` is `-1` and `0x8000000000000000` is
   `-9223372036854775808`; more than 16 significant hex digits
@@ -590,7 +590,7 @@ below). Packaged release assets are still v0.2.0 until the
   tokc.tok compiled for riscv64-linux compiling fib
   byte-identically, bootstrap fixpoint byte-identical.
   Not yet proven under QEMU, on RISC-V hardware, or in the
-  rustos guest — owed on Joel's box.
+  rustos guest — owed on the reference machine.
 
 
 - `--arena-mib N` in both compilers (all targets, `--lib`

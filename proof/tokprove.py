@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 Erin and contributors
+# Copyright (C) 2026 Swirlbase Software
 # GPL-3.0-or-later. See LICENSE.
 """tokprove — standalone promise checker for Tok (docs/PROOF.md).
 

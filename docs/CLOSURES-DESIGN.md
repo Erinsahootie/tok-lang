@@ -1,9 +1,9 @@
 # Closures / fn values — design (built, local, unpushed)
 
-Source: Gemini design relayed by Erin 2026-12-21 ("this is for #1 later from gemini").
+Source: Gemini design relayed by the maintainer 2026-12-21 ("this is for #1 later from gemini").
 Status: **built 2026-12-21** in both compilers (`tokc.py` +
 `tokc.tok`), bootstrap fixpoint byte-identical, local only —
-push awaits Erin's word. SPEC §6.3 is the normative text;
+push awaits the maintainer's word. SPEC §6.3 is the normative text;
 `examples/closures.tok` is the adoption proof (tok-ui-style
 click handler with captured slice state + tok-js-style
 callback), run native + wasm + riscv64-linux in the suites.
@@ -16,7 +16,7 @@ callback), run native + wasm + riscv64-linux in the suites.
 4. Lowered hidden first param __env: i64; indirect call shifts args; fn value = 2 arg regs, call reserves 1. Top-level fn value via wrapper thunk (direct calls unchanged). WASM: table index + call_indirect.
 5. extern/export boundary: fn values not allowed in signatures; handle pattern (index into table + export dispatch).
 
-## Hootie notes to check at build time
+## the assistant notes to check at build time
 
 - Sound overall; matches slice ABI, arena, effect system, one-way rule.
 - Decide: context-typed shorthand in v1 or later (parser/checker cost vs tokens).
@@ -67,7 +67,7 @@ callback), run native + wasm + riscv64-linux in the suites.
 - **Owed proofs**: arm64/Windows/macOS execution (cross-built
   + linked only, platform suite), bare-metal risky run
   (rv64-emu missing in the sandbox; riscv64-linux run under
-  the bundled emulator instead), on-box run on Joel's box.
+  the bundled emulator instead), on-box run on the reference machine.
 
 ---
 

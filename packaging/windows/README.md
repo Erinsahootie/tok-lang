@@ -62,7 +62,7 @@ sha256sum tok-0.3.0-windows-x86_64.zip   # -> winget manifest + SHA256SUMS
 
 ## winget
 
-`winget/Erinsahootie.Tok.yaml` is a **draft** singleton manifest:
+`winget/<owner>.Tok.yaml` is a **draft** singleton manifest:
 version `0.3.0` (from `VERSION`), release URL and
 `InstallerSha256` (checked against the release `SHA256SUMS`),
 portable aliases for `tokc.exe` + the tools in the zip
@@ -78,8 +78,8 @@ Before any submission to microsoft/winget-pkgs:
    SmartScreen); `tokc.exe` is native, Python 3 is only needed
    for `tokc.py`/`tokc.cmd`.
 
-Publisher: Erin / Erinsahootie. Package identifier (proposed):
-`Erinsahootie.Tok`.
+Publisher: the maintainer / <owner>. Package identifier (proposed):
+`<owner>.Tok`.
 
 ---
 

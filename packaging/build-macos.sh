@@ -7,7 +7,7 @@
 # libSystem with -arch <arch>, then ad-hoc codesign. Both CI
 # legs run on macos-15-intel: x86_64 native (smoke-RUN there,
 # real-Mac proof), arm64 CROSS-built on Intel (macos-15 arm64
-# runners cancelled 3x for capacity, runs #4-#6; Erin chose
+# runners cancelled 3x for capacity, runs #4-#6; chosen approach:
 # cross-build over waiting). arm64 binaries are verified
 # (file/lipo arch, codesign --verify, version strings) but NOT
 # executed in CI - no Apple Silicon proof yet. codesign ad-hoc

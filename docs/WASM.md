@@ -1,6 +1,6 @@
 # Tok -> WebAssembly (`--target wasm` / `wasm-wasi`) — design + host contract
 
-Stage 1 (2026-12-18, Erin: "Both directions" — tok-wasm JIT
+Stage 1 (2026-12-18, the maintainer: "Both directions" — tok-wasm JIT
 consumes `.wasm`; this target produces it). Both compilers
 (`tokc.py` and `tokc.tok`) emit **byte-identical** `.wasm` for
 the same source+flags; the bootstrap fixpoint is unchanged.
