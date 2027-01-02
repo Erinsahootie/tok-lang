@@ -78,6 +78,7 @@ class Tok:
     def __init__(s,kind,val,line): s.kind,s.val,s.line=kind,val,line
     def __repr__(s): return f"<{s.kind} {s.val!r} @{s.line}>"
 
+# Tokenise Tok source into Tok tokens with line numbers (compiler stage 1).
 def lex(src):
     toks=[]; i=0; line=1; n=len(src)
     while i<n:
@@ -103,7 +104,7 @@ def lex(src):
                               "digit after 0x",line)
                 v=int(src[i:j].replace("_",""),16)
                 # hex is a 64-bit pattern: 0xffff... is -1,
-                # 0x8000... is -9223372036854775808 (Erin
+                # 0x8000... is -9223372036854775808 (decision
                 # 2026-12-22). Decimal keeps the 2^63 cap.
                 if v>2**64-1:
                     raise Err("integer literal too large (hex max "
@@ -197,6 +198,7 @@ class Parser:
         if t.kind!="id": raise Err(f"expected name, got {t.val!r}",t.line)
         return t
 
+    # Parse a whole program: type declarations, globals and functions.
     def parse_program(s):
         fns=[]
         while s.peek().kind!="eof":
@@ -215,6 +217,7 @@ class Parser:
                 fns.append(s.parse_fn())
         return fns
 
+    # Parse one struct/enum type declaration.
     def parse_type_decl(s):
         kw=s.next(); name=s.expect_id().val
         s.expect("{"); members=[]; invariant=None
@@ -244,6 +247,7 @@ class Parser:
                 s.expect("}"); break
         return (kw.val,kw.line,name,members,invariant)
 
+    # Parse a type annotation, including slice and result types.
     def parse_type(s):
         # Parser recursion cap, mirrored in tokc.tok (whose
         # 16 MiB BSS stack corrupts the arena past it): 4096
@@ -292,6 +296,7 @@ class Parser:
         t=s.expect_id()
         return t.val  # scalar or declared struct/enum; checker validates
 
+    # Parse one function declaration with signature, clauses and body.
     def parse_fn(s,extern=False,export=False):
         if extern: s.expect("extern")
         if export: s.expect("export")
@@ -345,6 +350,7 @@ class Parser:
         # promise clauses ride at f[10]
         return ("fn",line,name,params,ret,io,body,export,None,None,clauses)
 
+    # Parse a { ... } statement block.
     def parse_block(s):
         s.expect("{"); stmts=[]
         while not s.accept("}"):
@@ -354,6 +360,7 @@ class Parser:
             s.accept(";")
         return stmts
 
+    # Parse one statement, attaching any leading invariant/decreases clauses.
     def parse_stmt(s):
         s.depth+=1
         if s.depth>4096:
@@ -510,6 +517,7 @@ class Parser:
             break
         return e
 
+    # Parse a match expression and its arms.
     def parse_match(s,t):
         scrut=s.parse_expr(); s.expect("{"); arms=[]
         while not s.accept("}"):
@@ -529,6 +537,7 @@ class Parser:
                 arms.append((variant,binding,s.parse_expr(),False))
             s.accept(","); s.accept(";")
         return ("match",t.line,scrut,arms)
+    # Parse a primary expression: literal, name, call target or grouping.
     def parse_atom(s):
         t=s.next()
         if t.kind=="int": return ("int",t.line,t.val)
@@ -660,10 +669,14 @@ def _math1_fold(name,vals):
         if name=="fmin": return x if sx<sy else y
         return x if sx>sy else y
     return min(x,y) if name=="fmin" else max(x,y)
+# Whether a type string is a result type (!T).
 def is_result(t): return t.startswith("!")
+# Inner type of a result type (!T -> T).
 def result_inner(t): return t[1:]
 
+# Whether a type string is a slice type ([]T).
 def is_slice(t): return t.startswith("[]")
+# Element type of a slice type ([]T -> T).
 def elem(t): return t[2:]
 
 # fn value type, canonical string: "fn(i64,i64) -> i64" or
@@ -672,9 +685,12 @@ def elem(t): return t[2:]
 # hidden __tok_env first argument. Effects are strictly
 # invariant: the whole string must match, !io included.
 def is_fn(t): return t.startswith("fn(")
+# Whether a type is fat (slice or function: pointer + length/env pair).
 def is_fat(t): return is_slice(t) or is_fn(t)
+# Build the canonical type string for a function signature.
 def fn_type(pts,ret,io):
     return f"fn({','.join(pts)}) -> {ret}" + (" !io" if io else "")
+# Split a function type string into (params, return, io) parts.
 def fn_sig(t):
     # -> (param types, return type, io)
     depth=0; i=2
@@ -698,6 +714,7 @@ def fn_sig(t):
     if io: rest=rest[:-3].strip()
     ret=rest[2:].strip() if rest.startswith("->") else "void"
     return pts,ret,io
+# Whether a type mentions a function type anywhere inside it.
 def contains_fn(t):
     if is_fn(t): return True
     if is_slice(t): return contains_fn(elem(t))
@@ -813,10 +830,13 @@ def build_types(fns):
         size_align(name,(),info["line"])
     return types
 
+# Whether a type is an aggregate (struct/enum) in the type table.
 def is_agg(t,types): return t in types
+# Size in bytes of a type under the target layout rules.
 def type_size(t,types):
     if t in types: return types[t]["size"]
     return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,16 if is_fat(t) else 8)
+# Alignment in bytes of a type under the target layout rules.
 def type_align(t,types):
     if t in types: return types[t]["align"]
     return {"i64":8,"f64":8,"i32":4,"u8":1,"bool":1}.get(t,8)
@@ -2203,6 +2223,7 @@ class Arm64(Target):
 TARGETS=("riscv64","riscv64-linux","x86_64","x86_64-linux",
          "x86_64-windows","x86_64-macos","arm64-macos","wasm",
          "wasm-wasi")
+# Target descriptor (registers, calling convention) for a target name.
 def make_target(name):
     if name=="riscv64": return RiscV()
     if name=="riscv64-linux": return RiscV("linux")
@@ -5455,6 +5476,7 @@ class Gen:
         else: s.runtime_x86()
         s.runtime_try_files()
 
+    # Emit runtime helpers for try-read/write file operations.
     def runtime_try_files(s):
         # tryreadfile -> ![]u8, trywritefile -> !bool: err(1) on
         # failure (empty file counts as failure, as readfile's
@@ -5552,6 +5574,7 @@ class Gen:
             t.e("  ld s1, 16(sp)"); t.e("  ld ra, 24(sp)")
             t.e("  addi sp, sp, 32"); t.e("  ret")
 
+    # Emit the bare-metal RISC-V runtime (entry, I/O, arena).
     def runtime_riscv(s):
         t=s.t
         t.comment("runtime: _start, UART print, arena, traps")
@@ -5632,6 +5655,7 @@ class Gen:
             t.label(nm); t.e("  li a0, 0"); t.e("  li a1, 0"); t.e("  ret")
         t.label("__writefile"); t.e("  li a0, 0"); t.e("  ret")
 
+    # Emit the RISC-V Linux runtime (syscalls, entry, arena).
     def runtime_riscv_linux(s):
         # RISC-V Linux (lp64d). No extern fn: we are _start,
         # argc/argv on the initial stack, raw syscalls only,
@@ -5848,6 +5872,7 @@ class Gen:
         t.e("  ld ra, 1064(sp)"); t.e("  addi sp, sp, 1072")
         t.e("  ret")
 
+    # Emit the x86-64 Linux runtime (syscalls, entry, arena).
     def runtime_x86(s):
         t=s.t
         if s.lib:
@@ -10810,6 +10835,7 @@ def prove_promises(fns):
             raise Err(f"promise not proved for fn {f[2]}{detail}",
                       f[1])
 
+# Public API: compile Tok source text to assembly for a target.
 def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
                    arena_mib=64,avx2=True,prove=False):
     # Parser nesting is capped at 4096 in both compilers, but
@@ -10844,6 +10870,7 @@ def compile_source(src,target_name,opt=True,base_dir=".",lib=False,
     # words (+ sret for a >16-byte aggregate return)
     types=build_types(fns)
     seen_fn=set()
+    # Check one function body against its declared signature.
     def check_fn_ty(ty,line):
         for ft in fn_types_in(ty):
             if ft in seen_fn: continue
@@ -10938,7 +10965,7 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
             # libc owns _start and calls our main. Need a RISC-V
             # Linux C driver: $TOK_RISCV_CC, else the musl cross
             # gcc on PATH or at /opt/riscv64-linux-musl-cross
-            # (Joel's box). Static by default: the guest/initramfs
+            # (reference machine). Static by default: the guest/initramfs
             # has no dynamic loader guarantee.
             cc=os.environ.get("TOK_RISCV_CC")
             if not cc:
@@ -11031,11 +11058,13 @@ def build_exe(asm_path,exe_path,target_name,libs=(),extern=False):
         else:
             subprocess.run(["ld","-o",exe_path,obj],check=True)
 
+# Compatibility wrapper: build an executable via build_exe.
 def build_elf(asm_path,elf_path,target_name,libs=(),extern=False):
     # back-compat name (tests import it); --elf is an alias of --exe
     return build_exe(asm_path,elf_path,target_name,libs=libs,
                      extern=extern)
 
+# CLI entry point: parse flags, compile the input file, optionally link.
 def main(argv):
     args=[]; target="riscv64"; exe=False; out=None; opt=True; libs=[]
     lib=False; arena_mib=64; avx2=True; prove=False
@@ -11175,6 +11204,7 @@ def _uses(e,name):
     return (1 if e[0]=="var" and e[2]==name else 0)+\
            sum(_uses(x,name) for x in e[2:])
 
+# Optimise parsed functions (folding/inlining) before code generation.
 def optimise(fns,closures=None,wrappers=None,indirect_ids=None):
     closures=closures or {}; wrappers=wrappers or {}
     indirect_ids=indirect_ids or set()

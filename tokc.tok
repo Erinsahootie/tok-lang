@@ -481,6 +481,7 @@ fn prog_line() -> i64 {
   }
   ret n
 }
+// Inline one `use "file.tok"` module into the program source.
 fn expand_use(text:[]u8, dir:[]u8) !io {
   leading := true
   i := 0
@@ -955,6 +956,7 @@ fn add_tok(kind:i64, val:i64, off:i64, n:i64, line:i64) !io {
   tline[ntoks] = line
   ntoks += 1
 }
+// Token kind for a keyword spelling, or 0 if not a keyword.
 fn keyword_kind(off:i64, n:i64) -> i64 {
   if src_eq(off, n, "fn") { ret TK_FN }
   if src_eq(off, n, "ret") { ret TK_RET }
@@ -977,6 +979,7 @@ fn keyword_kind(off:i64, n:i64) -> i64 {
   if src_eq(off, n, "decreases") { ret TK_DECREASES }
   ret TK_ID
 }
+// Tokenise the program source into the parallel token arrays (stage 1).
 fn lex() !io {
   i := 0
   line := 1
@@ -1007,7 +1010,7 @@ fn lex() !io {
       hex_digits := 0
       if c == '0' && i + 1 < n && src[i + 1] == 'x' {
         // hex is a 64-bit pattern: 0xffff... is -1, 0x8000...
-        // is -9223372036854775808 (Erin 2026-12-22); v wraps
+        // is -9223372036854775808 (decision 2026-12-22); v wraps
         // into the signed value. Decimal keeps the 2^63 cap.
         // More than 16 significant digits does not fit, and
         // at least one digit must follow 0x (`0x`/`0x_` alone
@@ -1329,6 +1332,7 @@ fn parse_clause_expr() -> i64 !io {
   }
   ret e
 }
+// Parse one struct/enum type declaration.
 fn parse_type_decl(kind:i64) !io {
   line := tline[pos]
   adv()
@@ -1398,6 +1402,7 @@ fn parse_type_decl(kind:i64) !io {
   }
   accept(sym(';'))
 }
+// Parse a whole program: type declarations, globals and functions.
 fn parse_program() !io {
   for pk() != TK_EOF {
     if accept(sym(';')) { continue }
@@ -1420,6 +1425,7 @@ fn parse_program() !io {
     parse_fn()
   }
 }
+// Parse one function declaration with signature, clauses and body.
 fn parse_fn() !io {
   is_ext := accept(TK_EXTERN)
   is_exp := false
@@ -1519,6 +1525,7 @@ fn parse_fn() !io {
   }
   fnode1[f] = nnodes
 }
+// Parse a { ... } statement block into AST nodes.
 fn parse_block() -> i64 !io {
   line := tline[pos]
   expect(sym('{'), "expected {")
@@ -1531,6 +1538,7 @@ fn parse_block() -> i64 !io {
   }
   ret blk
 }
+// Parse one statement, attaching any leading clauses.
 fn parse_stmt() -> i64 !io {
   parse_depth += 1
   if parse_depth > 4096 { die(tline[pos], "blocks nested too deeply") }
@@ -1673,6 +1681,7 @@ fn is_assign_op(kind:i64) -> bool {
       kind == TK_XOREQ || kind == TK_SHLEQ || kind == TK_SHREQ ||
       kind == TK_DIVEQ || kind == TK_MODEQ
 }
+// Parse an expression at the lowest precedence level.
 fn parse_expr() -> i64 !io {
   parse_depth += 1
   if parse_depth > 4096 {
@@ -1874,6 +1883,7 @@ fn parse_postfix() -> i64 !io {
   }
   ret e
 }
+// Parse a match expression and its arms.
 fn parse_match() -> i64 !io {
   line := tline[pos]
   adv()
@@ -1921,6 +1931,7 @@ fn parse_match() -> i64 !io {
   }
   ret ndx
 }
+// Parse a primary expression: literal, name, call target or grouping.
 fn parse_atom() -> i64 !io {
   if pk() == TK_MATCH { ret parse_match() }
   if pk() == TK_FN {
@@ -2833,6 +2844,7 @@ fn check_closure(e:i64, expected:i64) -> i64 !io {
   ro_n = saved_ro
   ret ty
 }
+// Type-check the whole parsed program before code generation.
 fn check_program() !io {
   build_types()
   main_i := 0 - 1
@@ -3307,6 +3319,7 @@ fn check_loop_invariant(e:i64, ghost:bool, elem_off:i64,
     die(nline[e], "invariant must be bool")
   }
 }
+// Type-check one statement node.
 fn check_stmt(st:i64) !io {
   tag := ntag[st]
   line := nline[st]
@@ -3486,6 +3499,7 @@ fn literal_fits(want:i64, e:i64) !io {
     }
   }
 }
+// Type-check one expression node; returns its type id.
 fn check_expr(e:i64) -> i64 !io {
   tag := ntag[e]
   line := nline[e]
@@ -3796,6 +3810,7 @@ fn check_expr(e:i64) -> i64 !io {
   nty[e] = ty
   ret ty
 }
+// Type-check a call expression, including builtin signatures.
 fn check_call(e:i64) -> i64 !io {
   line := nline[e]
   off := noff[e]
@@ -4451,6 +4466,7 @@ fn scan_calls(e:i64) -> bool {
   }
   ret found
 }
+// Optimise the AST before code generation.
 fn optimise() !io {
   if !opt { ret }
   for g in 0..nglobals { fold_expr(ginit[g]) }
@@ -5400,6 +5416,7 @@ fn load_agg_pair(ty:i64) {
     o("  ld a1, 8(a0)\n  ld a0, 0(a0)\n")
   }
 }
+// Emit assembly for a statement block.
 fn gen_block(blk:i64) !io {
   push_scope()
   st := nchild[blk]
@@ -6207,6 +6224,7 @@ fn vec_try(st:i64, lend:i64) -> bool {
   emit_label(lscalar)
   ret true
 }
+// Emit assembly for one statement node.
 fn gen_stmt(st:i64) !io {
   o_line_comment(nline[st])
   tag := ntag[st]
@@ -7440,6 +7458,7 @@ fn gen_indirect(sig:i64, first_arg:i64, e:i64,
     }
   }
 }
+// Emit assembly for one expression node, leaving the value in the result register.
 fn gen_expr(e:i64) !io {
   tag := ntag[e]
   if tag == ND_INT || tag == ND_CHAR || tag == ND_BOOL {
@@ -9134,6 +9153,7 @@ fn spill_reg(off:i64, r:[]u8) {
     rv_sd(r, off)
   }
 }
+// Emit assembly for one function: prologue, body, epilogue.
 fn gen_fn(f:i64) !io {
   next_off = 16  // s0-8/s0-16 hold saved ra/s0 on riscv
   nused_regs = 0
@@ -9227,6 +9247,7 @@ fn gen_fn(f:i64) !io {
   gen_epilogue()
   o("  ret\n")
 }
+// Emit code initialising global variables at program entry.
 fn gen_init_globals() !io {
   next_off = 16
   nused_regs = 0
@@ -9384,6 +9405,7 @@ fn gen_tok_init() {
     o(".Ltok_init_done:\n  li a0, 0\n  ret\n")
   }
 }
+// Emit the exported wrapper for an `export fn` for C/Rust hosts.
 fn gen_export(f:i64) {
   if is_arm64() { o("// export fn ") } else { o("# export fn ") }
   o_src(fname_off[f], fname_len[f])
@@ -9487,6 +9509,7 @@ fn gen_export(f:i64) {
   }
 }
 
+// Emit assembly for the whole program (native targets).
 fn gen_program() !io {
   if target == 5 || target == 7 { gen_wasm_program(); ret }
   any_extern = false
@@ -12256,6 +12279,7 @@ fn w_gen_wasi(defpos:i64, k:i64) !io {
   w_tmp_locals[2] = 0x7e
   w_store_body(defpos, 3)
 }
+// Emit all WebAssembly sections for the program.
 fn w_gen_all() !io {
   w_blen[1] = 0
   w_locpool_len = 0
@@ -12550,6 +12574,7 @@ fn w_alloc_globals() {
   w_func_type = alloc(i64, 4096)
   w_indirect_ty = alloc(i64, 1024)
 }
+// Emit the WebAssembly module for the whole program.
 fn gen_wasm_program() !io {
   w_alloc_globals()
   w_buf_init()
@@ -12635,6 +12660,7 @@ fn gen_runtime_try_files() {
     o("  ld ra, 24(sp)\n  addi sp, sp, 32\n  ret\n")
   }
 }
+// Emit the arm64 macOS runtime.
 fn gen_runtime_arm64() {
   // macOS arm64 runtime, mirrors tokc.py runtime_arm64:
   // _main entry (libSystem), write/stdio host builtins,
@@ -12790,6 +12816,7 @@ fn gen_runtime_arm64() {
   o(".Lmode_wb:\n  .byte 119,98,0\n.section __TEXT,__text\n")
 }
 
+// Emit the bare-metal RISC-V runtime.
 fn gen_runtime_riscv() {
   o("# runtime: _start, UART print, arena, traps, host builtins\n")
   if !lib_mode {
@@ -12842,6 +12869,7 @@ fn gen_runtime_riscv() {
   o("__readfile:\n  li a0, 0\n  li a1, 0\n  ret\n")
   o("__writefile:\n  li a0, 0\n  ret\n")
 }
+// Emit the RISC-V Linux runtime.
 fn gen_runtime_riscv_linux() {
   // RISC-V Linux (lp64d), mirroring tokc.py: no extern fn ->
   // own _start + raw syscalls, static, no libc; extern fn ->
@@ -12974,6 +13002,7 @@ fn gen_runtime_riscv_linux() {
   o("  ld s2, 1048(sp)\n  ld s1, 1056(sp)\n  ld ra, 1064(sp)\n")
   o("  addi sp, sp, 1072\n  ret\n")
 }
+// Emit the x86-64 Linux runtime.
 fn gen_runtime_x86() {
   if lib_mode {
     o("# runtime: library (no entry; host calls tok_init/exports), write print, arena, traps\n")
@@ -13241,6 +13270,7 @@ fn gen_runtime_x86_macos() {
   o("  .byte 114,98,0\n.Lmode_wb:\n")
   o("  .byte 119,98,0\n.section __TEXT,__text\n")
 }
+// Emit the x86-64 Windows runtime.
 fn gen_runtime_x86_windows() {
   o("# runtime: tok_entry (no CRT), Win32 console/file I/O, arena, traps\n")
   if !lib_mode {
@@ -17967,6 +17997,7 @@ fn pv_validate_fn(f:i64) !io {
   pv_split_each(fensures[f])
   pv_formula_list(false)
 }
+// Validate promise/ensures clause shapes before proof (--prove stage).
 fn validate_promises() !io {
   // Shape validation only: division/index/product side
   // goals are proof obligations, checked under --prove.
@@ -18163,6 +18194,7 @@ fn pv_compute_recursive(f:i64) {
     }
   }
 }
+// Prove every promise/ensures clause; an unproved clause fails the build.
 fn prove_promises() !io {
   pv_compute_mutates()
   validate_promises()
@@ -18308,6 +18340,7 @@ fn line_has_prefix(buf:[]u8, off:i64, n:i64, lit:[]u8) -> bool {
   }
   ret true
 }
+// Peephole-optimise the generated assembly in the output buffer.
 fn peephole() {
   if !opt { ret }
   // split into lines (count first: out_len/4 over-allocated
@@ -18643,6 +18676,7 @@ fn out_name(base:[]u8, wasm:bool) -> []u8 {
   for j in 0..len(ext) { buf[n + j] = ext[j] }
   ret sub(buf, 0, n + len(ext))
 }
+// CLI entry point: parse flags, compile the input file, write assembly.
 fn main() !io {
   input := ""
   ninputs := 0

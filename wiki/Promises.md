@@ -1,6 +1,6 @@
 # Promises — math proofing for security
 
-New (Erin, 2026-12-29, Rattle-style), and one of Tok's main
+New (2026-12-29, Rattle-style), and one of Tok's main
 selling features alongside **saving tokens**, **tok-tools**
 (25 token-saving AI tools in Tok + 28-tool MCP), and **tok-ui**
 (token-lean UI in Tok).

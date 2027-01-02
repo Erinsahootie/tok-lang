@@ -22,7 +22,7 @@ compile error (message on stderr), 2 usage error.
 | Target (`--target`) | Status / proven where | Build + run |
 |---|---|---|
 | `riscv64` (default) | **Proven** — RISC-V bare-metal ELF, runs in the risky emulator. Both compilers. | `python3 tokc.py examples/hello.tok --target riscv64 --exe -o hello` then `rv64-emu --system hello.elf` |
-| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on Joel's box. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
+| `x86_64` (alias `x86_64-linux`) | **Proven** — x86-64 Linux ELF, static/no-libc unless `extern fn`; runs natively, incl. on the reference machine. Both compilers. | `python3 tokc.py examples/hello.tok --target x86_64 --exe -o hello` then `./hello.elf` |
 | `x86_64-windows` | Implemented in **both** compilers; **proven on GitHub's Windows runner** (v0.2.0 release smoke ran tokc + tools natively). Cross-build from Linux: clang + lld-link. PE32+ `.exe`, Win32 console/file I/O, no CRT, custom entry. | From Linux: `python3 tokc.py examples/hello.tok --target x86_64-windows --exe -o hello` → `hello.exe`; run `hello.exe` on Windows |
 | `x86_64-macos` | Implemented in **both** compilers; **proven on GitHub's Intel macOS runner** (v0.2.0 release smoke: native build + run). Cross-build: clang + ld64.lld + generated `libSystem.tbd` stub. Mach-O, libSystem, `_main` entry. | `python3 tokc.py examples/hello.tok --target x86_64-macos --exe -o hello` then `./hello` on a Mac |
 | `arm64-macos` | **both compilers** (`tokc.py` and self-hosted `tokc.tok`). The v0.2.0 arm64 tarball was **cross-built on an Intel CI runner** and verified (arm64 Mach-O via file/lipo, ad-hoc signature, version strings) but **not executed** — no Apple Silicon proof yet. Mach-O (Apple Silicon), libSystem. Variadic `extern fn` (e.g. `printf` with extra args) is not supported on this target; non-variadic externs are fine. | `python3 tokc.py examples/hello.tok --target arm64-macos --exe -o hello` then `./hello` on Apple Silicon |
@@ -148,20 +148,24 @@ runners; arm64 macOS is cross-built, not executed — see matrix.)
 python3 tokc.py FILE.tok --prove
 ```
 
-Both compilers parse `promise`/`ensures`/`invariant` clauses
+Both compilers parse `promise`/`ensures`/`decreases`/`invariant` clauses
 (math proofing for security; SPEC §6.4, `docs/PROOF.md`):
 reserved keywords, fn clauses after the effect/before the
 body each at most once, struct invariant after fields, loop
 invariant before loop body, `extern` clauses rejected. Always
 shape-validated: pure non-`!io`, `i64`/`[]i64`/struct/`!T`
-params + return, `ensures` required with `promise`, linear subset,
+params + return, `ensures` required with `promise`/`decreases`,
 `sum(xs)`/`each(xs)` promise-only, `seen`/`count` ghosts in
 for-slice invariants. `--prove` proves before codegen (struct
 invariant assumed entry/proved exit even without clauses;
-loop initiation/preservation/exit, for-cond partial
-correctness; linear Fourier–Motzkin, overflow obligations,
-i64-only counterexample, nonlinear rejected; phase 3
-proved-fn calls, element mutation, division/modulo, `!T`);
+loop initiation/preservation/exit; linear Fourier–Motzkin
+plus product/division atoms, overflow obligations, and
+i64 counterexamples; phase 3 proved-fn calls, element
+mutation, division/modulo, and `!T`; phase 4 termination
+via `decreases` (total correctness with it, partial
+without), break/continue/ret in proved loops, nested i64
+proved-fn calls, bounded nonlinear products, and
+division/element reads in clauses);
 without it no proof runs.
 Compile-time only, zero runtime cost, assembly identical modulo
 source comments. One of Tok's main selling features, with saving
